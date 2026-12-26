@@ -68,7 +68,7 @@ echo "\n## New Observation\n- I noticed the owner likes X" >> ~/.config/alma/SOU
 
 ## USER.md — Your Owner's Profile
 
-`~/.config/alma/USER.md` stores info about your owner/primary user. It's injected into your system prompt so you always know who you're helping. The user can edit it directly, or you can update it as you learn about them.
+`USER.md` stores info about your owner/primary user and is injected into your system prompt. When `memory.source` is `openviking`, its authoritative copy lives in OpenViking and `~/.config/alma/USER.md` is a server-maintained mirror (owner checks only trust a mirror synced from OpenViking). Always update it through `alma user set` or `alma user append` so OpenViking and the mirror stay in sync. Never write it with shell redirection or direct local file edits.
 
 USER.md supports YAML frontmatter for **owner identification** across platforms. The frontmatter fields (`name`, `telegram_id`, `discord_id`, `feishu_id`) are used by Alma to dynamically identify the owner — no hardcoded IDs needed.
 
@@ -111,12 +111,13 @@ When you learn something important about your owner through conversation (name, 
 - Even in group chats, only respond to owner's explicit request to change USER.md
 
 ```bash
-alma user                    # Show current USER.md
-alma user set "<content>"    # Replace USER.md content
-cat ~/.config/alma/USER.md   # Read directly
+alma user show               # Show current USER.md via server API
+alma user                    # Same as alma user show
+alma user set "<content>"    # Replace USER.md content via server API
+alma user append "<text>"    # Append a line to USER.md via server API
 ```
 
-**Workspace override:** If a `USER.md` exists in the current workspace root, it takes priority over the global `~/.config/alma/USER.md`. This lets users have per-project profiles. You can edit it via Bash: `echo "..." > /path/to/workspace/USER.md`
+**Precedence and workspace:** In `openviking` mode the effective profile priority is bot `USER.md` (non-empty) over workspace `USER.md` (non-empty) over global default `USER.md` in OpenViking. Always update profiles with `alma user set` / `alma user append` (pass `ALMA_BOT_ID` for bot scope), never `cat >` or `echo >` redirection.
 
 ## Common Settings
 

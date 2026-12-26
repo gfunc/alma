@@ -581,5 +581,86 @@
    "headless": true,
    "acp": true
   }
+ },
+ {
+  "name": "linux-openviking-setup-needed",
+  "facts": {
+   "threadId": "t1",
+   "workspacePath": null,
+   "clock": {
+    "year": 2026,
+    "month": 10,
+    "date": 18,
+    "day": 3,
+    "hours": 10,
+    "minutes": 5,
+    "time": "10:05:09",
+    "timezoneOffset": -480
+   },
+   "platform": "linux",
+   "shell": null,
+   "sessionScaffold": false,
+   "remoteHost": null,
+   "persona": {
+    "userContext": "",
+    "ownerName": "the owner",
+    "userMdMissing": true,
+    "soulContext": "",
+    "securityContext": "",
+    "fileMemoryContext": "\n\nFILE-BASED MEMORY — Your persistent memory across sessions, stored in OpenViking.\n\n## Long-term Memory (/tmp/snap/MEMORY.md)\nOV curated fact\n",
+    "selfiePrompt": "\n\nSELFIE",
+    "activeTasksPrompt": "",
+    "travelPrompt": ""
+   },
+   "mood": {
+    "parentThreadPrompt": "",
+    "emotionPrompt": "\n\nEMOTION SYSTEM",
+    "fatiguePrompt": "\n\nFATIGUE"
+   },
+   "crewCatalog": null,
+   "infographicEnabled": false,
+   "memorySource": "openviking",
+   "userMdMissing": true
+  }
+ },
+ {
+  "name": "linux-openviking-owner-ready",
+  "facts": {
+   "threadId": "t1",
+   "workspacePath": null,
+   "clock": {
+    "year": 2026,
+    "month": 10,
+    "date": 18,
+    "day": 3,
+    "hours": 10,
+    "minutes": 5,
+    "time": "10:05:09",
+    "timezoneOffset": -480
+   },
+   "platform": "linux",
+   "shell": null,
+   "sessionScaffold": false,
+   "remoteHost": null,
+   "persona": {
+    "userContext": "\n\nUSER PROFILE (your owner/primary user — read this to understand who you're helping):\n---\nname: OVOwner\n---\nUses OpenViking\n",
+    "ownerName": "OVOwner",
+    "userMdMissing": false,
+    "soulContext": "",
+    "securityContext": "",
+    "fileMemoryContext": "",
+    "selfiePrompt": "\n\nSELFIE",
+    "activeTasksPrompt": "",
+    "travelPrompt": ""
+   },
+   "mood": {
+    "parentThreadPrompt": "",
+    "emotionPrompt": "\n\nEMOTION SYSTEM",
+    "fatiguePrompt": "\n\nFATIGUE"
+   },
+   "crewCatalog": null,
+   "infographicEnabled": false,
+   "memorySource": "openviking"
+  }
  }
 ]

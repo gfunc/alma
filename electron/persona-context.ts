@@ -14,6 +14,7 @@ import os from 'os';
 import path from 'path';
 
 import { DAILY_NOTE_MAX_CHARS, tailOfDailyNote } from './dailyNotes';
+import { fileMemoryHeaderFor } from './persona-context-ov-text';
 
 export interface PersonaContext {
     userContext: string;
@@ -40,7 +41,7 @@ export function personaDays(now: Date): { today: string; yesterday: string } {
     return { today: ymd(now), yesterday: ymd(new Date(now.getTime() - 86400000)) };
 }
 
-export async function loadPersonaContext(now: Date, workspacePath?: string | null): Promise<PersonaContext> {
+export async function loadPersonaContext(now: Date, workspacePath?: string | null, memorySource?: string): Promise<PersonaContext> {
     const server = goServer;
     if (server) {
         try {
@@ -57,10 +58,10 @@ export async function loadPersonaContext(now: Date, workspacePath?: string | nul
             console.warn('[GoPersona] bridge failed:', err instanceof Error ? err.message : err);
         }
     }
-    return loadPersonaContextInNode(now, workspacePath);
+    return loadPersonaContextInNode(now, workspacePath, memorySource);
 }
 
-export function loadPersonaContextInNode(now: Date, workspacePath?: string | null): PersonaContext {
+export function loadPersonaContextInNode(now: Date, workspacePath?: string | null, memorySource?: string): PersonaContext {
     // Load USER.md early — ownerName is needed in almaSystemPrompt
     let userContext = '';
     const ownerInfo: Record<string, string> = {};
@@ -180,7 +181,7 @@ RULES:
         }
 
         if (parts.length > 0) {
-            fileMemoryContext = `\n\nFILE-BASED MEMORY — Your persistent memory across sessions. Read these to remember context. Write to ~/.config/alma/memory/${today}.md for today's notes, and update ~/.config/alma/MEMORY.md for long-term memories.\n\n${parts.join('\n\n')}`;
+            fileMemoryContext = `${fileMemoryHeaderFor(today, memorySource, '')}${parts.join('\n\n')}`;
         }
     } catch (err) {
         console.error('[Memory] Failed to load file-based memory:', err instanceof Error ? err.message : err);

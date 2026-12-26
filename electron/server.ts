@@ -619,6 +619,7 @@ import { autoSkills, gateSkillTool, searchableBuiltins } from './turn-skill-gate
 import { goSkillAnalysisOn, useGoSkillAnalysis } from './go-skill-analysis';
 import { goMemoryRetrievalOn, retrieveMemoriesInGo, useGoMemoryRetrieval, type MemoryRetrievalProgress } from './go-memory-retrieval';
 import { handoffOpenVikingTurnToGo, openVikingGoBridgeBaseUrl, openVikingLocalActionRefusal, runNodeOpenVikingTurnMemory } from './memory-openviking-guards';
+import { OV_PEOPLE_FORWARD_HEADER, OV_PEOPLE_GO_SERVED_MSG, forwardOpenVikingPeopleToGo, openVikingPeopleNodeGuard } from './people-openviking';
 import { retrieveOpenVikingForContextNode } from './memory-openviking-retrieve';
 import { formatMcpMemories, mcpMemorySearch, mcpMemoryServer, threadProjectFolder } from './mcpMemory';
 import { analyzeToolsForMessage, toolPicksOrFallback, type ToolAnalysisProgress, type ToolAnalysisResult, type ContextMessage, type AnalyzableToolKey } from './tool-analysis';
@@ -36574,7 +36575,22 @@ ${memoryList}`;
         return { name, content, frontmatter, hasAvatar };
     }
 
-    private async getPeople(_req: express.Request, res: express.Response) {
+    private async getPeople(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            const mode = openVikingPeopleNodeGuard(true, req.headers[OV_PEOPLE_FORWARD_HEADER] === '1');
+            if (mode !== 'forward') {
+                res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
+                return;
+            }
+            const forwarded = await forwardOpenVikingPeopleToGo({
+                goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                path: req.originalUrl || req.url,
+                method: req.method,
+                secret: GO_BRIDGE_SECRET,
+            });
+            res.status(forwarded.status).json(forwarded.body);
+            return;
+        }
         try {
             const dir = this.getPeopleDir();
             if (!fs.existsSync(dir)) {
@@ -36595,6 +36611,21 @@ ${memoryList}`;
     }
 
     private async getPerson(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            const mode = openVikingPeopleNodeGuard(true, req.headers[OV_PEOPLE_FORWARD_HEADER] === '1');
+            if (mode !== 'forward') {
+                res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
+                return;
+            }
+            const forwarded = await forwardOpenVikingPeopleToGo({
+                goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                path: req.originalUrl || req.url,
+                method: req.method,
+                secret: GO_BRIDGE_SECRET,
+            });
+            res.status(forwarded.status).json(forwarded.body);
+            return;
+        }
         try {
             const name = this.personNameParam(req, res);
             if (name === null) return;
@@ -36608,6 +36639,22 @@ ${memoryList}`;
     }
 
     private async putPerson(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            const mode = openVikingPeopleNodeGuard(true, req.headers[OV_PEOPLE_FORWARD_HEADER] === '1');
+            if (mode !== 'forward') {
+                res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
+                return;
+            }
+            const forwarded = await forwardOpenVikingPeopleToGo({
+                goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                path: req.originalUrl || req.url,
+                method: req.method,
+                body: req.body,
+                secret: GO_BRIDGE_SECRET,
+            });
+            res.status(forwarded.status).json(forwarded.body);
+            return;
+        }
         try {
             const name = this.personNameParam(req, res);
             if (name === null) return;
@@ -36678,6 +36725,21 @@ ${memoryList}`;
     }
 
     private async deletePerson(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            const mode = openVikingPeopleNodeGuard(true, req.headers[OV_PEOPLE_FORWARD_HEADER] === '1');
+            if (mode !== 'forward') {
+                res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
+                return;
+            }
+            const forwarded = await forwardOpenVikingPeopleToGo({
+                goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                path: req.originalUrl || req.url,
+                method: req.method,
+                secret: GO_BRIDGE_SECRET,
+            });
+            res.status(forwarded.status).json(forwarded.body);
+            return;
+        }
         try {
             const name = this.personNameParam(req, res);
             if (name === null) return;

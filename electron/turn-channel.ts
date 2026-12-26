@@ -69,7 +69,7 @@ export async function buildTurnChannel(
     if (framed) {
         if (framed.result) return framed.result;
         console.warn('[GoTurnChannel] fallback:', framed.fallback);
-        return turnChannel(source, os.homedir());
+        return turnChannel(source, os.homedir(), await nodeMemorySourceForChannel());
     }
     const server = goServer;
     if (server) {
@@ -87,14 +87,43 @@ export async function buildTurnChannel(
             console.warn('[GoTurnChannel] bridge failed:', err instanceof Error ? err.message : err);
         }
     }
-    return turnChannel(source, os.homedir());
+    return turnChannel(source, os.homedir(), await nodeMemorySourceForChannel());
 }
 
-export function turnChannel(source: string, home: string): TurnChannelParts {
+export function telegramBaseFor(memorySource?: string): string {
+    if (memorySource !== 'openviking') return TELEGRAM_BASE;
+    return TELEGRAM_BASE.replace(
+        'Find user IDs in people profiles (cat ~/.config/alma/people/*.md | grep telegram_id).',
+        'Find people and user IDs with `alma people list` and `alma people show <name>`.'
+    );
+}
+
+export function telegramGroupOnlyFor(memorySource?: string): string {
+    if (memorySource !== 'openviking') return TELEGRAM_GROUP_ONLY;
+    return TELEGRAM_GROUP_ONLY.replace(
+        "Find your owner's user ID from ~/.config/alma/USER.md (telegram_id or discord_id).",
+        "Find your owner's user ID with `alma user show` (telegram_id or discord_id)."
+    );
+}
+
+async function nodeMemorySourceForChannel(): Promise<string | undefined> {
+    try {
+        const { databaseService } = await import('./database-sqlite');
+        const raw = databaseService.getSettings()?.settingsData;
+        if (!raw) return undefined;
+        const parsed = JSON.parse(raw) as { memory?: { source?: unknown } | null };
+        const src = parsed?.memory?.source;
+        return typeof src === 'string' ? src : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+export function turnChannel(source: string, home: string, memorySource?: string): TurnChannelParts {
     const groupsDir = path.join(home, '.config', 'alma', 'groups');
     if (source === 'telegram' || source === 'telegram-group') {
-        const groupOnly = source === 'telegram-group' ? TELEGRAM_GROUP_ONLY : TELEGRAM_PRIVATE;
-        return { system: TELEGRAM_BASE + groupOnly, dynamic: TELEGRAM_GROUP_LIST };
+        const groupOnly = source === 'telegram-group' ? telegramGroupOnlyFor(memorySource) : TELEGRAM_PRIVATE;
+        return { system: telegramBaseFor(memorySource) + groupOnly, dynamic: TELEGRAM_GROUP_LIST };
     }
     if (source === 'discord') {
         let dynamic = '';

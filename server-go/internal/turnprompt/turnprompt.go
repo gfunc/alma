@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -126,7 +127,8 @@ type Facts struct {
 	// ChristmasOff leaves the Christmas egg out: a chat app a channel answers
 	// in or a bot room draws no stocking for the marker, and nobody greets a
 	// headless run.
-	ChristmasOff bool `json:"christmasOff,omitempty"`
+	ChristmasOff bool   `json:"christmasOff,omitempty"`
+	MemorySource string `json:"memorySource,omitempty"`
 }
 
 // withoutEvolution is turn-prompt.ts withoutEvolution: soulContext without
@@ -296,7 +298,7 @@ func Assemble(f *Facts) Prompt {
 	if f.Headless {
 		sp.WriteString(head + headlessRunText + p.SecurityContext + soul + p.UserContext + skillsFirstText)
 	} else {
-		sp.WriteString(head + p.SecurityContext + soul + p.UserContext + globalConfigText + skillsFirstText + deepLinksText)
+		sp.WriteString(head + p.SecurityContext + soul + p.UserContext + GlobalConfigText(f.MemorySource) + skillsFirstText + deepLinksText)
 		sp.WriteString(notificationText)
 	}
 	if f.CrewCatalog != "" {
@@ -305,7 +307,7 @@ func Assemble(f *Facts) Prompt {
 			"\n</managed_agent_catalog>")
 	}
 	if p.UserMdMissing && !f.Headless {
-		sp.WriteString(setupNeededText)
+		sp.WriteString(SetupNeededText(f.MemorySource))
 	}
 	if !plain {
 		sp.WriteString(p.TravelPrompt)
@@ -480,6 +482,10 @@ func exists(p string) bool {
 
 // Gather collects the facts. errNode (or a wrapped read error): Node's.
 func (b *Bridge) Gather(req Request) (*Facts, error) {
+	return b.GatherContext(context.Background(), req)
+}
+
+func (b *Bridge) GatherContext(ctx context.Context, req Request) (*Facts, error) {
 	if req.NowMs != float64(int64(req.NowMs)) {
 		return nil, errNode
 	}
@@ -494,13 +500,33 @@ func (b *Bridge) Gather(req Request) (*Facts, error) {
 		return nil, errNode
 	}
 	now := time.UnixMilli(int64(req.NowMs)).In(time.Local)
-	load := persona.Load
-	if b.Persona != nil {
-		load = b.Persona
-	}
-	pc, err := load(persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir})
-	if err != nil {
-		return nil, err
+	memSource := persona.MemorySourceFromDB(db)
+	var pc *persona.Context
+	if memSource == "openviking" {
+		pReq := persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir, Isolated: req.Isolated}
+		cacheDir := persona.CacheDirForRequest(persona.ResolveDataDir(), pReq)
+		deps, derr := persona.OVDepsForDB(ctx, db, cacheDir)
+		if derr != nil {
+			return nil, derr
+		}
+		res, lerr := persona.LoadOV(ctx, pReq, deps)
+		if lerr != nil {
+			return nil, lerr
+		}
+		pc = res.Context
+		if res.Degraded {
+			log.Printf("[turnprompt] OV persona context degraded for thread %s (using local snapshots)", req.ThreadID)
+		}
+	} else {
+		load := persona.Load
+		if b.Persona != nil {
+			load = b.Persona
+		}
+		var lerr error
+		pc, lerr = load(persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir})
+		if lerr != nil {
+			return nil, lerr
+		}
 	}
 	var personaCtx persona.Context
 	var moodCtx mood.Context
@@ -526,6 +552,7 @@ func (b *Bridge) Gather(req Request) (*Facts, error) {
 		Mood:              moodCtx,
 		BotIdentityPrompt: req.BotIdentityPrompt,
 		Isolated:          req.Isolated,
+		MemorySource:      memSource,
 	}
 	if req.Isolated {
 		f.BotIdentityPrompt = ""
@@ -551,7 +578,7 @@ func (b *Bridge) Gather(req Request) (*Facts, error) {
 		}
 	}
 	var raw string
-	err = db.QueryRow(`SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw)
+	err := db.QueryRow(`SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw)
 	switch {
 	case err == nil:
 		v, perr := jsonx.Parse([]byte(raw))
@@ -608,7 +635,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if b.Bot != nil && req.ThreadID != "" && !req.Isolated && req.SoulPath == "" && req.MemoryDir == "" && req.BotIdentityPrompt == "" {
 		req.SoulPath, req.MemoryDir, req.BotIdentityPrompt = b.Bot(r.Context(), req.ThreadID)
 	}
-	f, err := b.Gather(req)
+	f, err := b.GatherContext(r.Context(), req)
 	if err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]string{"fallback": err.Error()})
 		return
