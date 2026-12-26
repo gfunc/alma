@@ -152,6 +152,20 @@ export interface RebuildProgress {
     error?: string;
 }
 
+export function isOpenVikingMemorySource(memory: unknown): boolean {
+    return !!memory && typeof memory === 'object' && !Array.isArray(memory) && (memory as { source?: unknown }).source === 'openviking';
+}
+
+export function openVikingMemorySourceEnabled(settingsData: string | null | undefined): boolean {
+    if (!settingsData) return false;
+    try {
+        const parsed = JSON.parse(settingsData) as { memory?: unknown } | null;
+        return isOpenVikingMemorySource(parsed?.memory);
+    } catch {
+        return false;
+    }
+}
+
 export class MemoryService {
     private sqlite: Database.Database | null = null;
     private db: ReturnType<typeof drizzle> | null = null;
@@ -159,6 +173,16 @@ export class MemoryService {
     private initializationError: Error | null = null;
     private rebuildProgress: RebuildProgress = { status: 'idle', total: 0, current: 0 };
     private rebuildAbortController: AbortController | null = null;
+
+    private openVikingSourceActive(): boolean {
+        try {
+            if (!this.sqlite) return false;
+            const row = this.sqlite.prepare(`SELECT settings_data FROM app_settings WHERE id = 'default'`).get() as { settings_data?: string } | undefined;
+            return openVikingMemorySourceEnabled(row?.settings_data);
+        } catch {
+            return false;
+        }
+    }
 
     // Check if the service is ready to use (not during rebuild)
     isReady(): boolean {
@@ -635,6 +659,9 @@ export class MemoryService {
 
     // Add a new memory with embedding
     async addMemory(content: string, embedding: number[], options?: AddMemoryOptions): Promise<Memory> {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Local memory writes are disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -694,6 +721,9 @@ export class MemoryService {
         llmModel: LanguageModel,
         options?: AddMemoryWithDedupOptions
     ): Promise<AddMemoryWithDedupResult> {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Local memory writes are disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -798,6 +828,7 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
 
     // Search memories by semantic similarity
     async searchMemories(queryEmbedding: number[], options?: MemorySearchOptions): Promise<MemoryWithScore[]> {
+        if (this.openVikingSourceActive()) return [];
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -992,6 +1023,9 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
 
     // Delete memory
     deleteMemory(id: string): boolean {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Local memory deletes are disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -1007,6 +1041,9 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
 
     // Delete all memories for a thread
     deleteMemoriesByThreadId(threadId: string): number {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Local memory deletes are disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -1028,6 +1065,9 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
 
     // Clear all memories
     clearAllMemories(): void {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Clearing local memories is disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }

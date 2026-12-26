@@ -224,6 +224,7 @@ import { configuredEngine, installEnv } from './tts/mlx/runtime';
 import { saveReferenceAudio } from './tts/mlx/voice';
 import {
     memoryService,
+    openVikingMemorySourceEnabled,
     type EmbeddingProvider,
     formatMemoriesForContext,
     MEMORY_SUMMARIZATION_PROMPT,
@@ -26460,6 +26461,14 @@ Output ONLY the folder name, nothing else.`,
         return [primaryUserId];
     }
 
+    private isOpenVikingMemory(): boolean {
+        try {
+            return openVikingMemorySourceEnabled(databaseService.getSettings()?.settingsData);
+        } catch {
+            return false;
+        }
+    }
+
     private getMemorySettings(): {
         enabled: boolean;
         autoSummarize: boolean;
@@ -26665,6 +26674,14 @@ English only. Match the storage format. No quotes around output.`,
             } catch (error) {
                 console.warn('[Memory] Go retrieval failed, retrieving in Node:', error);
             }
+        }
+        if (this.isOpenVikingMemory()) {
+            const thread = databaseService.getThreadById(threadId);
+            if (thread?.isIncognito) return { context: '', usedMemories: [] };
+            const ms = this.getMemorySettings();
+            if (!ms.enabled || !ms.autoRetrieve) return { context: '', usedMemories: [] };
+            onProgress?.({ stage: 'ready', message: 'No memories found', retrievedMemories: [] });
+            return { context: '', usedMemories: [] };
         }
         // Check if thread is in incognito mode - skip memory retrieval
         const thread = databaseService.getThreadById(threadId);
@@ -27295,6 +27312,7 @@ Do NOT include any explanation, just output the title directly.${
     // memoryExtracted metadata (G5c-3: also threads-rt after-turn-node
     // 'memory', for a Go turn whose step Go hands back).
     private runTurnMemory(threadId: string, messageId: string, messages: UIMessage[], model: string, provider: Provider | null): void {
+        if (this.isOpenVikingMemory()) return;
         this.summarizeAndStoreMemories(threadId, messages, model, provider, messageId)
             .then(result => {
                 // Always mark message as having been processed for memory extraction (even if no memories were created/deleted)
@@ -27364,6 +27382,10 @@ Do NOT include any explanation, just output the title directly.${
         if (mcpMemoryServer()) {
             // The MCP server is the memory; it keeps its own (Discord: xinmm).
             console.log('[Memory] Skipping - an MCP server is the memory source');
+            return emptyResult;
+        }
+        if (this.isOpenVikingMemory()) {
+            console.log('[Memory] Skipping local extraction - OpenViking session append runs in Go');
             return emptyResult;
         }
 
@@ -35741,6 +35763,9 @@ ${memoryList}`;
     }
 
     private async getMemories(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -35778,6 +35803,9 @@ ${memoryList}`;
     }
 
     private async getMemory(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             const { id } = req.params;
             const memory = memoryService.getMemoryById(id);
@@ -35794,6 +35822,9 @@ ${memoryList}`;
     }
 
     private async getMemoryStats(_req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -36174,6 +36205,9 @@ ${memoryList}`;
     }
 
     private async createMemory(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -36224,6 +36258,9 @@ ${memoryList}`;
     }
 
     private async searchMemories(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -36295,6 +36332,9 @@ ${memoryList}`;
     }
 
     private async updateMemory(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             const { id } = req.params;
             const { content, metadata } = req.body as {
@@ -36348,6 +36388,9 @@ ${memoryList}`;
     }
 
     private async deleteMemory_(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(503).json({ error: 'OpenViking memory source is served by the Go memory backend' });
+        }
         try {
             const { id } = req.params;
             const success = memoryService.deleteMemory(id);
@@ -36364,6 +36407,9 @@ ${memoryList}`;
     }
 
     private async clearMemories(req: express.Request, res: express.Response) {
+        if (this.isOpenVikingMemory()) {
+            return res.status(400).json({ error: 'Clearing memories is disabled when memory.source is openviking' });
+        }
         try {
             const { threadId } = req.query as { threadId?: string };
 
