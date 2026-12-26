@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/alma/server-go/internal/openviking"
 )
 
 func TestPerfOVRecallProbe(t *testing.T) {
@@ -120,9 +122,23 @@ func TestPerfU1HungSweepProbe(t *testing.T) {
 		}
 		return false
 	})
-	s, _, _, _, _ := ovNewTestService(t, proxy.srv.URL, key, func(m map[string]any) {
+	s, db, _, _, _ := ovNewTestService(t, proxy.srv.URL, key, func(m map[string]any) {
 		m["openviking"].(map[string]any)["recallTimeoutMs"] = float64(400)
 	}, ovServiceOpts{})
+
+	b, err := s.ovBackendFor(ctx, db)
+	if err != nil {
+		t.Fatalf("warm OV backend: %v", err)
+	}
+	warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
+	_, err = b.client.Search(warmCtx, openviking.SearchContextRequest{
+		Mode: "context", ContextType: "memory", Query: "Hung sweep recall budget proof " + tok,
+		QueryExpansion: "off", Limit: 3, MaxTokens: 400, ExcludeURIs: []string{b.paths.PeersRootURI()},
+	})
+	warmCancel()
+	if err != nil {
+		t.Fatalf("warm OV search: %v", err)
+	}
 
 	start := time.Now()
 	res, err := s.retrieve(ctx, retrieveRequest{Message: "hung sweep recall " + tok, ThreadID: "perf-hung-sweep"}, func(string, string, []Memory, ...any) {})
