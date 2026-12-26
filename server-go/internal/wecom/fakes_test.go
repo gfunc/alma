@@ -413,6 +413,7 @@ type FakeThreads struct {
 	mu    sync.Mutex
 	conn  *websocket.Conn
 	inbox []map[string]any
+	at    []time.Time // when each frame came in (for a latency)
 	wmu   sync.Mutex
 }
 
@@ -445,6 +446,7 @@ func (f *FakeThreads) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		f.inbox = append(f.inbox, m)
+		f.at = append(f.at, time.Now())
 		f.mu.Unlock()
 	}
 }
@@ -476,6 +478,13 @@ func (f *FakeThreads) Frames(typ string) []map[string]any {
 		}
 	}
 	return out
+}
+
+// Times is when each frame came in, as Frames("") lists them.
+func (f *FakeThreads) Times() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Time{}, f.at...)
 }
 
 // Wait waits for a frame of a type and returns its data.
