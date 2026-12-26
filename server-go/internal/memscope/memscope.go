@@ -1,5 +1,3 @@
-// Package memscope builds OpenViking memory and archive URIs, session IDs, and
-// external memory IDs. It is pure and never performs network or file I/O.
 package memscope
 
 import (
@@ -28,16 +26,36 @@ type Scope struct {
 
 type Paths struct{ UserID string }
 
-// ExplicitMemoryURI joins fileSlug under ExplicitDirURI, appending .md when missing.
 func (p Paths) ExplicitMemoryURI(fileSlug string) string {
-	name := fileSlug
-	if !strings.HasSuffix(name, ".md") {
-		name += ".md"
+	stem := fileSlug
+	for len(stem) >= 3 && strings.EqualFold(stem[len(stem)-3:], ".md") {
+		stem = stem[:len(stem)-3]
 	}
-	return p.ExplicitDirURI() + name
+	var b strings.Builder
+	b.Grow(len(stem))
+	prevDot := false
+	for _, r := range stem {
+		switch {
+		case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-':
+			b.WriteByte(byte(r))
+			prevDot = false
+		case r == '.':
+			if !prevDot {
+				b.WriteByte('.')
+				prevDot = true
+			}
+		default:
+			b.WriteByte('_')
+			prevDot = false
+		}
+	}
+	clean := strings.Trim(b.String(), ".")
+	if clean == "" {
+		clean = "memory"
+	}
+	return p.ExplicitDirURI() + clean + ".md"
 }
 
-// ExplicitDirURI returns the trailing-slash directory URI for Alma explicit memories.
 func (p Paths) ExplicitDirURI() string {
 	return "viking://user/" + p.UserID + "/memories/alma-explicit/"
 }
@@ -45,8 +63,8 @@ func (p Paths) ExplicitDirURI() string {
 // ArchiveFileURI maps a whitelisted archive file name (MEMORY.md, USER.md,
 // memory/YYYY-MM-DD.md, people/<safeName>.md) under the scope's resources root.
 func (p Paths) ArchiveFileURI(s Scope, rel string) (string, error) {
-	if p.UserID == "" {
-		return "", errors.New("memscope: Paths.UserID must not be empty")
+	if !safeSegment(p.UserID) {
+		return "", errors.New("memscope: Paths.UserID must be a safe non-empty segment")
 	}
 	var root string
 	switch s.Kind {
@@ -91,7 +109,7 @@ func EncodeMemoryID(uri string) string {
 // DecodeAllowedMemoryID decodes an "ov_" ID and accepts only a single .md file
 // directly or nested under this user's memories/ namespace.
 func (p Paths) DecodeAllowedMemoryID(id string) (string, error) {
-	if p.UserID == "" || !strings.HasPrefix(id, "ov_") {
+	if !safeSegment(p.UserID) || !strings.HasPrefix(id, "ov_") {
 		return "", errors.New("memscope: invalid memory id")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(id[len("ov_"):])
@@ -104,7 +122,7 @@ func (p Paths) DecodeAllowedMemoryID(id string) (string, error) {
 		return "", errors.New("memscope: memory id outside user memories namespace")
 	}
 	rest := uri[len(prefix):]
-	if rest == "" || strings.HasSuffix(rest, "/") || !strings.HasSuffix(rest, ".md") || strings.ContainsAny(rest, "\\\x00\n\r") {
+	if rest == "" || strings.HasSuffix(rest, "/") || !strings.HasSuffix(rest, ".md") || strings.ContainsAny(rest, "\\%") || hasControlRune(rest) {
 		return "", errors.New("memscope: memory id must name a single .md file")
 	}
 	parts := strings.Split(rest, "/")
@@ -120,15 +138,17 @@ func (p Paths) DecodeAllowedMemoryID(id string) (string, error) {
 }
 
 func safeSegment(s string) bool {
-	if s == "" || strings.Contains(s, "/") || strings.Contains(s, "\\") || strings.Contains(s, "..") {
-		return false
-	}
+	return s != "" && s != "." && !strings.Contains(s, "/") && !strings.Contains(s, "\\") &&
+		!strings.Contains(s, "..") && !hasControlRune(s)
+}
+
+func hasControlRune(s string) bool {
 	for _, r := range s {
-		if r < 32 || r == 127 {
-			return false
+		if r < 0x20 || r == 0x7f {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func validArchiveRel(rel string) bool {

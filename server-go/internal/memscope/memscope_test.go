@@ -2,6 +2,11 @@ package memscope_test
 
 import (
 	"encoding/base64"
+	"go/parser"
+	"go/token"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
@@ -92,6 +97,8 @@ func TestArchiveFileURIRejects(t *testing.T) {
 
 	badScopes := []memscope.Scope{
 		{Kind: memscope.ScopeBot, BotID: ""},
+		{Kind: memscope.ScopeBot, BotID: "."},
+		{Kind: memscope.ScopeBot, BotID: ".."},
 		{Kind: memscope.ScopeBot, BotID: "../evil"},
 		{Kind: memscope.ScopeBot, BotID: "a/b"},
 		{Kind: memscope.ScopeWorkspace, WorkspacePath: ""},
@@ -101,6 +108,12 @@ func TestArchiveFileURIRejects(t *testing.T) {
 	for _, s := range badScopes {
 		if got, err := p.ArchiveFileURI(s, "MEMORY.md"); err == nil || got != "" {
 			t.Fatalf("ArchiveFileURI(bad scope %+v, MEMORY.md) = (%q, %v), want non-nil error", s, got, err)
+		}
+	}
+	for _, badUID := range []string{"", ".", "..", "a/b", `a\b`, "../u1", "u1/..", "u1\n"} {
+		badP := memscope.Paths{UserID: badUID}
+		if got, err := badP.ArchiveFileURI(memscope.Scope{Kind: memscope.ScopeDefault}, "MEMORY.md"); err == nil || got != "" {
+			t.Fatalf("ArchiveFileURI with unsafe UserID %q = (%q, %v), want non-nil error and empty uri", badUID, got, err)
 		}
 	}
 }
@@ -154,5 +167,113 @@ func TestEncodeDecodeMemoryID(t *testing.T) {
 		if got, err := p.DecodeAllowedMemoryID(id); err == nil || got != "" {
 			t.Fatalf("DecodeAllowedMemoryID(%q) = (%q, %v), want non-nil error and empty uri", id, got, err)
 		}
+	}
+
+	rests := []string{
+		"alma-explicit/%2e%2e/x.md",
+		"alma-explicit/%2E%2E/x.md",
+		"%2e%2e/x.md",
+		"alma-explicit/a%2fb.md",
+		"alma-explicit/a%2Fb.md",
+		"alma-explicit/a\tb.md",
+		"alma-explicit/a\x7fb.md",
+		"alma-explicit/a\x01b.md",
+		"alma-explicit/%25.md",
+	}
+	for _, rest := range rests {
+		rawURI := "viking://user/u1/memories/" + rest
+		id := memscope.EncodeMemoryID(rawURI)
+		if got, err := p.DecodeAllowedMemoryID(id); err == nil || got != "" {
+			t.Fatalf("DecodeAllowedMemoryID for rest %q = (%q, %v), want non-nil error and empty uri", rest, got, err)
+		}
+	}
+}
+
+func TestExplicitMemoryURISanitizesSlugs(t *testing.T) {
+	p := memscope.Paths{UserID: "u1"}
+	dir := p.ExplicitDirURI()
+	inputs := []string{
+		"../../peers/evil",
+		"a/b/c",
+		"..",
+		"...",
+		"",
+		"foo.md.md",
+		"my memory",
+		"foo.md",
+		"foo.MD",
+		`..\evil\path`,
+		".hidden",
+		".",
+		"a\x00\x1f\x7fb",
+		"pref-abc123",
+	}
+	for _, slug := range inputs {
+		got := p.ExplicitMemoryURI(slug)
+		if !strings.HasPrefix(got, dir) {
+			t.Errorf("ExplicitMemoryURI(%q) = %q, want prefix %q", slug, got, dir)
+			continue
+		}
+		name := strings.TrimPrefix(got, dir)
+		if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") {
+			t.Errorf("ExplicitMemoryURI(%q) remainder %q is not a single safe filename", slug, name)
+		}
+		if !strings.HasSuffix(name, ".md") || len(name) <= len(".md") {
+			t.Errorf("ExplicitMemoryURI(%q) remainder %q must end in non-empty .md filename", slug, name)
+		}
+		for _, r := range name {
+			ok := (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+			if !ok {
+				t.Errorf("ExplicitMemoryURI(%q) remainder %q has disallowed rune %q", slug, name, r)
+			}
+		}
+	}
+	if got := p.ExplicitMemoryURI("my memory"); got != dir+"my_memory.md" {
+		t.Fatalf("ExplicitMemoryURI(my memory) = %q, want %q", got, dir+"my_memory.md")
+	}
+	for _, emptyish := range []string{"", ".", "..", "..."} {
+		if got := p.ExplicitMemoryURI(emptyish); got != dir+"memory.md" {
+			t.Fatalf("ExplicitMemoryURI(%q) = %q, want fallback %q", emptyish, got, dir+"memory.md")
+		}
+	}
+}
+
+func TestMemscopePackagePurity(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir package dir: %v", err)
+	}
+	banned := map[string]bool{
+		"net":          true,
+		"net/http":     true,
+		"os":           true,
+		"os/exec":      true,
+		"syscall":      true,
+		"database/sql": true,
+	}
+	fset := token.NewFileSet()
+	parsedFiles := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports of %s: %v", name, err)
+		}
+		parsedFiles++
+		for _, imp := range f.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("unquote import %s in %s: %v", imp.Path.Value, name, err)
+			}
+			if banned[path] {
+				t.Errorf("memscope non-test file %s imports forbidden package %q", name, path)
+			}
+		}
+	}
+	if parsedFiles == 0 {
+		t.Fatal("purity test parsed 0 non-test Go files, check test working directory")
 	}
 }

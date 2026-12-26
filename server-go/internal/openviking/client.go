@@ -1,4 +1,3 @@
-// Package openviking is Alma's typed HTTP client for OpenViking.
 package openviking
 
 import (
@@ -8,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +22,7 @@ type Config struct {
 	APIKey     string
 	Account    string
 	User       string
-	HTTPClient *http.Client // nil -> internal client without redirects
+	HTTPClient *http.Client
 }
 
 type Client struct {
@@ -160,35 +162,38 @@ func (c *Client) Search(ctx context.Context, req SearchContextRequest) (SearchRe
 	if req.ContextType != "" {
 		payload["context_type"] = req.ContextType
 	}
-	if req.QueryExpansion != "" {
-		payload["query_expansion"] = req.QueryExpansion
-	}
 	if req.Limit > 0 {
 		payload["limit"] = req.Limit
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	}
-	if len(req.Level) > 0 {
-		payload["level"] = req.Level
-	}
-	if len(req.ExcludeURIs) > 0 {
-		payload["exclude_uris"] = req.ExcludeURIs
-	}
-	if req.Mode == "list" && len(req.TargetURIs) > 0 {
-		payload["target_uri"] = req.TargetURIs
-	}
-	if req.Purpose != "" {
-		payload["purpose"] = req.Purpose
-	}
-	if len(req.Quotas) > 0 {
-		payload["quotas"] = req.Quotas
 	}
 	if len(req.Tags) > 0 {
 		payload["tags"] = req.Tags
 	}
-	if req.PeerScope != "" && req.Mode == "context" {
-		payload["peer_scope"] = req.PeerScope
+	if req.Mode == "list" {
+		if len(req.TargetURIs) > 0 {
+			payload["target_uri"] = req.TargetURIs
+		}
+		if len(req.Level) > 0 {
+			payload["level"] = req.Level
+		}
+	} else {
+		if req.QueryExpansion != "" {
+			payload["query_expansion"] = req.QueryExpansion
+		}
+		if req.MaxTokens > 0 {
+			payload["max_tokens"] = req.MaxTokens
+		}
+		if len(req.ExcludeURIs) > 0 {
+			payload["exclude_uris"] = req.ExcludeURIs
+		}
+		if req.Purpose != "" {
+			payload["purpose"] = req.Purpose
+		}
+		if len(req.Quotas) > 0 {
+			payload["quotas"] = req.Quotas
+		}
+		if req.PeerScope != "" {
+			payload["peer_scope"] = req.PeerScope
+		}
 	}
 
 	env, status, err := c.call(ctx, http.MethodPost, "/api/v1/search/search", nil, payload)
@@ -196,7 +201,7 @@ func (c *Client) Search(ctx context.Context, req SearchContextRequest) (SearchRe
 		return SearchResult{}, err
 	}
 	if status != http.StatusOK || env.Status != "ok" {
-		return SearchResult{}, apiFailure(http.MethodPost, "/api/v1/search/search", status, env)
+		return SearchResult{}, c.apiFailure("search", status, env)
 	}
 	var res struct {
 		Entries   []searchRow `json:"entries"`
@@ -243,11 +248,11 @@ func (c *Client) ReadFile(ctx context.Context, uri string) (FileContent, bool, e
 	if err != nil {
 		return FileContent{}, false, err
 	}
-	if status == http.StatusNotFound || (env.Error != nil && env.Error.Code == "NOT_FOUND" && env.Status != "ok") {
+	if status == http.StatusNotFound {
 		return FileContent{}, false, nil
 	}
 	if status != http.StatusOK || env.Status != "ok" {
-		return FileContent{}, false, apiFailure(http.MethodGet, "/api/v1/content/read", status, env)
+		return FileContent{}, false, c.apiFailure("read file", status, env)
 	}
 	var content string
 	if err := json.Unmarshal(env.Result, &content); err != nil {
@@ -263,6 +268,8 @@ func (c *Client) ReadFile(ctx context.Context, uri string) (FileContent, bool, e
 // WriteFile writes content and returns the stored file read back with its current
 // TimestampVersion. vectorsOnly writes wait for vector indexing; other modes use
 // OpenViking's async semantic queue so the call does not block on summary LLMs.
+// Non-nil tags replace existing tags. If the write is acknowledged but read-back
+// fails, WriteFile returns *WriteReadbackError and callers must not blindly retry append.
 func (c *Client) WriteFile(ctx context.Context, uri, content, mode string, tags []string, vectorsOnly bool, expectedVersion *int64) (FileContent, error) {
 	if mode == "" {
 		mode = "replace"
@@ -294,16 +301,16 @@ func (c *Client) WriteFile(ctx context.Context, uri, content, mode string, tags 
 		return FileContent{}, conflictError(env, expectedVersion)
 	}
 	if status != http.StatusOK || env.Status != "ok" {
-		return FileContent{}, apiFailure(http.MethodPost, "/api/v1/content/write", status, env)
+		return FileContent{}, c.apiFailure("write file", status, env)
 	}
 	fc, found, rerr := c.ReadFile(ctx, uri)
 	if rerr != nil {
-		return FileContent{URI: uri}, rerr
+		return FileContent{}, &WriteReadbackError{URI: uri, Err: rerr}
 	}
-	if found {
-		return fc, nil
+	if !found {
+		return FileContent{}, &WriteReadbackError{URI: uri, Err: errors.New("openviking: file not found on readback after acknowledged write")}
 	}
-	return FileContent{URI: uri, Content: content}, nil
+	return fc, nil
 }
 
 type VersionConflictError struct{ Expected, Actual int64 }
@@ -332,20 +339,81 @@ func conflictError(env apiEnvelope, expectedVersion *int64) error {
 	return vc
 }
 
+// SetTags merges non-empty k=v tags by key (incoming values win on shared keys,
+// unmentioned keys are kept) and verifies via read-back. An empty slice is a no-op.
 func (c *Client) SetTags(ctx context.Context, uri string, tags []string) error {
-	if tags == nil {
-		tags = []string{}
+	if len(tags) == 0 {
+		return nil
+	}
+	existing, err := c.readFileTags(ctx, uri)
+	if err != nil {
+		return err
 	}
 	env, status, err := c.call(ctx, http.MethodPost, "/api/v1/content/set_tags", nil, map[string]any{
-		"uri": uri, "tags": tags, "mode": "replace", "recursive": false,
+		"uri": uri, "tags": tags, "mode": "append", "recursive": false,
 	})
 	if err != nil {
 		return err
 	}
 	if status != http.StatusOK || env.Status != "ok" {
-		return apiFailure(http.MethodPost, "/api/v1/content/set_tags", status, env)
+		return c.apiFailure("set tags", status, env)
+	}
+	var res struct {
+		TagsUpdated  *bool `json:"tags_updated"`
+		SuccessCount *int  `json:"success_count"`
+	}
+	if err := json.Unmarshal(env.Result, &res); err != nil {
+		return errors.New("openviking: decode set_tags result failed")
+	}
+	if (res.TagsUpdated != nil && !*res.TagsUpdated) || (res.SuccessCount != nil && *res.SuccessCount == 0) {
+		return errors.New("openviking: set_tags reported no tags updated")
+	}
+	got, err := c.readFileTags(ctx, uri)
+	if err != nil {
+		return err
+	}
+	gotMap := make(map[string]string, len(got))
+	for _, item := range got {
+		if k, v, ok := strings.Cut(item, "="); ok {
+			gotMap[k] = v
+		}
+	}
+	incomingKeys := make(map[string]bool, len(tags))
+	for _, item := range tags {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok || gotMap[k] != v {
+			return errors.New("openviking: set_tags readback missing requested tag")
+		}
+		incomingKeys[k] = true
+	}
+	for _, item := range existing {
+		k, v, ok := strings.Cut(item, "=")
+		if ok && !incomingKeys[k] && gotMap[k] != v {
+			return errors.New("openviking: set_tags readback lost pre-existing tag key")
+		}
 	}
 	return nil
+}
+
+func (c *Client) readFileTags(ctx context.Context, uri string) ([]string, error) {
+	q := url.Values{}
+	q.Set("uri", uri)
+	env, status, err := c.call(ctx, http.MethodGet, "/api/v1/fs/attrs", q, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK || env.Status != "ok" {
+		return nil, c.apiFailure("read file tags", status, env)
+	}
+	var res struct {
+		Attrs struct {
+			Tags []string `json:"tags"`
+		} `json:"attrs"`
+	}
+	if err := json.Unmarshal(env.Result, &res); err != nil {
+		return nil, errors.New("openviking: decode fs/attrs result failed")
+	}
+	return res.Attrs.Tags, nil
 }
 
 func (c *Client) DeleteFile(ctx context.Context, uri string, recursive bool) error {
@@ -361,7 +429,7 @@ func (c *Client) DeleteFile(ctx context.Context, uri string, recursive bool) err
 		return nil
 	}
 	if status != http.StatusOK || env.Status != "ok" {
-		return apiFailure(http.MethodDelete, "/api/v1/fs", status, env)
+		return c.apiFailure("delete file", status, env)
 	}
 	return nil
 }
@@ -381,7 +449,7 @@ func (c *Client) EnsureSessionPolicy(ctx context.Context, sessionID string, poli
 		return nil
 	}
 	if status != http.StatusConflict {
-		return apiFailure(http.MethodPost, "/api/v1/sessions", status, env)
+		return c.apiFailure("create session", status, env)
 	}
 	patchPath := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/config"
 	env2, status2, err2 := c.call(ctx, http.MethodPatch, patchPath, nil, map[string]any{
@@ -391,7 +459,7 @@ func (c *Client) EnsureSessionPolicy(ctx context.Context, sessionID string, poli
 		return err2
 	}
 	if status2 != http.StatusOK || env2.Status != "ok" {
-		return apiFailure(http.MethodPatch, patchPath, status2, env2)
+		return c.apiFailure("update session config", status2, env2)
 	}
 	return nil
 }
@@ -420,25 +488,50 @@ func (c *Client) AppendSessionMessages(ctx context.Context, sessionID string, me
 		}
 		env, status, err := c.call(ctx, http.MethodPost, path, nil, map[string]any{"messages": batch})
 		if err != nil {
-			return err
+			return &AppendPartialError{Confirmed: start, Err: err}
 		}
 		if status != http.StatusOK || env.Status != "ok" {
-			return apiFailure(http.MethodPost, path, status, env)
+			return &AppendPartialError{Confirmed: start, Err: c.apiFailure("append messages", status, env)}
 		}
 		var res struct {
 			Added *int `json:"added"`
 		}
-		if len(env.Result) > 0 {
-			_ = json.Unmarshal(env.Result, &res)
-		}
-		if res.Added != nil && *res.Added != len(batch) {
-			return fmt.Errorf("openviking: batch append acknowledged %d messages, sent %d", *res.Added, len(batch))
+		if len(env.Result) == 0 || json.Unmarshal(env.Result, &res) != nil || res.Added == nil || *res.Added != len(batch) {
+			return &AppendPartialError{Confirmed: start, Err: errors.New("openviking: append batch acknowledgement missing or invalid added count")}
 		}
 	}
 	return nil
 }
 
 type Message struct{ Role, Content string }
+
+type AppendPartialError struct {
+	Confirmed int
+	Err       error
+}
+
+func (e *AppendPartialError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("openviking: partial append confirmed=%d: %v", e.Confirmed, e.Err)
+	}
+	return fmt.Sprintf("openviking: partial append confirmed=%d", e.Confirmed)
+}
+
+func (e *AppendPartialError) Unwrap() error { return e.Err }
+
+type WriteReadbackError struct {
+	URI string
+	Err error
+}
+
+func (e *WriteReadbackError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("openviking: write readback failed for %s: %v", e.URI, e.Err)
+	}
+	return fmt.Sprintf("openviking: write readback failed for %s", e.URI)
+}
+
+func (e *WriteReadbackError) Unwrap() error { return e.Err }
 
 type apiErrorInfo struct {
 	Code    string          `json:"code"`
@@ -454,11 +547,30 @@ type apiEnvelope struct {
 	} `json:"meta"`
 }
 
-func apiFailure(method, path string, status int, env apiEnvelope) error {
-	if env.Error != nil && env.Error.Code != "" {
-		return fmt.Errorf("openviking: %s %s failed: HTTP %d (%s)", method, path, status, env.Error.Code)
+var safeErrorCodeRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+func (c *Client) apiFailure(op string, status int, env apiEnvelope) error {
+	base := fmt.Sprintf("openviking: %s failed: HTTP %d", op, status)
+	if env.Error != nil && safeErrorCodeRE.MatchString(env.Error.Code) {
+		if c.apiKey == "" || !strings.Contains(env.Error.Code, c.apiKey) {
+			return errors.New(base + " (" + env.Error.Code + ")")
+		}
 	}
-	return fmt.Errorf("openviking: %s %s failed: HTTP %d", method, path, status)
+	return errors.New(base)
+}
+
+func transportError(ctx context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("openviking: request deadline exceeded: %w", context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("openviking: request canceled: %w", context.Canceled)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return fmt.Errorf("openviking: request deadline exceeded: %w", context.DeadlineExceeded)
+	}
+	return errors.New("openviking: transport error")
 }
 
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, body any) (apiEnvelope, int, error) {
@@ -504,16 +616,12 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			return 0, nil, &url.Error{Op: ue.Op, URL: path, Err: ue.Err}
-		}
-		return 0, nil, errors.New("openviking: request failed")
+		return 0, nil, transportError(ctx, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return resp.StatusCode, nil, errors.New("openviking: read response failed")
+		return resp.StatusCode, nil, transportError(ctx, err)
 	}
 	return resp.StatusCode, raw, nil
 }

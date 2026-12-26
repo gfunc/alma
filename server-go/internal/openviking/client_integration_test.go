@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,40 +33,51 @@ func randHex(n int) string {
 
 func liveClient(t *testing.T) (*openviking.Client, string, string) {
 	t.Helper()
+	envFile := os.Getenv("ALMA_TEST_OV_ENV_FILE")
 	rawURL := os.Getenv("ALMA_TEST_OV_URL")
 	if rawURL == "" {
 		rawURL = os.Getenv("ALMA_TEST_OPENVIKING_URL")
 	}
 	key := os.Getenv("ALMA_TEST_OV_API_KEY")
-	if envFile := os.Getenv("ALMA_TEST_OV_ENV_FILE"); envFile != "" && (rawURL == "" || key == "") {
-		if data, err := os.ReadFile(envFile); err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				k, v, ok := strings.Cut(line, "=")
-				if !ok {
-					continue
+	if envFile == "" && rawURL == "" && key == "" {
+		t.Skip("set ALMA_TEST_OV_URL and ALMA_TEST_OV_API_KEY (or ALMA_TEST_OV_ENV_FILE) from scripts/ov-test-docker.sh to run real OV integration tests")
+	}
+	if envFile != "" {
+		data, err := os.ReadFile(envFile)
+		if err != nil {
+			t.Fatalf("ALMA_TEST_OV_ENV_FILE %q cannot be read: %v", envFile, err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "ALMA_TEST_OV_URL":
+				if rawURL == "" {
+					rawURL = v
 				}
-				switch k {
-				case "ALMA_TEST_OV_URL":
-					if rawURL == "" {
-						rawURL = v
-					}
-				case "ALMA_TEST_OV_API_KEY":
-					if key == "" {
-						key = v
-					}
+			case "ALMA_TEST_OV_API_KEY":
+				if key == "" {
+					key = v
 				}
 			}
 		}
 	}
 	if rawURL == "" || key == "" {
-		t.Skip("set ALMA_TEST_OV_URL and ALMA_TEST_OV_API_KEY (or ALMA_TEST_OV_ENV_FILE) from scripts/ov-test-docker.sh to run real OV integration tests")
+		t.Fatalf("incomplete OpenViking test configuration: ALMA_TEST_OV_URL and ALMA_TEST_OV_API_KEY are both required when OV test env vars are set")
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || u.Hostname() == "" {
 		t.Fatalf("invalid ALMA_TEST_OV_URL %q: %v", rawURL, err)
 	}
-	if u.Port() == "1933" {
-		t.Fatalf("refusing to run OpenViking tests against production port 1933 (%s)", rawURL)
+	portStr := u.Port()
+	if portStr == "" {
+		t.Fatalf("refusing OpenViking test URL without explicit port: %s", rawURL)
+	}
+	portNum, perr := strconv.Atoi(portStr)
+	if perr != nil || portNum < 1024 || portNum > 65535 || portNum == 1933 {
+		t.Fatalf("refusing unsafe OpenViking test port %q (must be numeric 1024..65535 and not production port 1933)", portStr)
 	}
 	c, err := openviking.New(openviking.Config{BaseURL: rawURL, APIKey: key})
 	if err != nil {
@@ -96,7 +108,7 @@ func rawCall(t *testing.T, method, rawURL, key, path string, query url.Values, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	hc := &http.Client{Timeout: 30 * time.Second}
+	hc := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("raw call %s %s: %v", method, path, err)
@@ -161,6 +173,28 @@ func assertStat404(t *testing.T, c *openviking.Client, rawURL, key, uri string) 
 	}
 }
 
+func cleanupDeleteFile(t *testing.T, c *openviking.Client, uri string, recursive bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.DeleteFile(ctx, uri, recursive); err != nil {
+		t.Errorf("cleanup DeleteFile(%s, recursive=%v) failed: %v", uri, recursive, err)
+	}
+}
+
+func cleanupSession(t *testing.T, rawURL, key, sid string) {
+	t.Helper()
+	st, _ := rawCall(t, http.MethodDelete, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
+	if st < 200 || st >= 300 {
+		t.Errorf("cleanup DELETE session %s returned HTTP %d, want 2xx", sid, st)
+		return
+	}
+	st, _ = rawCall(t, http.MethodGet, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
+	if st != http.StatusNotFound {
+		t.Errorf("session %s not cleaned up: GET status=%d, want 404", sid, st)
+	}
+}
+
 func TestLiveIdentityAndUserScope(t *testing.T) {
 	c, _, _ := liveClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -181,7 +215,7 @@ func TestLiveIdentityAndUserScope(t *testing.T) {
 	p := memscope.Paths{UserID: id.UserID}
 	uri := p.ExplicitMemoryURI("b0ident-" + randHex(4))
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), uri, false)
+		cleanupDeleteFile(t, c, uri, false)
 	})
 	if !strings.HasPrefix(uri, "viking://user/"+id.UserID+"/memories/alma-explicit/") {
 		t.Fatalf("explicit URI %q not under user %q memories", uri, id.UserID)
@@ -219,7 +253,7 @@ func TestLiveWriteAppendAndVersionConflict(t *testing.T) {
 	}
 	scopeRoot := strings.TrimSuffix(rootURI, "/MEMORY.md")
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), scopeRoot, true)
+		cleanupDeleteFile(t, c, scopeRoot, true)
 		assertStat404(t, c, rawURL, key, scopeRoot)
 	})
 
@@ -290,7 +324,7 @@ func TestLiveWriteSemanticModeWritesExactBytes(t *testing.T) {
 	}
 	scopeRoot := strings.TrimSuffix(uri, "/memory/2026-12-25.md")
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), scopeRoot, true)
+		cleanupDeleteFile(t, c, scopeRoot, true)
 		assertStat404(t, c, rawURL, key, scopeRoot)
 	})
 
@@ -343,7 +377,7 @@ func TestLiveVectorsOnlyVisibilitySetTagsDelete(t *testing.T) {
 	uri := p.ExplicitMemoryURI("b0vec-" + randHex(4))
 	token := "b0vis" + randHex(8)
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), uri, false)
+		cleanupDeleteFile(t, c, uri, false)
 	})
 
 	startWrite := time.Now()
@@ -388,8 +422,24 @@ func TestLiveVectorsOnlyVisibilitySetTagsDelete(t *testing.T) {
 	totalWriteToVisibleMs := float64(time.Since(startWrite).Microseconds()) / 1000.0
 	t.Logf("vectors_only visibility_ms_from_write_return=%.2f write_plus_visibility_ms=%.2f", visMs, totalWriteToVisibleMs)
 
-	if err := c.SetTags(ctx, uri, []string{"source=alma", "durability=temporary"}); err != nil {
+	if err := c.SetTags(ctx, uri, []string{"durability=temporary"}); err != nil {
 		t.Fatalf("SetTags: %v", err)
+	}
+	resSrc, err := c.Search(ctx, openviking.SearchContextRequest{
+		Mode: "list", Query: token, TargetURIs: []string{p.MemoriesRootURI()},
+		Level: []int{2}, Tags: []string{"source=alma", "durability=temporary"}, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("Search by preserved source tag: %v", err)
+	}
+	srcKept := false
+	for _, e := range resSrc.Entries {
+		if e.URI == uri {
+			srcKept = true
+		}
+	}
+	if !srcKept {
+		t.Fatalf("SetTags with only durability=temporary wiped existing source=alma tag (entries=%+v)", resSrc.Entries)
 	}
 	res, err := c.Search(ctx, openviking.SearchContextRequest{
 		Mode: "list", Query: token, TargetURIs: []string{p.MemoriesRootURI()},
@@ -442,10 +492,10 @@ func TestLiveVectorsOnlyVisibilitySetTagsDelete(t *testing.T) {
 	}
 
 	testDir := p.MemoriesRootURI() + "/alma-b0-dir-" + randHex(4)
+	t.Cleanup(func() { cleanupDeleteFile(t, c, testDir, true) })
 	if _, err := c.WriteFile(ctx, testDir+"/child.md", "child", "replace", nil, true, nil); err != nil {
 		t.Fatalf("WriteFile child: %v", err)
 	}
-	t.Cleanup(func() { _ = c.DeleteFile(context.Background(), testDir, true) })
 	if err := c.DeleteFile(ctx, testDir, false); err == nil {
 		t.Fatal("DeleteFile recursive=false on non-empty directory should return error")
 	}
@@ -471,8 +521,8 @@ func TestLiveSearchContextPeerExclusion(t *testing.T) {
 	tok := "b0tok" + randHex(10)
 
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), peerDir, true)
-		_ = c.DeleteFile(context.Background(), privURI, false)
+		cleanupDeleteFile(t, c, peerDir, true)
+		cleanupDeleteFile(t, c, privURI, false)
 		assertStat404(t, c, rawURL, key, peerDir)
 		st, _ := rawCall(t, http.MethodGet, rawURL, key, "/api/v1/fs/stat", url.Values{"uri": {privURI}}, nil)
 		if st != http.StatusNotFound {
@@ -522,6 +572,7 @@ func TestLiveSearchContextPeerExclusion(t *testing.T) {
 
 	sawPeerInControl := false
 	otherPeerOriginsInControl := 0
+	peerOriginSeen := ""
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && !sawPeerInControl; {
 		ctrl, err := c.Search(ctx, openviking.SearchContextRequest{
 			Mode: "context", Query: tok, ContextType: "memory", QueryExpansion: "off",
@@ -534,7 +585,8 @@ func TestLiveSearchContextPeerExclusion(t *testing.T) {
 			if e.Origin == "other_peer" {
 				otherPeerOriginsInControl++
 			}
-			if e.URI == peerURI || (e.Origin == "other_peer" && strings.Contains(e.Text, tok)) {
+			if e.URI == peerURI {
+				peerOriginSeen = e.Origin
 				sawPeerInControl = true
 			}
 		}
@@ -545,9 +597,12 @@ func TestLiveSearchContextPeerExclusion(t *testing.T) {
 	if !sawPeerInControl {
 		t.Fatalf("negative control failed: peer memory was not recallable in context mode without ExcludeURIs (other_peer count seen=%d)", otherPeerOriginsInControl)
 	}
+	if peerOriginSeen == "" {
+		t.Fatalf("B0 Search did not expose Origin from real OV for recalled peer entry %s", peerURI)
+	}
 
 	guardedOK := false
-	var rawOtherPeer, rawPeerURIs, keptPeerHits int
+	var rawOtherPeer, rawPeerURIs, nonEmptyOrigin int
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && !guardedOK; {
 		g, err := c.Search(ctx, openviking.SearchContextRequest{
 			Mode: "context", Query: tok, ContextType: "memory", QueryExpansion: "off",
@@ -556,40 +611,31 @@ func TestLiveSearchContextPeerExclusion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("guarded Search context: %v", err)
 		}
-		rawOtherPeer, rawPeerURIs = 0, 0
+		rawOtherPeer, rawPeerURIs, nonEmptyOrigin = 0, 0, 0
+		privFound := false
 		for _, e := range g.Entries {
+			if e.Origin != "" {
+				nonEmptyOrigin++
+			}
 			if e.Origin == "other_peer" {
 				rawOtherPeer++
 			}
 			if strings.HasPrefix(e.URI, p.PeersRootURI()+"/") || e.URI == peerURI {
 				rawPeerURIs++
 			}
-		}
-		kept := make([]openviking.SearchEntry, 0, len(g.Entries))
-		for _, e := range g.Entries {
-			if e.Origin != "other_peer" {
-				kept = append(kept, e)
-			}
-		}
-		keptPeerHits = 0
-		privFound := false
-		for _, e := range kept {
-			if strings.HasPrefix(e.URI, p.PeersRootURI()+"/") || e.URI == peerURI {
-				keptPeerHits++
-			}
 			if e.URI == privURI || strings.Contains(e.Text, tok) {
 				privFound = true
 			}
 		}
-		if rawPeerURIs == 0 && rawOtherPeer == 0 && keptPeerHits == 0 && privFound {
+		if rawPeerURIs == 0 && rawOtherPeer == 0 && privFound {
 			guardedOK = true
 		} else {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	t.Logf("peer exclusion measured: negative_control_saw_peer=true guarded_raw_other_peer=%d guarded_raw_peer_uris=%d post_filter_peer_hits=%d", rawOtherPeer, rawPeerURIs, keptPeerHits)
-	if !guardedOK || rawPeerURIs != 0 || keptPeerHits != 0 {
-		t.Fatalf("peer exclusion failed: guardedOK=%v rawOtherPeer=%d rawPeerURIs=%d keptPeerHits=%d", guardedOK, rawOtherPeer, rawPeerURIs, keptPeerHits)
+	t.Logf("B0 Search peer scope evidence: unfiltered_peer_origin=%q guarded_raw_other_peer=%d guarded_raw_peer_uris=%d guarded_non_empty_origins=%d; U1 must verify its own Origin != other_peer post-filter via public retrieve", peerOriginSeen, rawOtherPeer, rawPeerURIs, nonEmptyOrigin)
+	if !guardedOK || rawPeerURIs != 0 || rawOtherPeer != 0 {
+		t.Fatalf("guarded ExcludeURIs search did not exclude peer items on real OV: guardedOK=%v rawOtherPeer=%d rawPeerURIs=%d", guardedOK, rawOtherPeer, rawPeerURIs)
 	}
 }
 
@@ -616,7 +662,7 @@ func TestLiveReadFileMissingAndMeta(t *testing.T) {
 	}
 	root := strings.TrimSuffix(uri, "/USER.md")
 	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), root, true)
+		cleanupDeleteFile(t, c, root, true)
 		assertStat404(t, c, rawURL, key, root)
 	})
 	content := "  exact USER bytes\nline2\n"
@@ -646,11 +692,7 @@ func TestLiveSessionPolicyAndAppendBatching(t *testing.T) {
 	sid := p.SessionID("b0bot", "b0thread-"+randHex(8))
 
 	t.Cleanup(func() {
-		_, _ = rawCall(t, http.MethodDelete, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
-		st, _ := rawCall(t, http.MethodGet, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
-		if st != http.StatusNotFound {
-			t.Errorf("session %s not cleaned up: GET status=%d, want 404", sid, st)
-		}
+		cleanupSession(t, rawURL, key, sid)
 	})
 
 	pol := map[string]any{
@@ -719,6 +761,15 @@ func TestLiveReadFile4ConcurrentPerf(t *testing.T) {
 	}
 	p := memscope.Paths{UserID: id.UserID}
 	scope := memscope.Scope{Kind: memscope.ScopeWorkspace, WorkspacePath: "/tmp/b0-perf-" + randHex(6)}
+	scopeRoot, err := p.ArchiveFileURI(scope, "MEMORY.md")
+	if err != nil {
+		t.Fatalf("ArchiveFileURI scope root: %v", err)
+	}
+	scopeRoot = strings.TrimSuffix(scopeRoot, "/MEMORY.md")
+	t.Cleanup(func() {
+		cleanupDeleteFile(t, c, scopeRoot, true)
+		assertStat404(t, c, rawURL, key, scopeRoot)
+	})
 	var uris, contents []string
 	for i, rel := range []string{"MEMORY.md", "USER.md", "memory/2026-12-26.md", "people/bench.md"} {
 		u, err := p.ArchiveFileURI(scope, rel)
@@ -732,12 +783,6 @@ func TestLiveReadFile4ConcurrentPerf(t *testing.T) {
 			t.Fatalf("WriteFile perf fixture: %v", err)
 		}
 	}
-	scopeRoot := strings.TrimSuffix(uris[0], "/MEMORY.md")
-	t.Cleanup(func() {
-		_ = c.DeleteFile(context.Background(), scopeRoot, true)
-		assertStat404(t, c, rawURL, key, scopeRoot)
-	})
-
 	readBatch := func() (time.Duration, int) {
 		start := time.Now()
 		var wg sync.WaitGroup

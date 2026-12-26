@@ -16,7 +16,25 @@ type OpenVikingSettings struct {
 	RecallTokenBudget int
 	RecallTimeoutMs   int
 	PersonaTimeoutMs  int
-	CommitPolicy      map[string]any // OpenViking auto_commit_policy wire keys, ready for EnsureSessionPolicy
+	CommitPolicy      OpenVikingCommitPolicy
+}
+
+type OpenVikingCommitPolicy struct {
+	MessageCountThreshold    int `json:"message_count_threshold"`
+	PendingTokenThreshold    int `json:"pending_token_threshold"`
+	IdleTimeoutSeconds       int `json:"idle_timeout_seconds"`
+	MinCommitIntervalSeconds int `json:"min_commit_interval_seconds"`
+	KeepRecentCount          int `json:"keep_recent_count"`
+}
+
+func (p OpenVikingCommitPolicy) Map() map[string]any {
+	return map[string]any{
+		"message_count_threshold":     p.MessageCountThreshold,
+		"pending_token_threshold":     p.PendingTokenThreshold,
+		"idle_timeout_seconds":        p.IdleTimeoutSeconds,
+		"min_commit_interval_seconds": p.MinCommitIntervalSeconds,
+		"keep_recent_count":           p.KeepRecentCount,
+	}
 }
 
 func DefaultOpenVikingSettings() OpenVikingSettings {
@@ -25,12 +43,12 @@ func DefaultOpenVikingSettings() OpenVikingSettings {
 		RecallTokenBudget: 1600,
 		RecallTimeoutMs:   3000,
 		PersonaTimeoutMs:  800,
-		CommitPolicy: map[string]any{
-			"message_count_threshold":     30,
-			"pending_token_threshold":     50000,
-			"idle_timeout_seconds":        1800,
-			"min_commit_interval_seconds": 1200,
-			"keep_recent_count":           0,
+		CommitPolicy: OpenVikingCommitPolicy{
+			MessageCountThreshold:    30,
+			PendingTokenThreshold:    50000,
+			IdleTimeoutSeconds:       1800,
+			MinCommitIntervalSeconds: 1200,
+			KeepRecentCount:          0,
 		},
 	}
 }
@@ -58,7 +76,7 @@ func ParseOpenVikingSettings(raw any) OpenVikingSettings {
 		}
 	}
 	if v, ok := settingField(raw, "recallTokenBudget"); ok {
-		if n, ok := positiveInt(v); ok {
+		if n, ok := positiveInt(v); ok && n >= 64 && n <= 32000 {
 			s.RecallTokenBudget = n
 		}
 	}
@@ -98,7 +116,18 @@ func ParseOpenVikingSettings(raw any) OpenVikingSettings {
 		if pair[0] == "idle_timeout_seconds" && n != 0 && n < 300 {
 			continue
 		}
-		s.CommitPolicy[pair[0]] = n
+		switch pair[0] {
+		case "message_count_threshold":
+			s.CommitPolicy.MessageCountThreshold = n
+		case "pending_token_threshold":
+			s.CommitPolicy.PendingTokenThreshold = n
+		case "idle_timeout_seconds":
+			s.CommitPolicy.IdleTimeoutSeconds = n
+		case "min_commit_interval_seconds":
+			s.CommitPolicy.MinCommitIntervalSeconds = n
+		case "keep_recent_count":
+			s.CommitPolicy.KeepRecentCount = n
+		}
 	}
 	return s
 }
