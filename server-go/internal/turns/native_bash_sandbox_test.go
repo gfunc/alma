@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,14 +19,13 @@ import (
 	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
-// The sandbox (spec 4.10). A local command that sandbox.Wrap wrapped in this
-// process runs without the approval gate. Anything else still asks. A
-// sandbox that cannot wrap runs nothing.
-
 func requireBwrap(t *testing.T) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("bwrap is Linux-only")
+	}
 	if _, err := exec.LookPath(sandbox.DefaultBwrapPath); err != nil {
-		t.Skipf("bwrap is not installed at %s", sandbox.DefaultBwrapPath)
+		t.Fatalf("bwrap is required at %s: %v", sandbox.DefaultBwrapPath, err)
 	}
 }
 
@@ -40,8 +40,7 @@ func exists(p string) bool {
 
 func gateAsks(b *fakeBash) int { return len(b.opsOf("gate")) }
 
-// outsideTmp is a path on the root filesystem, which the sandbox mounts
-// read-only outside its writable binds.
+// outsideTmp is on the root filesystem, outside the sandbox's private tmpfs /tmp.
 func outsideTmp(name string) string {
 	return filepath.Join("/var/tmp", fmt.Sprintf("%s-%d", name, os.Getpid()))
 }
@@ -84,7 +83,6 @@ func TestNativeBashSandboxedLocalCommandSkipsTheGate(t *testing.T) {
 		t.Fatalf("the gate was asked %d time(s) for a command the sandbox wrapped", n)
 	}
 
-	// The same command without the sandbox asks.
 	tr, b, _ = newBashTestTurn(t)
 	if _, err := runNative(t, tr, "Bash", bashIn("command", command, "description", "d")); err != nil {
 		t.Fatal(err)
@@ -134,8 +132,6 @@ func TestNativeBashSandboxWithoutBwrapRunsNothing(t *testing.T) {
 		t.Setenv("ALMA_SANDBOXED", "1")
 		tr.p.NativeTools.Bash.Env["ALMA_SANDBOXED"] = "1"
 		leak := filepath.Join(root, "leak.txt")
-		// nativeBash itself: execNative hands a tool's own error to the model
-		// as its text, and any other error to Node to run there.
 		v, err := tr.nativeBash(tr.ctx, b, tr.p.NativeTools.Bash, root, bashIn("command", `touch "`+leak+`"`, "description", "d"), "call_nobox", nil)
 		if err == nil {
 			t.Fatalf("%s: the command ran (%s)", c.name, jsjson.MarshalString(v))
@@ -160,7 +156,7 @@ func TestNativeBashSandboxResolvedForABlockNodeSent(t *testing.T) {
 		t.Fatalf("the sandbox config reached the wire: %s %v", raw, err)
 	}
 
-	tr, b, root := newBashTestTurn(t) // no Sandbox: a block decoded from Node's JSON
+	tr, b, root := newBashTestTurn(t)
 	t.Setenv("ALMA_SANDBOX_MODE", "bwrap")
 	v, err := runNative(t, tr, "Bash", bashIn("command", `touch "$HOME/inside.txt"`, "description", "d"))
 	if err != nil {

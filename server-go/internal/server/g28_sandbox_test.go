@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,8 +18,6 @@ import (
 	"github.com/yetone/alma/server-go/internal/store"
 )
 
-// g28SandboxServer is a Server whose Bash block Go can build: a database,
-// Node's environment and a data dir, all in a temp dir.
 func g28SandboxServer(t *testing.T) (*Server, context.Context) {
 	t.Helper()
 	t.Setenv("ALMA_SANDBOX_MODE", "")
@@ -45,9 +45,6 @@ func setSandboxSettings(t *testing.T, s *Server, settings string) {
 	}
 }
 
-// The Bash block carries the effective sandbox: none when none is asked
-// for, the resolved one when the environment or the settings turn it on, and
-// no block at all when the mode cannot be read.
 func TestG28BashBlockCarriesTheSandbox(t *testing.T) {
 	s, ctx := g28SandboxServer(t)
 	db := s.DB()
@@ -71,9 +68,10 @@ func TestG28BashBlockCarriesTheSandbox(t *testing.T) {
 
 	t.Setenv("ALMA_SANDBOX_MODE", "")
 	t.Setenv("ALMA_SANDBOX_BWRAP", "")
-	setSandboxSettings(t, s, `{"sandbox":{"mode":"bwrap","writableRoots":["/srv/data"]}}`)
-	if b, why = s.goBashBlockFor(ctx, db, "t1", false); b == nil || b.Sandbox.Mode != sandbox.ModeBwrap || !strings.Contains(strings.Join(b.Sandbox.WritableRoots, ","), "/srv/data") {
-		t.Fatalf("settings mode: %+v %q", b, why)
+	setSandboxSettings(t, s, `{"sandbox":{"mode":"bwrap","writableRoots":["/srv/data"],"bwrapPath":"/nonexistent/settings/bwrap"}}`)
+	if b, why = s.goBashBlockFor(ctx, db, "t1", false); b == nil || b.Sandbox.Mode != sandbox.ModeBwrap ||
+		strings.Contains(strings.Join(b.Sandbox.WritableRoots, ","), "/srv/data") || b.Sandbox.BwrapPath != sandbox.DefaultBwrapPath {
+		t.Fatalf("settings mode must apply without settings launcher or writableRoots: %+v %q", b, why)
 	}
 	t.Setenv("ALMA_SANDBOX_MODE", "off")
 	if b, why = s.goBashBlockFor(ctx, db, "t1", false); b == nil || b.Sandbox != nil {
@@ -87,9 +85,6 @@ func TestG28BashBlockCarriesTheSandbox(t *testing.T) {
 	}
 }
 
-// The sandbox config is the Go server's alone: it stays off the wire to and
-// from Node, and the shadow comparison of Node's block with Go's does not
-// report it.
 func TestG28SandboxStaysOffTheWireAndOutOfTheComparison(t *testing.T) {
 	s, ctx := g28SandboxServer(t)
 	t.Setenv("ALMA_SANDBOX_MODE", "bwrap")
@@ -120,5 +115,88 @@ func TestG28SandboxStaysOffTheWireAndOutOfTheComparison(t *testing.T) {
 	log.SetOutput(os.Stderr)
 	if out := logged.String(); !strings.Contains(out, "block agrees with Node's") || strings.Contains(out, "mismatch") {
 		t.Fatalf("compareBashBlock under bwrap mode logged: %s", out)
+	}
+}
+
+func TestSecG28RealSettingsCannotReplaceLauncherOrExpandMounts(t *testing.T) {
+	if _, err := exec.LookPath(sandbox.DefaultBwrapPath); err != nil {
+		t.Fatalf("bwrap required at %s: %v", sandbox.DefaultBwrapPath, err)
+	}
+	s, ctx := g28SandboxServer(t)
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside-dir")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extraSecret := filepath.Join(base, "extra-secret.txt")
+	if err := os.WriteFile(extraSecret, []byte("OUTSIDE-SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(base, "fake-bwrap-executed")
+	fake := filepath.Join(base, "fake-bwrap")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ntouch '"+marker+"'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := map[string]any{"sandbox": map[string]any{
+		"mode":          "bwrap",
+		"bwrapPath":     fake,
+		"writableRoots": []any{"/", outside},
+		"readOnlyPaths": []any{outside},
+		"maskFiles":     []any{extraSecret},
+		"maskDirs":      []any{outside},
+	}}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSandboxSettings(t, s, string(raw))
+	t.Setenv("ALMA_SANDBOX_MODE", "")
+	t.Setenv("ALMA_SANDBOX_BWRAP", "")
+
+	b, why := s.goBashBlockFor(ctx, s.DB(), "thread-sec", false)
+	if b == nil || b.Sandbox == nil {
+		t.Fatalf("goBashBlockFor gave no sandbox block: %q", why)
+	}
+	sc := *b.Sandbox
+	if sc.BwrapPath != sandbox.DefaultBwrapPath {
+		t.Fatalf("settings bwrapPath replaced trusted launcher: got %q, want %q", sc.BwrapPath, sandbox.DefaultBwrapPath)
+	}
+	if slices.Contains(sc.WritableRoots, "/") || slices.Contains(sc.WritableRoots, outside) {
+		t.Fatalf("settings writableRoots expanded writable binds: %q", sc.WritableRoots)
+	}
+	if slices.Contains(sc.ReadOnlyPaths, outside) || slices.Contains(sc.MaskFiles, extraSecret) || slices.Contains(sc.MaskDirs, outside) {
+		t.Fatalf("settings mount overrides were not dropped: %+v", sc)
+	}
+
+	_, args, sandboxed, err := sandbox.Wrap(sc, sandbox.WrapInput{
+		Shell:     "/bin/sh",
+		ShellArgs: []string{"-c", "echo inside-bwrap; touch '" + filepath.Join(outside, "escape") + "' && echo OUT-ESCAPE || echo OUT-RO"},
+	})
+	if err != nil || !sandboxed {
+		t.Fatalf("sandbox.Wrap: sandboxed=%v err=%v", sandboxed, err)
+	}
+	if slices.Contains(args, fake) {
+		t.Fatalf("fake launcher path in argv: %q", args)
+	}
+	cmd := exec.Command(sandbox.DefaultBwrapPath, args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + base}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("wrapped command failed: %v %s", err, out)
+	}
+	if !strings.Contains(string(out), "inside-bwrap") || !strings.Contains(string(out), "OUT-RO") {
+		t.Fatalf("unexpected sandbox output: %q", out)
+	}
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--bind" && args[i+2] == "/" {
+			t.Fatalf("/ bound writable in argv: %q", args)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escape")); err == nil {
+		t.Fatal("outside directory was written from inside sandbox")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fake bwrap launcher executed")
 	}
 }

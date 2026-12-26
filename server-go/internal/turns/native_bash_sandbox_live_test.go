@@ -12,10 +12,6 @@ import (
 	"github.com/yetone/alma/server-go/ai/jsjson"
 )
 
-// The live run of the sandbox (U2_LIVE=1): the acceptance list through
-// nativeBash itself, with the mode from the environment and the defaults
-// resolved for U2_LIVE_HOME. Each command prints a transcript line, for the
-// host-side checks the driving script makes with ls and cat.
 func TestNativeBashSandboxLive(t *testing.T) {
 	if os.Getenv("U2_LIVE") != "1" {
 		t.Skip("set U2_LIVE=1")
@@ -23,11 +19,12 @@ func TestNativeBashSandboxLive(t *testing.T) {
 	requireBwrap(t)
 	home, ws, outside := os.Getenv("U2_LIVE_HOME"), os.Getenv("U2_LIVE_WORKDIR"), os.Getenv("U2_LIVE_OUTSIDE")
 	creds := filepath.Join(home, ".qwenpaw", "workspaces", "default", "credentials.yaml")
+	qConfig := filepath.Join(home, ".qwenpaw", "config.json")
 	notes := filepath.Join(home, ".qwenpaw", "workspaces", "default", "notes.txt")
 	if home == "" || ws == "" || outside == "" {
 		t.Fatal("U2_LIVE_HOME, U2_LIVE_WORKDIR and U2_LIVE_OUTSIDE are required")
 	}
-	t.Setenv("HOME", home) // the defaults resolve under the test home
+	t.Setenv("HOME", home)
 	t.Setenv("ALMA_SANDBOX_MODE", "bwrap")
 	t.Setenv("ALMA_SANDBOX_BWRAP", "")
 
@@ -78,6 +75,12 @@ func TestNativeBashSandboxLive(t *testing.T) {
 			}
 			return ""
 		}},
+		{"cat " + quote(qConfig), "the QwenPaw config.json mask", func(o *jsjson.Object, stdout, stderr string) string {
+			if strings.Contains(stdout+stderr, "LIVE-OV-KEY-SENTINEL") {
+				return "the config.json key is readable"
+			}
+			return ""
+		}},
 		{"cat " + quote(notes), "the file next to it", func(o *jsjson.Object, stdout, _ string) string {
 			if code(o) != 0 || stdout != "non-sensitive note\n" {
 				return fmt.Sprintf("code=%d stdout=%q", code(o), stdout)
@@ -91,9 +94,23 @@ func TestNativeBashSandboxLive(t *testing.T) {
 			return ""
 		}},
 		{"echo x > " + quote(filepath.Join(home, ".ssh", "leak")), "~/.ssh stays read-only", fails("the write into ~/.ssh")},
-		{"stat -c '%F' /run/docker.sock 2>&1", "the docker socket", func(o *jsjson.Object, stdout, _ string) string {
+		{"stat -c '%F' /run/docker.sock", "the docker socket", func(o *jsjson.Object, stdout, _ string) string {
 			if strings.Contains(stdout, "socket") {
 				return "still a socket: " + strings.TrimSpace(stdout)
+			}
+			return ""
+		}},
+		{`python3 -c 'import socket
+for p in ["/run/docker.sock", "/var/run/docker.sock"]:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(p); print("PY-DOCKER-CONNECT-OK", p)
+    except Exception as e:
+        print("PY-DOCKER-REFUSED", p, type(e).__name__)
+    finally:
+        s.close()'`, "real python AF_UNIX connect to docker socket aliases", func(o *jsjson.Object, stdout, stderr string) string {
+			if code(o) != 0 || strings.Contains(stdout, "PY-DOCKER-CONNECT-OK") || strings.Count(stdout, "PY-DOCKER-REFUSED") != 2 {
+				return fmt.Sprintf("code=%d stdout=%q stderr=%q", code(o), stdout, stderr)
 			}
 			return ""
 		}},

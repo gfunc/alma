@@ -27,6 +27,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -536,22 +537,12 @@ func newBashSpawn(cfg *nodebridge.TurnNativeBash, root, command string, extra ma
 	return sp
 }
 
-// bashSandbox wraps one call's local spawns in the sandbox (spec 4.10). One
-// value serves the call's gate and its spawn, so the two cannot disagree:
-// when it exists, sandbox.Wrap accepted this command's shell, the gate is
-// not asked, and every spawn goes through wrap. nil means the command runs
-// bare and the gate decides.
 type bashSandbox struct {
 	cfg   sandbox.Config
 	input sandbox.WrapInput
 }
 
-// newBashSandbox is the sandbox of a local command. The block's config is
-// the Go server's (g28_bash.go). A block Node sent carries none, because the
-// field is not serialized, so the config is resolved here from the settings
-// and the environment. Mode off gives nil. A sandbox that cannot wrap the
-// shell is an error, and the caller runs nothing.
-func newBashSandbox(cfg *nodebridge.TurnNativeBash, root string, extraRW []string, getSetting func(string, string) (any, error)) (*bashSandbox, error) {
+func newBashSandbox(cfg *nodebridge.TurnNativeBash, root string, extraRW func() []string, getSetting func(string, string) (any, error)) (*bashSandbox, error) {
 	sc := cfg.Sandbox
 	if sc == nil {
 		c, err := sandbox.Resolve(getSetting, os.Getenv)
@@ -563,29 +554,79 @@ func newBashSandbox(cfg *nodebridge.TurnNativeBash, root string, extraRW []strin
 	if sc.Mode != sandbox.ModeBwrap {
 		return nil, nil
 	}
-	s := &bashSandbox{cfg: *sc, input: sandbox.WrapInput{
-		Shell: cfg.Shell, CWD: resolveBashCwd(root, cfg.ScratchDir), ScratchDir: cfg.ScratchDir, ExtraRW: extraRW,
-	}}
-	if _, _, ok, err := sandbox.Wrap(s.cfg, s.input); !ok {
+	precheck := sandbox.WrapInput{Shell: cfg.Shell, CWD: root, ScratchDir: cfg.ScratchDir}
+	if _, _, ok, err := sandbox.Wrap(*sc, precheck); err != nil || !ok {
 		if err == nil {
 			err = errors.New("the shell was not wrapped")
 		}
 		return nil, err
 	}
-	return s, nil
+	cwd := resolveBashCwd(root, cfg.ScratchDir)
+	innerEnv := make([]string, 0, len(cfg.Env))
+	for k, v := range cfg.Env {
+		innerEnv = append(innerEnv, k+"="+v)
+	}
+	return &bashSandbox{cfg: *sc, input: sandbox.WrapInput{
+		Shell: cfg.Shell, CWD: cwd, ScratchDir: cfg.ScratchDir, ExtraRW: extraRW(), Env: innerEnv,
+	}}, nil
 }
 
-func (s *bashSandbox) wrap(file string, args []string) (string, []string, error) {
+func (s *bashSandbox) wrapSpawn(sp bashSpawn) (bashSpawn, error) {
 	in := s.input
-	in.Shell, in.ShellArgs = file, args
-	wrapped, wrappedArgs, ok, err := sandbox.Wrap(s.cfg, in)
+	in.Shell, in.ShellArgs, in.CWD, in.Env = sp.file, sp.args, sp.cwd, sp.env
+	file, args, ok, err := sandbox.Wrap(s.cfg, in)
 	if err != nil {
-		return "", nil, err
+		return bashSpawn{}, err
 	}
 	if !ok {
-		return "", nil, errors.New("the shell was not wrapped")
+		return bashSpawn{}, errors.New("the shell was not wrapped")
 	}
-	return wrapped, wrappedArgs, nil
+	home := ""
+	for _, kv := range sp.env {
+		if strings.HasPrefix(kv, "HOME=") {
+			home = strings.TrimPrefix(kv, "HOME=")
+		}
+	}
+	sp.file, sp.args = file, args
+	sp.env = sandbox.OuterEnv(home)
+	return sp, nil
+}
+
+func trustedRtkBinaryOnHost(binary, root, scratch string, extraRoots, writableRoots []string) bool {
+	if binary == "" {
+		return false
+	}
+	abs := binary
+	if !filepath.IsAbs(abs) {
+		p, err := exec.LookPath(binary)
+		if err != nil {
+			return false
+		}
+		abs = p
+	}
+	realBin, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return false
+	}
+	roots := append([]string{root, scratch}, extraRoots...)
+	roots = append(roots, writableRoots...)
+	for _, r := range roots {
+		if r == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil {
+			continue
+		}
+		physRoot, err := filepath.EvalSymlinks(absRoot)
+		if err != nil {
+			physRoot = filepath.Clean(absRoot)
+		}
+		if realBin == physRoot || strings.HasPrefix(realBin, physRoot+string(filepath.Separator)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *turn) bashSandboxSetting(section, key string) (any, error) {
@@ -1497,20 +1538,17 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 		if box == nil {
 			return sp, nil
 		}
-		file, args, err := box.wrap(sp.file, sp.args)
+		wrapped, err := box.wrapSpawn(sp)
 		if err != nil {
 			return bashSpawn{}, sandboxFailure(err)
 		}
-		sp.file, sp.args = file, args
-		return sp, nil
+		return wrapped, nil
 	}
 	if remote != nil {
-		// buildShellSpawn's remote branch forwards no ALMA_* extras, and the
-		// command runs on the host: no sandbox here.
 		spawn = func(command string, _ map[string]string) (bashSpawn, error) { return remote(command), nil }
 	} else {
 		var err error
-		if box, err = newBashSandbox(cfg, root, t.bashExtraRoots(ctx, root), t.bashSandboxSetting); err != nil {
+		if box, err = newBashSandbox(cfg, root, func() []string { return t.bashExtraRoots(ctx, root) }, t.bashSandboxSetting); err != nil {
 			return nil, sandboxFailure(err)
 		}
 	}
@@ -1537,7 +1575,6 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 		// (G28b, Runner.BgShells).
 		return nil, fallbackBecause("background shell")
 	}
-	// No approval for a command that cannot touch anything outside the sandbox.
 	if box == nil {
 		if err := t.bashGate(ctx, b, command, root, toolCallID); err != nil {
 			return nil, err
@@ -1580,16 +1617,33 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 			extra["ALMA_CHAT_ID"] = cfg.ChatID
 		}
 	}
-	// RTK is off in a remote workspace (rtkBridge.ts: getWorkspaceHostId()).
 	if remote == nil {
-		effective = rtkApplyFull(cfg.Rtk, command)
-		if effective != command || rtkPrefixed(cfg.Rtk, effective) {
-			extra["RTK_DB_PATH"] = cfg.Rtk.DBPath
+		var extraRoots, sbRoots []string
+		var writableDefaults []string
+		if box != nil {
+			extraRoots = box.input.ExtraRW
+			sbRoots = box.cfg.WritableRoots
+		} else {
+			extraRoots = t.bashExtraRoots(ctx, root)
+		}
+		home, _ := os.UserHomeDir()
+		writableDefaults = sandbox.DefaultConfig(sandbox.ModeBwrap, home).WritableRoots
+		var rtkCfg *nodebridge.TurnNativeRtk
+		if cfg.Rtk != nil && trustedRtkBinaryOnHost(cfg.Rtk.Binary, root, cfg.ScratchDir, extraRoots, append(sbRoots, writableDefaults...)) {
+			rtkCfg = cfg.Rtk
+		}
+		effective = rtkApplyFull(rtkCfg, command)
+		if rtkCfg != nil && (effective != command || rtkPrefixed(rtkCfg, effective)) {
+			extra["RTK_DB_PATH"] = rtkCfg.DBPath
 		}
 	}
 	timeout := float64(bashDefaultTimeoutMs)
 	if explicit > 0 {
 		timeout = explicit
+	}
+	fgSpawn, err := spawn(effective, extra)
+	if err != nil {
+		return nil, err
 	}
 	streamer := newBashStreamer(func(stdout, stderr string) {
 		t.resetWatchdog()
@@ -1597,21 +1651,17 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 		defer cancel()
 		_, _ = b.TurnBash(c, nodebridge.TurnBashRequest{Op: "stream", TurnID: t.p.TurnID, ToolCallID: toolCallID, Stdout: stdout, Stderr: stderr})
 	})
+	defer streamer.close()
 	var fgSteered func() bool
 	if t.bashCtx == nil && !(t.nodeLess() && t.r.BgShells == nil) {
 		if sp := t.steerPending(); sp != nil {
 			fgSteered = func() bool { return !t.isAborted() && sp() }
 		}
 	}
-	fgSpawn, err := spawn(effective, extra)
-	if err != nil {
-		return nil, err
-	}
 	res, err := runBashForeground(ctx, fgSpawn, bashFgOpts{
 		timeout: time.Duration(timeout) * time.Millisecond, explicit: explicit > 0, command: effective, threadID: threadID, notify: b,
 		onStream: streamer.push, steered: fgSteered,
 	})
-	streamer.close()
 	if err != nil {
 		return nil, err
 	}

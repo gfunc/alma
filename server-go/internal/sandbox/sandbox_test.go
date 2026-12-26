@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,15 +12,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// The tests that need real mounts keep their files in /var/tmp: it is on the
-// root filesystem, so a sandbox without a writable bind sees it read-only,
-// while t.TempDir() is under /tmp, which the sandbox replaces with a tmpfs.
-
+// outsideTmp puts fixtures on the root filesystem, outside the sandbox's private tmpfs /tmp.
 func outsideTmp(t *testing.T, pattern string) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/var/tmp", pattern)
@@ -54,12 +53,15 @@ func hasPath(p string) bool {
 
 func realBwrap(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("bwrap is Linux-only")
+	}
 	p, err := exec.LookPath(DefaultBwrapPath)
 	if err != nil {
-		t.Skipf("bwrap is not installed at %s", DefaultBwrapPath)
+		t.Fatalf("bwrap is required at %s: %v", DefaultBwrapPath, err)
 	}
 	if out, err := exec.Command(p, "--ro-bind", "/", "/", "--", "/bin/true").CombinedOutput(); err != nil {
-		t.Skipf("bwrap cannot start a sandbox here: %v %s", err, out)
+		t.Fatalf("bwrap cannot start a sandbox here: %v %s", err, out)
 	}
 	return p
 }
@@ -77,20 +79,20 @@ func envList(kv map[string]string) []string {
 	return out
 }
 
-// runWrapped executes Wrap's argv for real and returns what came out.
 func runWrapped(t *testing.T, cfg Config, in WrapInput, env map[string]string) result {
 	t.Helper()
+	base := map[string]string{"PATH": "/usr/bin:/bin"}
+	for k, v := range env {
+		base[k] = v
+	}
+	in.Env = envList(base)
 	file, args, sandboxed, err := Wrap(cfg, in)
 	if err != nil || !sandboxed {
 		t.Fatalf("Wrap: sandboxed=%v err=%v", sandboxed, err)
 	}
 	cmd := exec.Command(file, args...)
 	cmd.Dir = in.CWD
-	base := map[string]string{"PATH": "/usr/bin:/bin"}
-	for k, v := range env {
-		base[k] = v
-	}
-	cmd.Env = envList(base)
+	cmd.Env = OuterEnv(base["HOME"])
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -105,8 +107,7 @@ func runWrapped(t *testing.T, cfg Config, in WrapInput, env map[string]string) r
 	return result{stdout.String(), stderr.String(), code}
 }
 
-// TestSandboxHelper is the probe a test runs inside the sandbox: this test
-// binary again, started with -test.run. ALMA_SANDBOX_TEST_OP names it.
+// TestSandboxHelper is the subprocess probe entry selected by ALMA_SANDBOX_TEST_OP.
 func TestSandboxHelper(t *testing.T) {
 	op := os.Getenv("ALMA_SANDBOX_TEST_OP")
 	if op == "" {
@@ -139,8 +140,6 @@ func TestSandboxHelper(t *testing.T) {
 	os.Exit(code)
 }
 
-// probeBin copies this test binary next to the sandbox's writable scratch
-// dir, where the sandboxed probe can execute it.
 func probeBin(t *testing.T, dir string) string {
 	t.Helper()
 	exe, err := os.Executable()
@@ -262,7 +261,8 @@ func TestWrapArgvOrder(t *testing.T) {
 		MaskDirs:      []string{vault, missing},
 	}
 	in := WrapInput{Shell: "/bin/bash", ShellArgs: []string{"-l", "-c", "echo x"}, CWD: cwd, ScratchDir: scratch,
-		ExtraRW: []string{filepath.Join(base, "xrw")}, ExtraRO: []string{filepath.Join(base, "xro")}}
+		ExtraRW: []string{filepath.Join(base, "xrw")}, ExtraRO: []string{filepath.Join(base, "xro")},
+		Env: []string{"PATH=/usr/bin:/bin", "HOME=" + base}}
 	xrw := mkdir(t, filepath.Join(base, "xrw"))
 	xro := mkdir(t, filepath.Join(base, "xro"))
 
@@ -283,6 +283,9 @@ func TestWrapArgvOrder(t *testing.T) {
 		"--ro-bind", xro, xro,
 		"--ro-bind", "/dev/null", secret,
 		"--tmpfs", vault,
+		"--clearenv",
+		"--setenv", "PATH", "/usr/bin:/bin",
+		"--setenv", "HOME", base,
 		"--setenv", "TMPDIR", scratch,
 		"--", "/bin/bash", "-l", "-c", "echo x",
 	}
@@ -294,16 +297,11 @@ func TestWrapArgvOrder(t *testing.T) {
 			t.Fatalf("a path that does not exist (%s) reached bwrap, which refuses to start", m)
 		}
 	}
-	// bwrap mounts in argument order. The root bind comes before --proc and
-	// --dev, or it covers them with the host's: /dev/null stops being
-	// writable and /proc lists every host process instead of the namespace's.
 	iRoot, iProc, iDev := slices.Index(args, "--ro-bind"), slices.Index(args, "--proc"), slices.Index(args, "--dev")
 	iFirstBind := slices.Index(args, "--bind")
 	if !(iRoot < iProc && iProc < iDev && iDev < iFirstBind) {
 		t.Fatalf("root, proc, dev must precede every other mount: root=%d proc=%d dev=%d first bind=%d", iRoot, iProc, iDev, iFirstBind)
 	}
-	// Masks come after every writable and read-only bind, so a secret inside
-	// a writable directory stays hidden.
 	iMaskFile := slices.Index(args, "/dev/null") - 1
 	iMaskDir := lastIndex(args, "--tmpfs")
 	for i, a := range args {
@@ -498,8 +496,8 @@ func TestWrapRealSandboxSocketMask(t *testing.T) {
 func TestWrapRealSandboxDockerSocketIsMasked(t *testing.T) {
 	realBwrap(t)
 	const sock = "/run/docker.sock"
-	if !dialOK(t, sock) {
-		t.Skip("no docker daemon answers at " + sock)
+	if fi, err := os.Stat(sock); err != nil || fi.IsDir() {
+		t.Fatalf("docker socket path %s missing or not a file/socket: %v", sock, err)
 	}
 	scratch := mkdir(t, "/tmp/u2-scratch-docker-"+fmt.Sprint(os.Getpid()))
 	t.Cleanup(func() { os.RemoveAll(scratch) })
@@ -555,8 +553,8 @@ func TestResolvePrecedence(t *testing.T) {
 		t.Fatalf("default: %+v %v", cfg, err)
 	}
 	bwrapSetting := settingsOf(map[string]map[string]any{"sandbox": {"mode": "bwrap", "bwrapPath": "/opt/bwrap-from-settings"}})
-	if cfg, err := Resolve(bwrapSetting, os.Getenv); err != nil || cfg.Mode != ModeBwrap || cfg.BwrapPath != "/opt/bwrap-from-settings" {
-		t.Fatalf("settings: %+v %v", cfg, err)
+	if cfg, err := Resolve(bwrapSetting, os.Getenv); err != nil || cfg.Mode != ModeBwrap || cfg.BwrapPath != DefaultBwrapPath {
+		t.Fatalf("settings mode must not replace launcher: %+v %v", cfg, err)
 	}
 	t.Setenv(EnvMode, "off")
 	if cfg, err := Resolve(bwrapSetting, os.Getenv); err != nil || cfg.Mode != ModeOff {
@@ -570,6 +568,10 @@ func TestResolvePrecedence(t *testing.T) {
 	t.Setenv(EnvBwrap, "/opt/bwrap-from-env")
 	if cfg, err := Resolve(bwrapSetting, os.Getenv); err != nil || cfg.BwrapPath != "/opt/bwrap-from-env" {
 		t.Fatalf("env bwrap path must win: %+v %v", cfg, err)
+	}
+	t.Setenv(EnvBwrap, "relative/bwrap")
+	if _, err := Resolve(bwrapSetting, os.Getenv); err == nil {
+		t.Fatal("relative ALMA_SANDBOX_BWRAP must be rejected by Resolve")
 	}
 }
 
@@ -589,14 +591,14 @@ func TestResolveRejectsUnknownModes(t *testing.T) {
 	}
 }
 
-func TestResolveAddsSettingsListsToTheDefaults(t *testing.T) {
+func TestResolveIgnoresSettingsMountLists(t *testing.T) {
 	home := mkdir(t, filepath.Join(t.TempDir(), "home"))
 	t.Setenv("HOME", home)
 	t.Setenv(EnvMode, "")
 	t.Setenv(EnvBwrap, "")
 	m := map[string]map[string]any{"sandbox": {
 		"mode":          "bwrap",
-		"writableRoots": []any{"/srv/data", 7, ""},
+		"writableRoots": []any{"/", "/srv/data"},
 		"readOnlyPaths": []any{"/srv/ro"},
 		"maskFiles":     []any{"/srv/secret"},
 		"maskDirs":      []any{"/srv/vault"},
@@ -605,44 +607,39 @@ func TestResolveAddsSettingsListsToTheDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, got := range map[string][]string{
-		"writableRoots": cfg.WritableRoots, "readOnlyPaths": cfg.ReadOnlyPaths, "maskFiles": cfg.MaskFiles, "maskDirs": cfg.MaskDirs,
-	} {
-		if len(got) == 0 {
-			t.Fatalf("%s is empty", name)
-		}
+	if slices.Contains(cfg.WritableRoots, "/srv/data") || slices.Contains(cfg.WritableRoots, "/") ||
+		slices.Contains(cfg.ReadOnlyPaths, "/srv/ro") || slices.Contains(cfg.MaskFiles, "/srv/secret") || slices.Contains(cfg.MaskDirs, "/srv/vault") {
+		t.Fatalf("settings mount overrides reached config: %+v", cfg)
 	}
-	if last := cfg.WritableRoots[len(cfg.WritableRoots)-1]; last != "/srv/data" {
-		t.Fatalf("writableRoots %q", cfg.WritableRoots)
-	}
-	if !slices.Equal(cfg.WritableRoots[:2], []string{filepath.Join(home, "Projects"), filepath.Join(home, ".cache")}) {
-		t.Fatalf("the defaults are gone: %q", cfg.WritableRoots)
-	}
-	if !slices.Contains(cfg.ReadOnlyPaths, "/srv/ro") || !slices.Contains(cfg.MaskFiles, "/srv/secret") || !slices.Contains(cfg.MaskDirs, "/srv/vault") {
-		t.Fatalf("lists: ro=%q files=%q dirs=%q", cfg.ReadOnlyPaths, cfg.MaskFiles, cfg.MaskDirs)
+	if !slices.Equal(cfg.WritableRoots, []string{filepath.Join(home, "Projects"), filepath.Join(home, ".cache")}) {
+		t.Fatalf("default writable roots changed: %q", cfg.WritableRoots)
 	}
 }
 
-func TestResolveUnreadableSettingIsUnset(t *testing.T) {
+func TestResolveUnreadableSettingFailsClosed(t *testing.T) {
 	home := mkdir(t, filepath.Join(t.TempDir(), "home"))
 	t.Setenv("HOME", home)
 	t.Setenv(EnvMode, "")
 	t.Setenv(EnvBwrap, "")
 	unreadable := func(string, string) (any, error) { return nil, errors.New("database is locked") }
-	if cfg, err := Resolve(unreadable, os.Getenv); err != nil || cfg.Mode != ModeOff {
-		t.Fatalf("unreadable settings: %+v %v", cfg, err)
+	if cfg, err := Resolve(unreadable, os.Getenv); err == nil {
+		t.Fatalf("unreadable settings must fail closed, got %+v", cfg)
 	}
 	t.Setenv(EnvMode, "bwrap")
 	if cfg, err := Resolve(unreadable, os.Getenv); err != nil || cfg.Mode != ModeBwrap {
-		t.Fatalf("env still applies: %+v %v", cfg, err)
+		t.Fatalf("env bwrap must not read failing settings: %+v %v", cfg, err)
+	}
+	t.Setenv(EnvMode, "off")
+	if cfg, err := Resolve(unreadable, os.Getenv); err != nil || cfg.Mode != ModeOff {
+		t.Fatalf("explicit env off must stay off without settings read: %+v %v", cfg, err)
 	}
 }
 
-// dockerMasks is the docker socket and the credential files, spelled
-// /var/run/docker.sock too only where /var/run is a directory of its own.
 func dockerMasks(creds ...string) []string {
 	files := []string{"/run/docker.sock"}
-	if fi, err := os.Lstat("/var/run"); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+	runPhys, _ := filepath.EvalSymlinks("/run")
+	varRunPhys, varErr := filepath.EvalSymlinks("/var/run")
+	if varErr != nil || filepath.Clean(varRunPhys) != filepath.Clean(runPhys) {
 		files = append(files, "/var/run/docker.sock")
 	}
 	return append(files, creds...)
@@ -650,12 +647,31 @@ func dockerMasks(creds ...string) []string {
 
 func TestDefaultConfig(t *testing.T) {
 	home := mkdir(t, filepath.Join(t.TempDir(), "home"))
+	t.Setenv("ALMA_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	qwenpawDir := filepath.Join(home, ".qwenpaw")
+	qwenpaw := filepath.Join(qwenpawDir, "workspaces", "default")
+	wantMasks := dockerMasks(
+		filepath.Join(qwenpaw, "credentials.yaml"), filepath.Join(qwenpaw, "agent.json"),
+		filepath.Join(qwenpawDir, "config.json"), filepath.Join(qwenpawDir, "nm-bridge.json"),
+		filepath.Join(qwenpawDir, "credentials.yaml"), filepath.Join(qwenpawDir, "agent.json"),
+	)
+	for _, d := range []string{filepath.Join(home, ".local", "share", "alma"), filepath.Join(home, ".config", "alma")} {
+		wantMasks = append(wantMasks, filepath.Join(d, "tool-cookies.json"), filepath.Join(d, "chat_threads.db"))
+	}
 	cfg := DefaultConfig(ModeBwrap, home)
 	if cfg.BwrapPath != DefaultBwrapPath ||
 		!slices.Equal(cfg.WritableRoots, []string{filepath.Join(home, "Projects"), filepath.Join(home, ".cache")}) ||
-		!slices.Equal(cfg.ReadOnlyPaths, []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".config", "gh")}) ||
-		!slices.Equal(cfg.MaskFiles, dockerMasks(filepath.Join(home, ".qwenpaw", "workspaces", "default", "credentials.yaml"), filepath.Join(home, ".qwenpaw", "workspaces", "default", "agent.json"))) ||
-		!slices.Equal(cfg.MaskDirs, []string{filepath.Join(home, ".gnupg"), filepath.Join(home, ".aws"), filepath.Join(home, ".openclaw"), filepath.Join(home, ".openviking"), filepath.Join(home, ".local", "share", "keyrings")}) {
+		!slices.Equal(cfg.ReadOnlyPaths, []string{
+			filepath.Join(home, ".ssh"), filepath.Join(home, ".config", "gh"),
+			filepath.Join(qwenpaw, "bilibili", "agentresearch", ".ovkey"), filepath.Join(qwenpaw, "bilibili", ".ovkey"),
+		}) ||
+		!slices.Equal(cfg.MaskFiles, wantMasks) ||
+		!slices.Equal(cfg.MaskDirs, []string{
+			filepath.Join(home, ".gnupg"), filepath.Join(home, ".aws"), filepath.Join(home, ".openclaw"),
+			filepath.Join(home, ".openviking"), filepath.Join(home, ".local", "share", "keyrings"), filepath.Join(home, ".qwenpaw.secret"),
+		}) {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 	bili := mkdir(t, filepath.Join(home, ".qwenpaw", "workspaces", "default", "bilibili"))
@@ -667,8 +683,6 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
-// TestSandboxEchoOverheadProbe prints the spawn overhead of a sandboxed
-// `echo ok` next to a bare one. U2_PERF_PROBE=1 runs it.
 func TestSandboxEchoOverheadProbe(t *testing.T) {
 	if os.Getenv("U2_PERF_PROBE") != "1" {
 		t.Skip("set U2_PERF_PROBE=1 to measure")
@@ -676,33 +690,56 @@ func TestSandboxEchoOverheadProbe(t *testing.T) {
 	bwrap := realBwrap(t)
 	scratch := mkdir(t, "/tmp/u2-scratch-perf-"+fmt.Sprint(os.Getpid()))
 	t.Cleanup(func() { os.RemoveAll(scratch) })
-	cfg := Config{Mode: ModeBwrap, BwrapPath: bwrap}
-	file, args, _, err := Wrap(cfg, WrapInput{Shell: "/bin/bash", ShellArgs: []string{"-c", "echo ok"}, ScratchDir: scratch})
+	home, _ := os.UserHomeDir()
+	cfg := DefaultConfig(ModeBwrap, home)
+	cfg.BwrapPath = bwrap
+	in := WrapInput{Shell: "/bin/bash", ShellArgs: []string{"-c", "echo ok"}, ScratchDir: scratch, Env: []string{"PATH=/usr/bin:/bin", "HOME=" + home}}
+	file, args, _, err := Wrap(cfg, in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	plain := []string{"/bin/bash", "-c", "echo ok"}
 	boxed := append([]string{file}, args...)
+	if os.Getenv("U2_PERF_PRINT_ARGV") == "1" {
+		raw, _ := json.Marshal(map[string]any{"bare": plain, "boxed": boxed, "env": OuterEnv(home)})
+		fmt.Println("U2PERF-ARGV " + string(raw))
+		return
+	}
+	mounts := 0
+	for _, a := range args {
+		if a == "--bind" || a == "--ro-bind" || a == "--tmpfs" || a == "--proc" || a == "--dev" {
+			mounts++
+		}
+	}
+	errCount := 0
 	timeit := func(argv []string) float64 {
 		start := time.Now()
 		cmd := exec.Command(argv[0], argv[1:]...)
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd.Env = OuterEnv(home)
 		out, err := cmd.CombinedOutput()
-		ms := float64(time.Since(start).Microseconds()) / 1000
-		if err != nil || strings.TrimSpace(string(out)) != "ok" {
-			t.Fatalf("%s: %v %q", argv[0], err, out)
+		ms := float64(time.Since(start).Nanoseconds()) / 1e6
+		if err != nil || string(out) != "ok\n" {
+			errCount++
 		}
 		return ms
 	}
-	const warm, n = 5, 35
+	warm, n := 5, 30
+	if v, err := strconv.Atoi(os.Getenv("U2_PERF_N")); err == nil && v > 0 {
+		n = v
+	}
 	for i := 0; i < warm; i++ {
 		timeit(plain)
 		timeit(boxed)
 	}
 	var bare, box []float64
 	for i := 0; i < n; i++ {
-		bare = append(bare, timeit(plain))
-		box = append(box, timeit(boxed))
+		if i%2 == 0 {
+			bare = append(bare, timeit(plain))
+			box = append(box, timeit(boxed))
+		} else {
+			box = append(box, timeit(boxed))
+			bare = append(bare, timeit(plain))
+		}
 	}
 	median := func(v []float64) float64 {
 		s := slices.Clone(v)
@@ -717,12 +754,32 @@ func TestSandboxEchoOverheadProbe(t *testing.T) {
 		slices.Sort(s)
 		return s[(95*len(s)+99)/100-1]
 	}
+	minMax := func(v []float64) (float64, float64) {
+		s := slices.Clone(v)
+		slices.Sort(s)
+		return s[0], s[len(s)-1]
+	}
 	var diffs []float64
 	for i := range bare {
 		diffs = append(diffs, box[i]-bare[i])
 	}
-	fmt.Printf("U2 perf: bare echo median %.3f ms p95 %.3f ms; sandboxed echo median %.3f ms p95 %.3f ms; paired diff median %.3f ms (n=%d, warmup=%d)\n",
-		median(bare), p95(bare), median(box), p95(box), median(diffs), n, warm)
+	bMin, bMax := minMax(bare)
+	sMin, sMax := minMax(box)
+	dMin, dMax := minMax(diffs)
+	summary := map[string]any{
+		"n": n, "warmup": warm, "errors": errCount, "mounts": mounts,
+		"bare_median": median(bare), "bare_p95": p95(bare), "bare_min": bMin, "bare_max": bMax,
+		"box_median": median(box), "box_p95": p95(box), "box_min": sMin, "box_max": sMax,
+		"paired_diff_median": median(diffs), "paired_diff_min": dMin, "paired_diff_max": dMax,
+		"median_of_medians_diff": median(box) - median(bare),
+	}
+	raw, _ := json.Marshal(summary)
+	fmt.Println("U2PERF-JSON " + string(raw))
+	fmt.Printf("U2 perf: bare echo median %.3f ms p95 %.3f ms; sandboxed echo median %.3f ms p95 %.3f ms; paired diff median %.3f ms (n=%d, warmup=%d, errors=%d)\n",
+		median(bare), p95(bare), median(box), p95(box), median(diffs), n, warm, errCount)
+	if errCount > 0 {
+		t.Fatalf("%d runs errored or returned wrong output", errCount)
+	}
 	if d := median(diffs); d > 80 {
 		t.Fatalf("sandbox adds %.3f ms median, budget 80 ms", d)
 	}
@@ -739,26 +796,23 @@ func exitCode(err error) int {
 	return -1
 }
 
-// TestHerdrWrapperScript covers scripts/sandbox/alma-sandbox-shell.sh, the
-// shell herdr-core starts when its config names it: it must refuse to start
-// without bwrap, and give bwrap the mounts Wrap gives for the same home.
 func TestHerdrWrapperScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("a POSIX shell script")
+	if runtime.GOOS != "linux" {
+		t.Skip("bwrap wrapper is Linux-only")
 	}
 	script, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "sandbox", "alma-sandbox-shell.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("/bin/sh", "-n", script).CombinedOutput(); err != nil {
-		t.Fatalf("sh -n: %v %s", err, out)
+	if out, err := exec.Command("/bin/bash", "-n", script).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n: %v %s", err, out)
 	}
 	if st, err := os.Stat(script); err != nil || st.Mode().Perm()&0o111 != 0o111 {
 		t.Fatalf("the script is not executable: %v %v", st, err)
 	}
 	runScript := func(env map[string]string, args ...string) result {
 		t.Helper()
-		cmd := exec.Command("/bin/sh", append([]string{script}, args...)...)
+		cmd := exec.Command(script, args...)
 		cmd.Env = envList(env)
 		cmd.Dir = env["PWD"]
 		var stdout, stderr bytes.Buffer
@@ -767,7 +821,6 @@ func TestHerdrWrapperScript(t *testing.T) {
 		return result{stdout.String(), stderr.String(), code}
 	}
 
-	// Without an executable bwrap the shell after it never starts.
 	sentinel := filepath.Join(t.TempDir(), "sentinel")
 	env := map[string]string{"PATH": "/usr/bin:/bin", "HOME": t.TempDir(), "ALMA_SANDBOX_BWRAP": filepath.Join(t.TempDir(), "no", "bwrap")}
 	r := runScript(env, "/bin/sh", "-c", "touch '"+sentinel+"'")
@@ -775,20 +828,22 @@ func TestHerdrWrapperScript(t *testing.T) {
 		t.Fatalf("missing bwrap: code=%d out=%q err=%q sentinel=%v", r.code, r.stdout, r.stderr, hasPath(sentinel))
 	}
 
-	// The mounts: a stand-in bwrap writes the argv it was given. The home
-	// directory sits outside /tmp, which the sandbox makes private.
 	base := outsideTmp(t, "u2-herdr-*")
 	home := mkdir(t, filepath.Join(base, "home dir"))
 	cwd := mkdir(t, filepath.Join(home, "pane cwd"))
+	scratch := mkdir(t, filepath.Join(base, "scratch"))
 	writeFile(t, filepath.Join(home, ".qwenpaw", "workspaces", "default", "credentials.yaml"), "x")
 	mkdir(t, filepath.Join(home, ".gnupg"))
 	mkdir(t, filepath.Join(home, "Projects"))
 	recorded := filepath.Join(base, "argv.txt")
-	bwrap := writeFile(t, filepath.Join(base, "bin dir", "bwrap"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$U2_RECORDED\"\n")
+	bwrap := writeFile(t, filepath.Join(base, "bin dir", "bwrap"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+recorded+"'\n")
 	if err := os.Chmod(bwrap, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": home, "ALMA_SANDBOX_BWRAP": bwrap, "U2_RECORDED": recorded, "PWD": cwd}
+	env = map[string]string{
+		"PATH": "/usr/bin:/bin", "HOME": home, "TERM": "xterm-256color", "SHELL": "/bin/bash",
+		"ALMA_SANDBOX_BWRAP": bwrap, "ALMA_SANDBOX_SCRATCH": scratch, "PWD": cwd,
+	}
 	if r := runScript(env, "/bin/bash", "--login"); r.code != 0 {
 		t.Fatalf("stand-in bwrap: code=%d out=%q err=%q", r.code, r.stdout, r.stderr)
 	}
@@ -798,7 +853,13 @@ func TestHerdrWrapperScript(t *testing.T) {
 	}
 	got := strings.Split(strings.TrimSuffix(string(lines), "\n"), "\n")
 	t.Setenv("HOME", home)
-	_, want, _, err := Wrap(DefaultConfig(ModeBwrap, home), WrapInput{Shell: "/bin/bash", ShellArgs: []string{"--login"}, CWD: cwd})
+	t.Setenv("ALMA_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	_, want, _, err := Wrap(DefaultConfig(ModeBwrap, home), WrapInput{
+		Shell: "/bin/bash", ShellArgs: []string{"--login"}, CWD: cwd, ScratchDir: scratch,
+		Env: []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TERM=xterm-256color", "SHELL=/bin/bash"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,8 +870,6 @@ func TestHerdrWrapperScript(t *testing.T) {
 		t.Fatalf("the shell and its arguments go after -- once: %q", tail)
 	}
 
-	// With the real bwrap the shell runs in the sandbox: the home directory
-	// is read-only there.
 	realBwrap(t)
 	env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": home, "ALMA_SANDBOX_BWRAP": DefaultBwrapPath, "PWD": cwd}
 	target := filepath.Join(home, "ro.txt")

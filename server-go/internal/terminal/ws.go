@@ -10,7 +10,9 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
 // WS serves /ws/terminal/<session id> (the Node server's terminal branch
@@ -83,6 +85,10 @@ func IsTerminalSocket(r *http.Request) bool {
 }
 
 func (h *WS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !sandbox.TerminalPeerAllowed(r) {
+		httpx.JSON(w, r, http.StatusForbidden, errBody(sandbox.TerminalForbiddenMessage))
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	err := h.WaitReady(ctx)
 	cancel()
