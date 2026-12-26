@@ -224,6 +224,7 @@ import { configuredEngine, installEnv } from './tts/mlx/runtime';
 import { saveReferenceAudio } from './tts/mlx/voice';
 import {
     memoryService,
+    openVikingMemorySourceEnabled,
     type EmbeddingProvider,
     formatMemoriesForContext,
     MEMORY_SUMMARIZATION_PROMPT,
@@ -616,6 +617,8 @@ import { generateImageInGo, useGoImageGen, type GoImageBranch } from './go-image
 import { autoSkills, gateSkillTool, searchableBuiltins } from './turn-skill-gate';
 import { goSkillAnalysisOn, useGoSkillAnalysis } from './go-skill-analysis';
 import { goMemoryRetrievalOn, retrieveMemoriesInGo, useGoMemoryRetrieval, type MemoryRetrievalProgress } from './go-memory-retrieval';
+import { handoffOpenVikingTurnToGo, openVikingGoBridgeBaseUrl, openVikingLocalActionRefusal, runNodeOpenVikingTurnMemory } from './memory-openviking-guards';
+import { retrieveOpenVikingForContextNode } from './memory-openviking-retrieve';
 import { formatMcpMemories, mcpMemorySearch, mcpMemoryServer, threadProjectFolder } from './mcpMemory';
 import { analyzeToolsForMessage, toolPicksOrFallback, type ToolAnalysisProgress, type ToolAnalysisResult, type ContextMessage, type AnalyzableToolKey } from './tool-analysis';
 import { analyzeSkillsForMessage, type SkillAnalysisProgress, type SkillAnalysisResult, skillsToSkillInfo } from './skill-analysis';
@@ -9152,6 +9155,7 @@ export class APIServer {
         this.app.get('/api/memories/:id', this.getMemory.bind(this));
         this.app.post('/api/memories', this.createMemory.bind(this));
         this.app.post('/api/memories/search', this.searchMemories.bind(this));
+        this.app.post('/api/memories/ov-afterturn', this.ovAfterTurnHandoffRoute.bind(this));
         this.app.post('/api/memories/rebuild', this.rebuildMemoryEmbeddings.bind(this));
         this.app.post('/api/memories/cancel-rebuild', this.cancelRebuild.bind(this));
         // Sleep system routes — define before /api/memories/:id so that
@@ -26460,6 +26464,14 @@ Output ONLY the folder name, nothing else.`,
         return [primaryUserId];
     }
 
+    private isOpenVikingMemory(): boolean {
+        try {
+            return openVikingMemorySourceEnabled(databaseService.getSettings()?.settingsData);
+        } catch {
+            return false;
+        }
+    }
+
     private getMemorySettings(): {
         enabled: boolean;
         autoSummarize: boolean;
@@ -26664,6 +26676,32 @@ English only. Match the storage format. No quotes around output.`,
                 if (fromGo) return fromGo;
             } catch (error) {
                 console.warn('[Memory] Go retrieval failed, retrieving in Node:', error);
+            }
+        }
+        if (this.isOpenVikingMemory()) {
+            const thread = databaseService.getThreadById(threadId);
+            if (thread?.isIncognito) return { context: '', usedMemories: [] };
+            const ms = this.getMemorySettings();
+            if (!ms.enabled || !ms.autoRetrieve) return { context: '', usedMemories: [] };
+            onProgress?.({ stage: 'retrieving', message: 'Retrieving memories...' });
+            try {
+                const ovRes = await retrieveOpenVikingForContextNode({
+                    message: userMessage,
+                    threadId,
+                    botId: (thread as { botId?: string | null } | undefined)?.botId || '',
+                    botScoped: true,
+                    settingsData: databaseService.getSettings()?.settingsData,
+                });
+                onProgress?.({
+                    stage: 'ready',
+                    message: ovRes.usedMemories.length > 0 ? 'Memories retrieved' : 'No memories found',
+                    retrievedMemories: ovRes.usedMemories,
+                });
+                return ovRes;
+            } catch (error) {
+                console.warn('[Memory] OpenViking Node retrieval failed:', error);
+                onProgress?.({ stage: 'ready', message: 'Memory retrieval failed', retrievedMemories: [] });
+                return { context: '', usedMemories: [] };
             }
         }
         // Check if thread is in incognito mode - skip memory retrieval
@@ -27295,6 +27333,21 @@ Do NOT include any explanation, just output the title directly.${
     // memoryExtracted metadata (G5c-3: also threads-rt after-turn-node
     // 'memory', for a Go turn whose step Go hands back).
     private runTurnMemory(threadId: string, messageId: string, messages: UIMessage[], model: string, provider: Provider | null): void {
+        if (this.isOpenVikingMemory()) {
+            void runNodeOpenVikingTurnMemory({
+                goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                threadId,
+                messageId,
+                secret: GO_BRIDGE_SECRET,
+                writeExtractedMetadata: patch => {
+                    const updatedAssistantMsg = databaseService.updateMessageMetadata(messageId, patch);
+                    if (updatedAssistantMsg) {
+                        this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(this.extractAndPersistImages(updatedAssistantMsg)));
+                    }
+                },
+            }).catch(err => console.error('[Memory] OpenViking AfterTurn handoff failed:', err));
+            return;
+        }
         this.summarizeAndStoreMemories(threadId, messages, model, provider, messageId)
             .then(result => {
                 // Always mark message as having been processed for memory extraction (even if no memories were created/deleted)
@@ -27364,6 +27417,10 @@ Do NOT include any explanation, just output the title directly.${
         if (mcpMemoryServer()) {
             // The MCP server is the memory; it keeps its own (Discord: xinmm).
             console.log('[Memory] Skipping - an MCP server is the memory source');
+            return emptyResult;
+        }
+        if (this.isOpenVikingMemory()) {
+            console.log('[Memory] Skipping local extraction - OpenViking session append runs in Go');
             return emptyResult;
         }
 
@@ -35741,6 +35798,8 @@ ${memoryList}`;
     }
 
     private async getMemories(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('list', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -35778,6 +35837,8 @@ ${memoryList}`;
     }
 
     private async getMemory(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('get', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const { id } = req.params;
             const memory = memoryService.getMemoryById(id);
@@ -35794,6 +35855,8 @@ ${memoryList}`;
     }
 
     private async getMemoryStats(_req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('stats', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -35837,6 +35900,8 @@ ${memoryList}`;
     }
 
     private async rebuildMemoryEmbeddings(_req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('rebuild', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const embeddingProvider = this.getEmbeddingProvider();
             if (!embeddingProvider) {
@@ -35897,6 +35962,8 @@ ${memoryList}`;
     }
 
     private async runMemorySleepCycle(_req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('sleep-run', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             // Manual triggers bypass the cooldown but still serialize against
             // an in-flight run inside the service.
@@ -35909,6 +35976,8 @@ ${memoryList}`;
     }
 
     private async previewMemorySleepCycle(_req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('sleep-preview', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const report = await memorySleepService.previewSleepCycle();
             res.json({ success: true, report });
@@ -35940,6 +36009,8 @@ ${memoryList}`;
     }
 
     private async restoreMemoryArchiveEntry(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('restore', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const { id } = req.params;
             const embeddingProvider = this.getEmbeddingProvider();
@@ -36173,7 +36244,35 @@ ${memoryList}`;
         return null;
     }
 
+    private async ovAfterTurnHandoffRoute(req: express.Request, res: express.Response) {
+        if (!this.isOpenVikingMemory()) {
+            return res.status(400).json({ error: 'memory.source is not openviking' });
+        }
+        const body = (req.body ?? {}) as { threadId?: unknown; messageId?: unknown };
+        const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : '';
+        const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : '';
+        if (!threadId || !messageId) {
+            return res.status(400).json({ error: 'threadId and messageId are required' });
+        }
+        if (req.headers['x-alma-ov-handoff'] === '1') {
+            return res.status(503).json({ error: 'Go OpenViking AfterTurn route is unavailable while memories group is off' });
+        }
+        const out = await handoffOpenVikingTurnToGo({
+            goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+            threadId,
+            messageId,
+            secret: GO_BRIDGE_SECRET,
+        });
+        if (!out.ok || !out.memoryExtracted) {
+            const code = out.status && out.status >= 400 && out.status < 600 ? out.status : 503;
+            return res.status(code).json({ error: out.error || 'OpenViking AfterTurn failed in Go' });
+        }
+        return res.json({ ok: true, memoryExtracted: true, memoryExtractedAt: out.memoryExtractedAt });
+    }
+
     private async createMemory(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('create', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -36224,6 +36323,8 @@ ${memoryList}`;
     }
 
     private async searchMemories(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('search', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             // Check if memory service is ready
             if (!memoryService.isReady()) {
@@ -36295,6 +36396,8 @@ ${memoryList}`;
     }
 
     private async updateMemory(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('update', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const { id } = req.params;
             const { content, metadata } = req.body as {
@@ -36348,6 +36451,8 @@ ${memoryList}`;
     }
 
     private async deleteMemory_(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('delete', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const { id } = req.params;
             const success = memoryService.deleteMemory(id);
@@ -36364,6 +36469,8 @@ ${memoryList}`;
     }
 
     private async clearMemories(req: express.Request, res: express.Response) {
+        const refusal = openVikingLocalActionRefusal('clear', this.isOpenVikingMemory());
+        if (refusal) return res.status(refusal.status).json(refusal.body);
         try {
             const { threadId } = req.query as { threadId?: string };
 

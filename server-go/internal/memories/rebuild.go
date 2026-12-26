@@ -198,6 +198,13 @@ func (s *Service) cancelRebuild(w http.ResponseWriter, r *http.Request, _ []byte
 type memRow struct{ id, content string }
 
 func (s *Service) rebuild(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		o := jsonx.NewObject()
+		o.Set("success", false)
+		o.Set("error", "Embedding rebuild is not supported when memory.source is openviking")
+		httpx.JSON(w, r, 400, o)
+		return nil
+	}
 	rb := s.Rebuild
 	if !rb.owned() || s.DB == nil || s.DB() == nil {
 		return httpx.ErrDefer

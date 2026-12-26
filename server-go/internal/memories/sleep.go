@@ -436,6 +436,9 @@ type counts struct {
 
 // RunCycle is runSleepCycle(trigger).
 func (s *Sleep) RunCycle(ctx context.Context, trigger string) (any, error) {
+	if s.svc != nil && s.svc.ovActive() {
+		return nil, errors.New("sleep cycle is not supported when memory.source is openviking")
+	}
 	if !s.ready(ctx) {
 		return nil, errNotReady
 	}
@@ -597,6 +600,9 @@ func (s *Sleep) layers(ctx context.Context, runID string, settings *jsonx.Object
 
 // Preview is previewSleepCycle.
 func (s *Sleep) Preview(ctx context.Context) (*jsonx.Object, error) {
+	if s.svc != nil && s.svc.ovActive() {
+		return nil, errors.New("sleep preview is not supported when memory.source is openviking")
+	}
 	if !s.ready(ctx) {
 		return nil, errNotReady
 	}
@@ -1548,6 +1554,9 @@ func (s *Sleep) RunScheduler(ctx context.Context, waitReady func(context.Context
 }
 
 func (s *Sleep) tick(ctx context.Context) {
+	if s.svc != nil && s.svc.ovActive() {
+		return
+	}
 	s.mu.Lock()
 	busy := s.sleeping
 	s.mu.Unlock()

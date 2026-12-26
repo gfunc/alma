@@ -41,6 +41,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -89,6 +90,20 @@ type Service struct {
 	// nil that it works again (extracthealth.go).
 	Failing func(failure *jsonx.Object)
 	health  extractHealth
+
+	ovMu             sync.Mutex
+	ovClients        map[ovCacheKey]*ovBackend
+	ovSessMu         sync.Mutex
+	ovSessLocks      map[string]*ovRefLock
+	ovURIMu          sync.Mutex
+	ovURILocks       map[string]*ovRefLock
+	ovSchemaMu       sync.Mutex
+	ovTablesReady    bool
+	ovSweepMu        sync.Mutex
+	ovSweepInFlight  bool
+	ovSweepScheduled bool
+	ovTurnPruneMu    sync.Mutex
+	ovLastTurnPrune  time.Time
 }
 
 // memories table (database-schema.ts), Drizzle column order.
@@ -141,12 +156,13 @@ var sleepRunsTable = &dbrow.Table{Name: "memory_sleep_runs", Cols: []dbrow.Col{
 // the ones Go serves are literal routes here (they win over the pattern),
 // and getMemory defers the in-memory ones (status, rebuild-progress).
 func (s *Service) Register(r *router.Registry) {
-	r.Handle(http.MethodGet, "/api/memories", Group, false, s.list)
-	r.Handle(http.MethodGet, "/api/memories/stats", Group, false, s.stats)
+	r.Handle(http.MethodGet, "/api/memories", Group, false, s.listDispatch)
+	r.Handle(http.MethodGet, "/api/memories/stats", Group, false, s.statsDispatch)
 	r.Handle(http.MethodGet, "/api/memories/embedding-model", Group, false, s.embeddingModel)
 	r.Handle(http.MethodGet, "/api/memories/archive", Group, false, s.archive)
-	r.Handle(http.MethodGet, "/api/memories/:id", Group, false, s.get)
+	r.Handle(http.MethodGet, "/api/memories/:id", Group, false, s.getDispatch)
 	r.Handle(http.MethodGet, "/api/memories/sleep/runs", Group, false, s.sleepRuns)
+	r.Handle(http.MethodPost, "/api/memories/ov-afterturn", Group, true, s.ovAfterTurnHTTP)
 	s.registerWrites(r)
 	s.registerRebuild(r)
 	if s.Sleep != nil {

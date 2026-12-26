@@ -96,6 +96,9 @@ var RunPeople = runPeople
 // or none answered, which used to mark the message as extracted all the same
 // (Discord: fan, Freedom).
 func (s *Service) AfterTurn(ctx context.Context, in TurnMemory) (*jsonx.Object, error) {
+	if db := s.ovRawDB(); ovMemorySource(db) {
+		return s.afterTurnOpenViking(ctx, db, in)
+	}
 	// The extraction's model calls name the turn's chat as x-session-id.
 	created, deleted, err := s.summarizeAndStore(toolgen.WithSession(ctx, in.ThreadID), in)
 	if errors.Is(err, errNoMemoryModel) || errors.Is(err, errNotExtracted) {

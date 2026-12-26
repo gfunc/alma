@@ -165,6 +165,9 @@ func activityMemoryIDs(tx *sql.Tx) (map[string]bool, error) {
 // DELETE /api/memories?from=, which a server that doesn't know from yet
 // would answer by deleting every memory. Go only.
 func (s *Service) clearFrom(w http.ResponseWriter, r *http.Request, body []byte, _ bool) error {
+	if s.ovActive() {
+		return s.ovClear(w, r, body, false)
+	}
 	from := ""
 	if v, err := jsonx.Parse(body); err == nil {
 		if o, ok := jsonx.AsObject(v); ok && o != nil {
