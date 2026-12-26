@@ -28,7 +28,8 @@ func init() {
 	// DEFAULT_SETTINGS.memory in settingsApiService.ts, plus ?? true.
 	for k, v := range map[string]any{"memory.enabled": true, "memory.autoSummarize": true, "memory.autoRetrieve": true,
 		"memory.maxRetrievedMemories": float64(5), "memory.similarityThreshold": 0.1, "memory.queryRewriting": true,
-		"memory.activityInChats": true} {
+		"memory.activityInChats": true, "memory.openviking.baseUrl": "http://127.0.0.1:1933",
+		"memory.openviking.recallTokenBudget": float64(1600), "memory.openviking.recallTimeoutMs": float64(3000), "memory.openviking.personaTimeoutMs": float64(800)} {
 		if _, ok := settingsDefaults[k]; !ok {
 			settingsDefaults[k] = v
 		}
@@ -78,6 +79,10 @@ type memState struct {
 	embedPres    presence
 	clearDlg     bool
 	clearPres    presence
+
+	srcSwitchDlg     bool
+	srcSwitchPres    presence
+	srcSwitchPending string
 
 	sock *api.Socket
 
@@ -131,17 +136,23 @@ func (a *App) memLoadMCP(st *memState) {
 func (a *App) memSourceRows(c *ui.Context, p *theme.Palette, s *settingsWindow, st *memState) {
 	T := i18n.T
 	src := s.str("memory.source")
-	if src != "mcp" {
+	if src != "mcp" && src != "openviking" {
 		src = "builtin"
 	}
 	ui.Column(c.Key("mem-source")).Children(func() {
 		sFieldLabel(c, p, T("settings.memory.source", "Memory Source"))
-		opts := []selOpt{{"builtin", T("settings.memory.sourceBuiltin", "Alma")}, {"mcp", T("settings.memory.sourceMcp", "MCP server")}}
+		opts := []selOpt{{"builtin", T("settings.memory.sourceBuiltin", "Alma")}, {"mcp", T("settings.memory.sourceMcp", "MCP server")}, {"openviking", T("settings.memory.sourceOpenViking", "OpenViking")}}
 		if v, ok := s.sSelect(c, p, "memory-source", src, opts); ok {
-			s.set("memory.source", v)
-			if v == "mcp" && s.str("memory.mcpServer") == "" && len(st.mcpServers) > 0 {
-				s.set("memory.mcpServer", st.mcpServers[0])
+			if src == "openviking" && v != "openviking" {
+				st.srcSwitchPending = v
+				st.srcSwitchDlg = true
+			} else {
+				applyMemSource(s, st, v)
 			}
+		}
+		if src == "openviking" {
+			memOVConfigFields(c, p, s, st)
+			return
 		}
 		if src != "mcp" {
 			return
@@ -358,6 +369,7 @@ func (a *App) memUpdate(st *memState, id string) {
 		a.update(func() {
 			if err != nil {
 				log.Printf("Failed to update memory: %v", err)
+				a.memFetchList(st, false, st.page)
 				return
 			}
 			st.editID, st.editText = "", ""
@@ -404,6 +416,9 @@ func (a *App) memDelete(st *memState, id string) {
 }
 
 func (a *App) memClearAll(st *memState) {
+	if a.sw.str("memory.source") == "openviking" {
+		return
+	}
 	client := a.client
 	if client == nil {
 		return
@@ -504,6 +519,7 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 	s := &a.sw
 	st := pageState[memState](s, "memory")
 	enabled := s.on("memory.enabled")
+	ov := s.str("memory.source") == "openviking"
 	now := c.Now()
 
 	page := ui.Column(c.Key("memory-page")).Gap(sgCardGap)
@@ -518,7 +534,7 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 		st.tool.path = "memory.toolModel"
 		st.tool.placeholder = T("settings.toolModel.useDefault", "Use Default Tool Model")
 		a.memConnect(st)
-		if client := a.client; client != nil {
+		if client := a.client; client != nil && s.str("memory.source") != "openviking" {
 			go func() {
 				needs, err := client.MemoryNeedsRebuild(a.ctx)
 				if err != nil {
@@ -530,8 +546,10 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 				}
 			}()
 		}
-		a.memSleepMount(st)
-		a.memEmbedMount(st)
+		if s.str("memory.source") != "openviking" {
+			a.memSleepMount(st)
+			a.memEmbedMount(st)
+		}
 	}
 	if enabled && !st.fetchedOn {
 		st.fetchedOn = true
@@ -602,6 +620,10 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 						memMaxRow(c, p, s)
 						return
 					}
+					if ov {
+						memMaxRow(c, p, s)
+						return
+					}
 					memCheckRow(c, p, s, "memory.queryRewriting", T("settings.memory.queryRewriting", "Query Rewriting"), T("settings.memory.queryRewritingDesc", ""))
 					activityRow()
 					memMaxRow(c, p, s)
@@ -631,24 +653,26 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 			sH3(c, p, T("settings.memory.summarization", "Memory Summarization"), 0)
 			memCheckRow(c, p, s, "memory.autoSummarize", T("settings.memory.autoSummarize", "Auto Summarize Conversations"), T("settings.memory.autoSummarizeDesc", ""))
 		})
-		a.memSleepCard(c, p, st)
-		// Memory tool model.
-		sCard(c, p, func() {
-			ui.Row(c).Gap(sgRowGapX).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-				sgHead(c, p, T("settings.toolModel.memoryToolModel", "Memory Tool Model"), T("settings.toolModel.memoryToolModelDesc", "")).Grow(1).Shrink(1).MinWidth(0)
-				if reset := a.modelReset(st.tool.path); reset != nil && sResetButton(c.Key("memory-model-reset"), p).Clicked() {
-					reset()
-				}
+		if !ov {
+			a.memSleepCard(c, p, st)
+			// Memory tool model.
+			sCard(c, p, func() {
+				ui.Row(c).Gap(sgRowGapX).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					sgHead(c, p, T("settings.toolModel.memoryToolModel", "Memory Tool Model"), T("settings.toolModel.memoryToolModelDesc", "")).Grow(1).Shrink(1).MinWidth(0)
+					if reset := a.modelReset(st.tool.path); reset != nil && sResetButton(c.Key("memory-model-reset"), p).Clicked() {
+						reset()
+					}
+				})
+				a.modelSelector(c, p, &st.tool, false)
+				a.memExtractPanel(c, p)
 			})
-			a.modelSelector(c, p, &st.tool, false)
-			a.memExtractPanel(c, p)
-		})
-		// Embedding model.
-		sCard(c, p, func() {
-			sgHead(c, p, T("settings.memory.embeddingModel", "Embedding Model"), T("settings.memory.embeddingModelDesc", ""))
-			a.memEmbedSelector(c, p, st)
-			a.memEmbedPanels(c, p, st)
-		})
+			// Embedding model.
+			sCard(c, p, func() {
+				sgHead(c, p, T("settings.memory.embeddingModel", "Embedding Model"), T("settings.memory.embeddingModelDesc", ""))
+				a.memEmbedSelector(c, p, st)
+				a.memEmbedPanels(c, p, st)
+			})
+		}
 		if st.stats != nil {
 			a.memStatsCard(c, p, st)
 		}
@@ -659,12 +683,12 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 
 	// Embedding model change confirmation.
 	cancelEmbed := func() { st.embedDlg, st.embedPending = false, "" }
-	g3AlertDialog(c, p, "memory-embed-dlg", &st.embedPres, st.embedDlg, cancelEmbed,
+	g3AlertDialog(c, p, "memory-embed-dlg", &st.embedPres, st.embedDlg && !ov, cancelEmbed,
 		T("settings.memory.confirmEmbeddingChange", "Change Embedding Model?"), T("settings.memory.confirmEmbeddingChangeDesc", ""), func() {
 			if g3AlertButton(c.Key("cancel"), p, false, T("common.cancel", "Cancel")).Clicked() {
 				cancelEmbed()
 			}
-			if memAlertAction(c.Key("ok"), p, T("common.confirm", "Confirm")).Clicked() && st.embedDlg {
+			if memAlertAction(c.Key("ok"), p, T("common.confirm", "Confirm")).Clicked() && st.embedDlg && !ov {
 				v := st.embedPending
 				st.embedDlg, st.embedPending = false, ""
 				a.memSaveEmbedding(st, v)
@@ -679,14 +703,32 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 	case api.MemoryFromOther:
 		clearText = T("settings.memory.clearOtherConfirm", "")
 	}
-	g3AlertDialog(c, p, "memory-clear-dlg", &st.clearPres, st.clearDlg, cancelClear,
+	g3AlertDialog(c, p, "memory-clear-dlg", &st.clearPres, st.clearDlg && !ov, cancelClear,
 		T("settings.memory.clearAll", "Clear All"), clearText, func() {
 			if g3AlertButton(c.Key("cancel"), p, false, T("common.cancel", "Cancel")).Clicked() {
 				cancelClear()
 			}
-			if g3AlertButton(c.Key("ok"), p, true, T("settings.memory.clearAll", "Clear All")).Clicked() && st.clearDlg {
+			if g3AlertButton(c.Key("ok"), p, true, T("settings.memory.clearAll", "Clear All")).Clicked() && st.clearDlg && !ov {
 				st.clearDlg = false
 				a.memClearAll(st)
+			}
+		})
+	g3AlertDialog(c, p, "memory-src-switch-dlg", &st.srcSwitchPres, st.srcSwitchDlg && ov, func() { st.srcSwitchDlg = false },
+		ovBilingual("Switch Memory Source?", "切换记忆来源？"),
+		ovBilingual(
+			"New memories added in OpenViking will not be merged back into Alma's built-in SQLite database when switching back. Existing built-in memories are left untouched.",
+			"切换回内置记忆后，OpenViking 中新增的记忆不会反向合并回内置数据库。原有内置记忆保持不变。"), func() {
+			if g3AlertButton(c.Key("src-cancel"), p, false, T("common.cancel", "Cancel")).Clicked() {
+				st.srcSwitchDlg = false
+				st.srcSwitchPending = ""
+			}
+			if g3AlertButton(c.Key("src-ok"), p, false, T("common.confirm", "Confirm")).Clicked() && st.srcSwitchDlg {
+				v := st.srcSwitchPending
+				st.srcSwitchDlg = false
+				st.srcSwitchPending = ""
+				if v != "" {
+					applyMemSource(s, st, v)
+				}
 			}
 		})
 }
@@ -998,13 +1040,15 @@ func (a *App) memListCard(c *ui.Context, p *theme.Palette, st *memState, activit
 				if r.Clicked() {
 					a.memFetchList(st, true, st.page)
 				}
-				cl := memButton(c.Key("clear"), p, memBtnDestructive, memBtnSm, siMemTrash2, sgTextY, false, T("settings.memory.clearAll", "Clear All"), len(st.memories) == 0)
-				if cl.Clicked() {
-					st.clearDlg = true
+				if a.sw.str("memory.source") != "openviking" {
+					cl := memButton(c.Key("clear"), p, memBtnDestructive, memBtnSm, siMemTrash2, sgTextY, false, T("settings.memory.clearAll", "Clear All"), len(st.memories) == 0)
+					if cl.Clicked() {
+						st.clearDlg = true
+					}
 				}
 			})
 		})
-		if st.memHasActivity() && !activityOnly {
+		if st.memHasActivity() && !activityOnly && a.sw.str("memory.source") != "openviking" {
 			ui.Row(c).Children(func() {
 				if v, ok := sSegmented(c, p, "memory-from", st.from, []selOpt{
 					{"", T("settings.memory.fromAll", "All")},
@@ -1079,8 +1123,13 @@ func (a *App) memItem(c *ui.Context, p *theme.Palette, st *memState, m api.Memor
 		})
 		ui.Row(c).Wrap().Gap(sgIconX).AlignItems(ui.Center).Children(func() {
 			src := T("settings.memory.manual", "Manual")
-			if m.Metadata.Source == "auto" {
+			switch m.Metadata.Source {
+			case "auto":
 				src = T("settings.memory.auto", "Auto")
+			case "chat":
+				src = T("settings.memory.fromChat", "From chat")
+			case "unknown":
+				src = ovBilingual("External", "外部")
 			}
 			if m.Metadata.ActivitySource != "" {
 				src = T("settings.memory.fromActivity", "Screen Activity")
@@ -1099,7 +1148,9 @@ func (a *App) memItem(c *ui.Context, p *theme.Palette, st *memState, m api.Memor
 			if dur.Clicked() {
 				a.memSetDurability(st, m.ID, other)
 			}
-			ui.Text(c, memDate(m.CreatedAt)).FontSize(textXs).LineHeight(lhXs).TextColor(muted)
+			if m.CreatedAt != "" {
+				ui.Text(c, memDate(m.CreatedAt)).FontSize(textXs).LineHeight(lhXs).TextColor(muted)
+			}
 			if m.Metadata.AccessCount > 0 {
 				ui.Text(c, T("settings.memory.accessedTimes", "Accessed {{count}} times", "count", g3FormatNum(m.Metadata.AccessCount))).
 					FontSize(textXs).LineHeight(lhXs).TextColor(muted)

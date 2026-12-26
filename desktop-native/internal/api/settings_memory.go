@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -495,4 +496,74 @@ func (c *Client) MemoryLocalModels(ctx context.Context) ([]MemoryLocalModel, err
 // MemoryLocalDownload is POST /api/local-embeddings/download.
 func (c *Client) MemoryLocalDownload(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/api/local-embeddings/download", map[string]any{"modelId": id}, nil)
+}
+
+func (c *Client) OVUserFileGet(ctx context.Context) (string, bool, error) {
+	st, data, err := c.memRaw(ctx, http.MethodGet, "/api/memories/ov-user", nil)
+	if err != nil {
+		return "", false, err
+	}
+	if st < 200 || st > 299 {
+		return "", false, errors.New(memErrText(st, data, "Failed to read USER.md"))
+	}
+	var out struct {
+		Found   bool   `json:"found"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", false, err
+	}
+	return out.Content, out.Found, nil
+}
+
+func (c *Client) OVUserFilePut(ctx context.Context, content string) (string, error) {
+	st, data, err := c.memRaw(ctx, http.MethodPut, "/api/memories/ov-user", map[string]any{"content": content})
+	if err != nil {
+		return "", err
+	}
+	if st < 200 || st > 299 {
+		return "", errors.New(memErrText(st, data, "Failed to save USER.md"))
+	}
+	var out struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", err
+	}
+	return out.Content, nil
+}
+
+func (c *Client) OVArchiveFileGet(ctx context.Context, rel string) (string, bool, error) {
+	st, data, err := c.memRaw(ctx, http.MethodGet, "/api/memories/ov-file?rel="+url.QueryEscape(rel), nil)
+	if err != nil {
+		return "", false, err
+	}
+	if st < 200 || st > 299 {
+		return "", false, errors.New(memErrText(st, data, "Failed to read archive file"))
+	}
+	var out struct {
+		Found   bool   `json:"found"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", false, err
+	}
+	return out.Content, out.Found, nil
+}
+
+func (c *Client) OVArchiveFilePut(ctx context.Context, rel, content string) (string, error) {
+	st, data, err := c.memRaw(ctx, http.MethodPut, "/api/memories/ov-file", map[string]any{"rel": rel, "content": content})
+	if err != nil {
+		return "", err
+	}
+	if st < 200 || st > 299 {
+		return "", errors.New(memErrText(st, data, "Failed to save archive file"))
+	}
+	var out struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", err
+	}
+	return out.Content, nil
 }
