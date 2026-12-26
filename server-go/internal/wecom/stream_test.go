@@ -453,3 +453,47 @@ func filesUnder(t *testing.T, dir string) []string {
 	}
 	return out
 }
+
+func TestAFinalAnswerAfterAReconnectGoesAsTheBotsOwnMessage(t *testing.T) {
+	r := newRig(t, rootJSON(wecomJSON(nil)))
+	r.start(t)
+	r.g.Push(t, dm(testOwner, "m1", "while you were out"))
+	d := r.gen(t)
+	threadID := r.threadID(t, d)
+	r.g.WaitFrames(t, cmdRespond, 1)
+
+	// The connection drops under the running turn, and comes back.
+	st := r.s.link.turns.get(threadID).stream
+	r.g.Drop()
+	r.waitState(t, StateConnecting)
+	r.fc.waitArmedFor(t, time.Second)
+	r.fc.Advance(time.Second)
+	r.waitState(t, StateConnected)
+	pumpRunning := func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.pumping
+	}
+	waitFor(t, func() bool { return !pumpRunning() }, "the bubble's pump to leave with its connection")
+
+	// The bubble's connection is gone: the answer still reaches the chat,
+	// as the bot's own message, once — also for a finish that still believes
+	// the pump is running (it then takes the pump's word that it left).
+	st.mu.Lock()
+	st.pumping = true
+	st.mu.Unlock()
+	r.complete(t, threadID, "a1", "Here is what you asked for.")
+	sends := r.g.WaitFrames(t, cmdSend, 1)
+	b := sends[0].Body()
+	if md, _ := b["markdown"].(map[string]any); b["chatid"] != testOwner || b["msgtype"] != "markdown" || md["content"] != "Here is what you asked for." {
+		t.Fatalf("the answer went out as %s", sends[0].Raw)
+	}
+	r.g.Settle(cmdSend)
+	r.g.Settle(cmdRespond)
+	if n := r.g.Count(cmdSend); n != 1 {
+		t.Fatalf("%d messages for one answer, want exactly 1", n)
+	}
+	if n := r.g.Count(cmdRespond); n != 1 {
+		t.Fatalf("%d stream frames: the bubble of a closed connection was written to again", n)
+	}
+}

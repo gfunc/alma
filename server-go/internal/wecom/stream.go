@@ -32,6 +32,9 @@ const bubbleOverflowNote = "\n\n（内容较长，其余部分随后另发消息
 // ignores invisible content, and the thinking animation would stay).
 const emptyReplyNote = "（没有回复内容 / empty reply）"
 
+// errSessionGone is the pump's word that it left with its connection.
+var errSessionGone = errorString("WeCom: the stream's connection is gone")
+
 // stream is one turn's reply bubble. One goroutine (the pump) sends every
 // frame, so a refresh never follows the frame that finishes the bubble.
 type stream struct {
@@ -87,7 +90,11 @@ func (st *stream) finish(text string) error {
 	st.mu.Unlock()
 	st.nudge()
 	if pumping {
-		return <-st.result
+		// The pump ends the bubble, or has left with its connection: then
+		// (and only then) this is what still can be done.
+		if err := <-st.result; !errors.Is(err, errSessionGone) {
+			return err
+		}
 	}
 	return st.finishSend(text)
 }
@@ -145,7 +152,7 @@ func (st *stream) pump() {
 			st.mu.Lock()
 			st.pumping = false
 			st.mu.Unlock()
-			st.result <- errClosed
+			st.result <- errSessionGone
 			return
 		}
 	}
@@ -185,11 +192,13 @@ func (st *stream) finishSend(text string) error {
 		bubble, rest = parts[0]+bubbleOverflowNote, parts[1:]
 	}
 	err := st.sendFrame(bubble, true)
-	if isStreamOver(err) {
+	switch {
+	case isStreamOver(err), err != nil && st.c.closed():
+		// Refused for good, or the connection went under it: the text
+		// goes as the bot's own instead.
 		st.over(err)
 		return st.fallbackSend(text)
-	}
-	if err != nil {
+	case err != nil:
 		return err
 	}
 	for i, part := range rest {

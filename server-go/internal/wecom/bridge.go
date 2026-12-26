@@ -902,10 +902,8 @@ func (l *link) sendAttachment(chatID, path string) {
 
 var reSpaces = lazyre.New(`\s+`)
 
-// AnswerText is a turn's answer: its text parts, and an AttemptCompletion
+// answerText is a turn's answer: its text parts, and an AttemptCompletion
 // result the text does not already hold.
-func AnswerText(parts []any) string { return answerText(parts) }
-
 func answerText(parts []any) string {
 	var texts []string
 	completion := ""
