@@ -311,6 +311,16 @@ real('a local tool shell in a real sandbox', () => {
         expect((await run('exit 7')).exitCode).toBe(7);
     });
 
+    it('runs nothing when bwrap is missing: the shell manager throws instead of spawning a bare shell', async () => {
+        process.env[SANDBOX_MODE_ENV] = 'bwrap';
+        process.env[SANDBOX_BWRAP_ENV] = '/nonexistent/bwrap';
+        const ws = tmp('/tmp', 'u2-vitest-ws-');
+        expect(() => runWithWorkspace(ws, () => bashCommandIsSandboxed('echo x'))).toThrow('/nonexistent/bwrap');
+        await expect(runWithWorkspace(ws, () => runForegroundCommand('echo ran', 20_000, undefined, { disableStallGuard: true }))).rejects.toThrow(
+            '/nonexistent/bwrap'
+        );
+    });
+
     it('is off without the mode, whatever other variables say', () => {
         process.env[SANDBOX_MODE_ENV] = '';
         process.env.ALM_SANDBOXED = '1';
