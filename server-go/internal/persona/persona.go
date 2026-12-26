@@ -55,6 +55,8 @@ type Request struct {
 	// MemoryDir is a bot's own memory folder (MEMORY.md, memory/); empty
 	// for the default Alma agent, whose memory is the config folder.
 	MemoryDir string `json:"memoryDir,omitempty"`
+	Isolated  bool   `json:"isolated,omitempty"`
+	BotID     string `json:"botId,omitempty"`
 }
 
 // Context is persona-context.ts PersonaContext.
@@ -718,13 +720,5 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"bad persona request"}`, http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	c, err := Load(req)
-	if err != nil {
-		_ = json.NewEncoder(w).Encode(map[string]string{"fallback": err.Error()})
-		return
-	}
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]any{"result": c})
+	serveOVHTTP(w, r, req)
 }
