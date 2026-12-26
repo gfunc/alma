@@ -10,6 +10,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -587,10 +588,27 @@ func TestU1FixLiveTSClientToGoHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scriptPath := filepath.Join(repoRoot, "..", "..", "logs", "u1fix-live-node-handoff.mts")
-	scriptPath, err = filepath.Abs(scriptPath)
-	if err != nil || func() bool { st, e := os.Stat(scriptPath); return e != nil || st.IsDir() }() {
-		t.Fatalf("handoff mts script missing at %s: %v", scriptPath, err)
+	guardsTS := filepath.Join(repoRoot, "electron", "memory-openviking-guards.ts")
+	if st, err := os.Stat(guardsTS); err != nil || st.IsDir() {
+		t.Fatalf("guards TS module missing at %s: %v", guardsTS, err)
+	}
+	scriptSrc := "import { runNodeOpenVikingTurnMemory } from " + strconv.Quote(guardsTS) + `;
+
+const ok = await runNodeOpenVikingTurnMemory({
+    goBaseUrl: process.env.U1FIX_GO_BASE || '',
+    threadId: process.env.U1FIX_THREAD_ID || '',
+    messageId: process.env.U1FIX_MESSAGE_ID || '',
+    timeoutMs: 20000,
+    writeExtractedMetadata: patch => {
+        console.log('NODE_METADATA_WRITE ' + JSON.stringify(patch));
+    },
+});
+console.log('NODE_TS_HANDOFF_RESULT ok=' + String(ok));
+process.exit(ok === (process.env.U1FIX_EXPECT_OK === '1') ? 0 : 1);
+`
+	scriptPath := filepath.Join(t.TempDir(), "u1fix-handoff.mts")
+	if err := os.WriteFile(scriptPath, []byte(scriptSrc), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	runTS := func(expectOK bool) string {
@@ -612,7 +630,7 @@ func TestU1FixLiveTSClientToGoHandoff(t *testing.T) {
 		cmd.Stdout = &out
 		cmd.Stderr = &errBuf
 		err := cmd.Run()
-		t.Logf("$ tsx u1fix-live-node-handoff.mts expectOK=%v exit_err=%v\nstdout:\n%s\nstderr:\n%s", expectOK, err, strings.TrimSpace(out.String()), strings.TrimSpace(errBuf.String()))
+		t.Logf("$ tsx %s expectOK=%v exit_err=%v\nstdout:\n%s\nstderr:\n%s", scriptPath, expectOK, err, strings.TrimSpace(out.String()), strings.TrimSpace(errBuf.String()))
 		if err != nil {
 			t.Fatalf("real tsx Node handoff script failed: %v", err)
 		}
