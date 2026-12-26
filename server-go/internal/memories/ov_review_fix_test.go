@@ -2251,3 +2251,52 @@ func TestOVFixClientCacheBoundedPure(t *testing.T) {
 		t.Fatalf("ovClients cache grew to %d entries, cap is %d", len(m), ovMaxCachedClients)
 	}
 }
+
+func TestOVFixTurnStateAgePrunePure(t *testing.T) {
+	db, err := store.Open(t.TempDir() + "/prune.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Service{DB: func() *sql.DB { return db }}
+	if err := s.ensureOVTables(db); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-ovTurnStateMaxAge).UnixMilli()
+
+	ins := func(scope, id string, ts int64) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO openviking_v2_turn_state(scope_key, thread_id, message_id, eligible, status, position, updated_at) VALUES (?, 't', ?, 1, 'queued', 1, ?)`, scope, id, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		ins("scope-old", fmt.Sprintf("old-%d", i), cutoff-int64(1000*(i+1)))
+	}
+	ins("scope-old", "boundary-exact-cutoff", cutoff)
+	for i := 0; i < 3; i++ {
+		ins("scope-old", fmt.Sprintf("recent-%d", i), cutoff+int64(3600000))
+	}
+	ins("scope-other", "other-scope-old", cutoff-1000000)
+
+	s.maybePruneOldTurnState(db, now)
+
+	var oldLeft, boundaryLeft, recentLeft, otherLeft int
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_turn_state WHERE scope_key='scope-old' AND message_id LIKE 'old-%'`).Scan(&oldLeft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_turn_state WHERE message_id = 'boundary-exact-cutoff'`).Scan(&boundaryLeft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_turn_state WHERE message_id LIKE 'recent-%'`).Scan(&recentLeft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_turn_state WHERE scope_key = 'scope-other'`).Scan(&otherLeft); err != nil {
+		t.Fatal(err)
+	}
+	if oldLeft != 0 || boundaryLeft != 1 || recentLeft != 3 || otherLeft != 0 {
+		t.Fatalf("turn_state age prune counts: oldLeft=%d (want 0) boundaryLeft=%d (want 1) recentLeft=%d (want 3) otherOldLeft=%d (want 0, table-wide age cutoff)",
+			oldLeft, boundaryLeft, recentLeft, otherLeft)
+	}
+}

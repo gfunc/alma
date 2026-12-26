@@ -31,6 +31,7 @@ const (
 	ovPreflightTimeout  = 6 * time.Second
 	ovSchemaTimeout     = 5 * time.Second
 	ovMaxAppendAttempts = 4
+	ovTurnStateMaxAge   = 30 * 24 * time.Hour
 )
 
 var (
@@ -112,6 +113,29 @@ var ovDDLStatements = []string{
 		updated_at INTEGER NOT NULL,
 		PRIMARY KEY(scope_key, thread_id, message_id)
 	)`,
+}
+
+func ovPruneOldTurnState(db *sql.DB, cutoffMS int64, maxRows int) (int64, error) {
+	res, err := db.Exec(`DELETE FROM openviking_v2_turn_state WHERE rowid IN (
+		SELECT rowid FROM openviking_v2_turn_state WHERE updated_at < ? ORDER BY rowid ASC LIMIT ?
+	)`, cutoffMS, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Service) maybePruneOldTurnState(db *sql.DB, now time.Time) {
+	s.ovTurnPruneMu.Lock()
+	if !s.ovLastTurnPrune.IsZero() && now.Sub(s.ovLastTurnPrune) < time.Hour {
+		s.ovTurnPruneMu.Unlock()
+		return
+	}
+	s.ovLastTurnPrune = now
+	s.ovTurnPruneMu.Unlock()
+	if _, err := ovPruneOldTurnState(db, now.Add(-ovTurnStateMaxAge).UnixMilli(), 2000); err != nil {
+		log.Printf("[Memory] OpenViking turn_state age prune failed: %v", err)
+	}
 }
 
 func (s *Service) ensureOVTables(db *sql.DB) error {
@@ -764,6 +788,8 @@ func (s *Service) afterTurnOpenViking(ctx context.Context, db *sql.DB, in TurnMe
 		s.extractFailed(ovHealthChosen, ovHealthModel, "", err)
 		return nil, nil
 	}
+
+	s.maybePruneOldTurnState(db, time.Now())
 
 	b, err := s.ovBackendFor(jctx, db)
 	if err != nil {

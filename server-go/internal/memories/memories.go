@@ -102,6 +102,8 @@ type Service struct {
 	ovSweepMu        sync.Mutex
 	ovSweepInFlight  bool
 	ovSweepScheduled bool
+	ovTurnPruneMu    sync.Mutex
+	ovLastTurnPrune  time.Time
 }
 
 // memories table (database-schema.ts), Drizzle column order.
