@@ -15,11 +15,12 @@
 
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getShellInfo } from '../shellDetector';
-import { getWorkspaceHostId } from './utils';
+import { getWorkspaceHostId, getWorkspaceRoot } from './utils';
 import { shellQuote } from './runningCli';
 
 // ---------------------------------------------------------------------------
@@ -172,6 +173,45 @@ function rtkBinaryPath(rtkDir: string): string {
     return (isWin ? path.win32 : path).join(rtkDir, isWin ? 'rtk.exe' : 'rtk');
 }
 
+function safeRealpath(p: string): string {
+    try {
+        if (typeof nodeFs.realpathSync === 'function') return nodeFs.realpathSync(p);
+    } catch {
+        return lexicalAbsPath(p);
+    }
+    return lexicalAbsPath(p);
+}
+
+function lexicalAbsPath(p: string): string {
+    if (/^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')) return p;
+    return path.resolve(p);
+}
+
+function isRtkPathTrusted(rtkDir: string): boolean {
+    const realBin = safeRealpath(rtkBinaryPath(rtkDir));
+    const home = os.homedir();
+    const scratchBase = process.env.ALMA_USER_DATA_DIR || path.join(home, '.config', 'alma');
+    const roots = [process.cwd(), path.join(scratchBase, 'scratch'), path.join(home, 'Projects'), path.join(home, '.cache')];
+    let ws: string | null = null;
+    try {
+        ws = getWorkspaceRoot();
+    } catch {
+        ws = null;
+    }
+    if (ws) roots.push(ws);
+    return isRtkUnderRoots(realBin, roots);
+}
+
+function isRtkUnderRoots(realBin: string, roots: string[]): boolean {
+    for (const r of roots) {
+        if (!r) continue;
+        const rootReal = safeRealpath(r);
+        const prefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+        if (realBin === rootReal || realBin.startsWith(prefix)) return false;
+    }
+    return true;
+}
+
 function getRtkInvocationPrefix(rtkDir: string): string | null {
     const isWin = process.platform === 'win32';
     const binary = (isWin ? path.win32 : path).join(rtkDir, isWin ? 'rtk.exe' : 'rtk');
@@ -215,7 +255,7 @@ function rtkEnabled(): boolean {
 export function maybeApplyRtk(command: string): string {
     if (getWorkspaceHostId() !== null || !rtkEnabled()) return command;
     const rtkDir = getRtkBinaryDir();
-    if (!rtkDir) return command;
+    if (!rtkDir || !isRtkPathTrusted(rtkDir)) return command;
 
     const parsed = extractLeadingInvocation(command);
     if (!parsed || !RTK_SUPPORTED_BINARIES.has(parsed.binary)) return command;
@@ -310,6 +350,7 @@ function rtkCacheSet(command: string, out: string | null): void {
  * command as it is.
  */
 function rtkRewrite(binary: string, command: string): string | null {
+    if (!isRtkPathTrusted(path.dirname(binary))) return null;
     const hit = rtkCacheGet(command);
     if (hit !== undefined) return hit;
     let out: string | null = null;
@@ -323,6 +364,7 @@ function rtkRewrite(binary: string, command: string): string | null {
 }
 
 async function rtkRewriteAsync(binary: string, command: string): Promise<string | null> {
+    if (!isRtkPathTrusted(path.dirname(binary))) return null;
     const hit = rtkCacheGet(command);
     if (hit !== undefined) return hit;
     const pending = rtkRewriteInFlight.get(command);
@@ -365,7 +407,7 @@ export function applyRtk(command: string): string {
     if (!command.trim() || command.length > RTK_REWRITE_MAX_CHARS) return command;
     if (getShellInfo().type !== 'bash') return command;
     const rtkDir = getRtkBinaryDir();
-    if (!rtkDir) return command;
+    if (!rtkDir || !isRtkPathTrusted(rtkDir)) return command;
     const prefix = getRtkInvocationPrefix(rtkDir);
     if (!prefix) return command;
     const rewritten = rtkRewrite(rtkBinaryPath(rtkDir), command);
@@ -385,7 +427,7 @@ export async function applyRtkAsync(command: string): Promise<string> {
     if (!command.trim() || command.length > RTK_REWRITE_MAX_CHARS) return command;
     if (getShellInfo().type !== 'bash') return command;
     const rtkDir = getRtkBinaryDir();
-    if (!rtkDir) return command;
+    if (!rtkDir || !isRtkPathTrusted(rtkDir)) return command;
     const prefix = getRtkInvocationPrefix(rtkDir);
     if (!prefix) return command;
     const rewritten = await rtkRewriteAsync(rtkBinaryPath(rtkDir), command);
@@ -423,7 +465,7 @@ export function rtkNativeConfig(): { prefix: string; dbPath: string; binary: str
     if (getWorkspaceHostId() !== null || !rtkEnabled()) return null;
     if (getShellInfo().type !== 'bash') return null;
     const rtkDir = getRtkBinaryDir();
-    if (!rtkDir) return null;
+    if (!rtkDir || !isRtkPathTrusted(rtkDir)) return null;
     const prefix = getRtkInvocationPrefix(rtkDir);
     return prefix ? { prefix, dbPath: getRtkDbPath(), binary: rtkBinaryPath(rtkDir) } : null;
 }

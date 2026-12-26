@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nodepath"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
 // Group is the route group's kill-switch name.
@@ -64,6 +65,13 @@ type request struct {
 
 func (m *Manager) direct(route string) router.Handler {
 	return func(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+		switch route {
+		case "create", "exec", "input", "kill":
+			if !sandbox.TerminalPeerAllowed(r) {
+				httpx.JSON(w, r, http.StatusForbidden, errBody(sandbox.TerminalForbiddenMessage))
+				return nil
+			}
+		}
 		in := request{id: router.Param(r, "id")}
 		switch route {
 		case "create", "exec", "input":
