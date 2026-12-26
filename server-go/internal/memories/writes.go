@@ -57,6 +57,9 @@ func (s *Service) registerWrites(r *router.Registry) {
 	r.Handle(http.MethodDelete, "/api/memories/:id", Group, false, s.deleteOne)
 	r.Handle(http.MethodDelete, "/api/memories", Group, false, s.clear)
 	r.Handle(http.MethodPost, "/api/memories/clear", Group, true, s.clearFrom)
+	// Literal route re-registration overwrites the entries set by Register above.
+	r.Handle(http.MethodGet, "/api/memories", Group, false, s.listDispatch)
+	r.Handle(http.MethodGet, "/api/memories/stats", Group, false, s.statsDispatch)
 }
 
 // writeDB is db() plus the embedder; without it every write is Node's.
@@ -276,6 +279,9 @@ func (s *Service) embed(ctx context.Context, text string) (*nodebridge.MemoryEmb
 // create ports createMemory. With no embedding model Node refuses; here the
 // memory is kept without a vector (words.go).
 func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+	if s.ovActive() {
+		return s.ovCreate(w, r, body, over)
+	}
 	// Express does not stop a handler when the client goes away.
 	ctx := context.WithoutCancel(r.Context())
 	db, err := s.writeDB(ctx)
@@ -326,6 +332,9 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, ov
 // update ports updateMemory (the route and the service method). With no
 // embedding model a changed text loses its vector, which was the old text's.
 func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+	if s.ovActive() {
+		return s.ovUpdate(w, r, body, over)
+	}
 	ctx := context.WithoutCancel(r.Context())
 	id := router.Param(r, "id")
 	if !sqlSafeID(id) {
@@ -430,6 +439,9 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 
 // deleteOne ports deleteMemory_.
 func (s *Service) deleteOne(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		return s.ovDeleteOne(w, r, nil, false)
+	}
 	ctx := context.WithoutCancel(r.Context())
 	id := router.Param(r, "id")
 	if !sqlSafeID(id) {
@@ -464,6 +476,9 @@ func (s *Service) deleteOne(w http.ResponseWriter, r *http.Request, _ []byte, _ 
 
 // clear ports clearMemories: one thread's memories, or all of them.
 func (s *Service) clear(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		return s.ovClear(w, r, nil, false)
+	}
 	ctx := context.WithoutCancel(r.Context())
 	q, ok := query(r)
 	if !ok {

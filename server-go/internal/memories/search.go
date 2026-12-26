@@ -478,6 +478,9 @@ func resultsTx(tx *sql.Tx, hits []scored, o searchOpts, limit int64) ([]any, err
 
 // search ports searchMemories.
 func (s *Service) search(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+	if s.ovActive() {
+		return s.ovSearch(w, r, body, over)
+	}
 	ctx := context.WithoutCancel(r.Context())
 	db, err := s.writeDB(ctx)
 	if err != nil {
