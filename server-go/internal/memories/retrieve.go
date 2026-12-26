@@ -172,6 +172,9 @@ func (s *Service) retrieve(ctx context.Context, req retrieveRequest, progress fu
 	if !jsonx.Truthy(memSetting(db, "enabled", true)) || !jsonx.Truthy(memSetting(db, "autoRetrieve", true)) {
 		return none, nil
 	}
+	if ovMemorySource(db) {
+		return s.retrieveOpenViking(ctx, db, req, progress)
+	}
 	if mcpMemorySource(db) {
 		// An MCP server is the memory (Discord: xinmm): G343 asks it.
 		return s.retrieveMCP(ctx, db, req, progress)

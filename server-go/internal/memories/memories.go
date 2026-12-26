@@ -41,6 +41,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -89,6 +90,15 @@ type Service struct {
 	// nil that it works again (extracthealth.go).
 	Failing func(failure *jsonx.Object)
 	health  extractHealth
+
+	ovMu         sync.Mutex
+	ovClients    map[ovCacheKey]*ovBackend
+	ovSessMu     sync.Mutex
+	ovSessLocks  map[string]*sync.Mutex
+	ovSchemaOnce sync.Once
+	ovSchemaErr  error
+	ovSweepMu    sync.Mutex
+	ovLastSweep  time.Time
 }
 
 // memories table (database-schema.ts), Drizzle column order.
