@@ -76,6 +76,7 @@ import { app, BrowserWindow, powerMonitor } from './headless/electron-shim';
 import { registerToolCookieGoBridge, toolCookieJar } from './toolCookieJar';
 import { captureComposedViaRenderer, defaultCaptureFileName, type HeadlessCaptureOptions } from './services/windowCaptureService';
 import { ORIGIN_REFUSED, checkRequest, originGuard } from './origin-guard';
+import { allowTerminalUpgradeRequest, isTerminalSocketAllowed, rejectSandboxTerminalRequest, terminalPeerGuard, TERMINAL_SANDBOX_ERROR } from './sandboxPeer';
 import { forwardToUpdateNativeHost, hasUpdateNativeHost, isLoopbackAddress, registerUpdateNativeHost } from './update-native-host';
 import { captureViaNativeHost, registerCaptureNativeHost } from './window-capture-native-host';
 import { resolveUvPath, resolvePythonPath, hasSystemPython, ensurePython, ensureVenv, hasVenvDeps } from './tts-python';
@@ -9574,13 +9575,13 @@ export class APIServer {
         this.app.delete('/api/workspaces/:id', this.deleteWorkspace.bind(this));
 
         // Terminal routes
-        this.app.post('/api/terminal/create', this.createTerminal.bind(this));
-        this.app.delete('/api/terminal/:id', this.killTerminal.bind(this));
+        this.app.post('/api/terminal/create', terminalPeerGuard, this.createTerminal.bind(this));
+        this.app.delete('/api/terminal/:id', terminalPeerGuard, this.killTerminal.bind(this));
         this.app.get('/api/terminal/sessions', this.getTerminalSessions.bind(this));
         // Agent-native terminal: run a command in (and read) the shared sidebar terminal.
-        this.app.post('/api/terminal/exec', this.execTerminal.bind(this));
+        this.app.post('/api/terminal/exec', terminalPeerGuard, this.execTerminal.bind(this));
         this.app.get('/api/terminal/:id/output', this.getTerminalOutput.bind(this));
-        this.app.post('/api/terminal/:id/input', this.writeTerminalInput.bind(this));
+        this.app.post('/api/terminal/:id/input', terminalPeerGuard, this.writeTerminalInput.bind(this));
 
         // Whisper model routes
         this.app.get('/api/whisper/models', this.getWhisperModels.bind(this));
@@ -24406,7 +24407,13 @@ Write it in the same language as the user's message (or the agent's reply if the
         // CORS does not cover sockets: another page's is refused at the handshake.
         this.wss = new WebSocketServer({
             server: this.server,
-            verifyClient: ({ req }, done) => done(checkRequest(req).ok, 403, ORIGIN_REFUSED),
+            verifyClient: ({ req }, done) => {
+                if (!allowTerminalUpgradeRequest(req)) {
+                    done(false, 403, TERMINAL_SANDBOX_ERROR);
+                    return;
+                }
+                done(checkRequest(req).ok, 403, ORIGIN_REFUSED);
+            },
         });
 
         this.wss.on('connection', (ws, req) => {
@@ -24586,6 +24593,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                 });
             } else if (path.startsWith('/ws/terminal/')) {
                 // Terminal WebSocket
+                if (!isTerminalSocketAllowed(req.socket)) {
+                    ws.close(4403, TERMINAL_SANDBOX_ERROR);
+                    return;
+                }
                 const sessionId = path.replace('/ws/terminal/', '');
                 // With the Go server owning the sessions it serves this socket
                 // itself; none of them is known here.
@@ -42251,6 +42262,7 @@ ${result.logs}
 
     // Terminal operations
     private createTerminal(req: express.Request, res: express.Response) {
+        if (rejectSandboxTerminalRequest(req, res)) return;
         if (this.goTerminal) return void this.goTerminal.forward('create', req, res);
         try {
             const { workspaceId, threadId, name } = req.body;
@@ -42305,6 +42317,7 @@ ${result.logs}
     }
 
     private killTerminal(req: express.Request, res: express.Response) {
+        if (rejectSandboxTerminalRequest(req, res)) return;
         if (this.goTerminal) return void this.goTerminal.forward('kill', req, res);
         try {
             const { id } = req.params;
@@ -42381,6 +42394,7 @@ ${result.logs}
 
     // Write raw bytes/keystrokes to a session's pty (e.g. answer a prompt, send Ctrl-C as "").
     private writeTerminalInput(req: express.Request, res: express.Response) {
+        if (rejectSandboxTerminalRequest(req, res)) return;
         if (this.goTerminal) return void this.goTerminal.forward('input', req, res);
         try {
             const { id } = req.params;
@@ -42399,6 +42413,7 @@ ${result.logs}
     // Run a command in the thread/workspace's shared sidebar terminal and wait for it to finish.
     // Resolution order for the target session: explicit sessionId > workspaceId > threadId.
     private async execTerminal(req: express.Request, res: express.Response) {
+        if (rejectSandboxTerminalRequest(req, res)) return;
         if (this.goTerminal) return void this.goTerminal.forward('exec', req, res);
         try {
             const { command, sessionId, workspaceId: bodyWorkspaceId, threadId, timeout } = req.body ?? {};
