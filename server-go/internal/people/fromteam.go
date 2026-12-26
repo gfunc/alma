@@ -177,7 +177,17 @@ func (s *Service) fromTeam(w http.ResponseWriter, r *http.Request, body []byte, 
 	if !ok {
 		return httpx.ErrDefer
 	}
-	if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(fmStr+content), 0o666); err != nil {
+	if s.ovActive() {
+		st, scope, _, err := s.ovArchiveStore(r.Context(), botIDFromRequest(r, in))
+		if err != nil {
+			httpx.Error(w, r, 502, safePeopleOVError(err))
+			return nil
+		}
+		if _, err := st.Write(r.Context(), scope, "people/"+name+".md", fmStr+content, nil); err != nil {
+			ovPeopleWriteError(w, r, err)
+			return nil
+		}
+	} else if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(fmStr+content), 0o666); err != nil {
 		return httpx.ErrDefer // nothing written: Node's 500
 	}
 	if entry.hasAvatar && avatarHash.MatchString(entry.avatar) && avatarPath(dir, name) == "" {

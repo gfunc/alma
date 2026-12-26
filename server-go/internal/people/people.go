@@ -15,6 +15,7 @@ package people
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"io/fs"
@@ -44,6 +45,7 @@ type Service struct {
 	// Fetch is a bare fetch(url) GET: the body of a 2xx answer, ok=false
 	// for anything else (nil: no avatar is fetched).
 	Fetch func(ctx context.Context, url string) ([]byte, bool)
+	DB    func() *sql.DB
 }
 
 // DefaultDir is Node's getPeopleDir().
@@ -64,6 +66,7 @@ func Register(r *router.Registry, team TeamReadFunc, fetch func(ctx context.Cont
 func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodGet, "/api/people", Group, false, s.list)
 	r.Handle(http.MethodPost, "/api/people/from-team", Group, true, s.fromTeam)
+	r.Handle(http.MethodPost, "/api/people/:name/append", Group, true, s.appendRoute)
 	r.Handle(http.MethodGet, "/api/people/:name", Group, false, s.get)
 	r.Handle(http.MethodPut, "/api/people/:name", Group, true, s.put)
 	r.Handle(http.MethodDelete, "/api/people/:name/avatar", Group, false, s.deleteAvatar)
@@ -228,6 +231,9 @@ func readDirNames(dir string) ([]string, error) {
 }
 
 func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		return s.ovList(w, r)
+	}
 	dir, err := s.Dir()
 	if err != nil {
 		return httpx.ErrDefer
@@ -269,6 +275,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	if !ok {
 		return nil
 	}
+	if s.ovActive() {
+		return s.ovGet(w, r, name)
+	}
 	dir, err := s.Dir()
 	if err != nil {
 		return httpx.ErrDefer
@@ -289,6 +298,9 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 	name, ok := param(w, r)
 	if !ok {
 		return nil
+	}
+	if s.ovActive() {
+		return s.ovPut(w, r, name, body, over)
 	}
 	in, ok := httpx.JSONBody(r, body, over)
 	if !ok {
@@ -323,7 +335,11 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return httpx.ErrDefer
 	}
-	if err := os.WriteFile(p, []byte(fmStr+content), 0o666); err != nil {
+	payload := fmStr + content
+	if rawVal, hasRaw := in.Val("raw").(string); hasRaw {
+		payload = rawVal
+	}
+	if err := os.WriteFile(p, []byte(payload), 0o666); err != nil {
 		return httpx.ErrDefer // nothing written (a name the OS refuses): Node's 500
 	}
 	out, err := readPerson(dir, name)
@@ -371,6 +387,9 @@ func (s *Service) delete(w http.ResponseWriter, r *http.Request, _ []byte, _ boo
 	name, ok := param(w, r)
 	if !ok {
 		return nil
+	}
+	if s.ovActive() {
+		return s.ovDelete(w, r, name)
 	}
 	dir, err := s.Dir()
 	if err != nil {
