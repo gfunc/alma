@@ -1,8 +1,5 @@
 package wecom
 
-// routes.go is /api/wecom/*: the settings page's status and reconnect, and
-// its test send.
-
 import (
 	"context"
 	"errors"
@@ -14,7 +11,10 @@ import (
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
-// Register adds the routes. Node has none of them, so every one answers:
+// GET  /api/wecom/status
+// POST /api/wecom/reconnect
+// POST /api/wecom/chats/:chatId/send   {text} | {filePath, caption?}
+// Register mounts the WeCom HTTP routes on the router.
 //
 //	GET  /api/wecom/status
 //	POST /api/wecom/reconnect
@@ -39,8 +39,6 @@ func (s *Service) serveReconnect(w http.ResponseWriter, r *http.Request, _ []byt
 	return nil
 }
 
-// serveSend is {text} or {filePath, caption?}: the settings page's test
-// message.
 func (s *Service) serveSend(w http.ResponseWriter, r *http.Request, raw []byte, over bool) error {
 	in, ok := httpx.JSONBody(r, raw, over)
 	if !ok || in == nil {

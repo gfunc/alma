@@ -15,12 +15,9 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/routetest"
-	"github.com/yetone/alma/server-go/internal/schema"
-	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/wecom"
 )
 
-// storeSettings is the settings the service reads, changeable by a test.
 type storeSettings struct {
 	mu sync.Mutex
 	s  string
@@ -70,16 +67,7 @@ func waitState(t *testing.T, s *wecom.Service, want wecom.State) wecom.Status {
 
 func testDB(t *testing.T) *sql.DB {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), store.DBFile)
-	if _, err := schema.Migrate(context.Background(), path); err != nil {
-		t.Fatal(err)
-	}
-	db, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
+	return wecom.NewTestDB(t)
 }
 
 func TestServiceRestsStoppedUntilEnabled(t *testing.T) {
@@ -88,8 +76,9 @@ func TestServiceRestsStoppedUntilEnabled(t *testing.T) {
 	th := wecom.NewFakeThreads(t)
 	st := &storeSettings{s: `{"wecom":{"enabled":false}}`}
 	ctx := context.Background()
+	db := testDB(t)
 	s := wecom.New(wecom.Config{
-		DB:       func() *sql.DB { return testDB(t) },
+		DB:       func() *sql.DB { return db },
 		Settings: st.get,
 		DataDir:  t.TempDir(),
 		WSURL:    func() string { return th.URL },
@@ -135,8 +124,9 @@ func TestRoutesServeStatusReconnectAndSend(t *testing.T) {
 	th := wecom.NewFakeThreads(t)
 	st := &storeSettings{s: `{"wecom":` + section(nil) + `}`}
 	ctx := context.Background()
+	db := testDB(t)
 	s := wecom.New(wecom.Config{
-		DB:       func() *sql.DB { return testDB(t) },
+		DB:       func() *sql.DB { return db },
 		Settings: st.get,
 		DataDir:  t.TempDir(),
 		WSURL:    func() string { return th.URL },
@@ -147,7 +137,6 @@ func TestRoutesServeStatusReconnectAndSend(t *testing.T) {
 	reg := router.New("all")
 	s.Register(reg)
 
-	// Stopped: the status says so, with the JSON names a page reads.
 	v := routetest.Obj(t, reg, "GET", "/api/wecom/status", "", 200)
 	if v.Val("state") != "stopped" || v.Val("lastError") != "" || v.Has("connectedAt") && v.Val("connectedAt") != nil {
 		t.Fatalf("status = %s", v.String())
@@ -163,7 +152,6 @@ func TestRoutesServeStatusReconnectAndSend(t *testing.T) {
 		t.Fatalf("status = %s", v.String())
 	}
 
-	// A send of its own, and a file with its caption.
 	routetest.Want(t, reg, "POST", "/api/wecom/chats/A205820/send", `{"text":"ping"}`, 200)
 	sends := g.WaitFrames(t, "aibot_send_msg", 1)
 	if sends[0].Body()["chatid"] != "A205820" {
@@ -179,7 +167,6 @@ func TestRoutesServeStatusReconnectAndSend(t *testing.T) {
 		t.Fatalf("%d sends, want the text, the caption and the media", n)
 	}
 
-	// Replaced by another connection: reconnect is the way back.
 	g.Kick(t)
 	waitState(t, s, wecom.StateReplaced)
 	v = routetest.Obj(t, reg, "GET", "/api/wecom/status", "", 200)
@@ -229,7 +216,6 @@ func TestReadSettingsTakesTheSectionOrTheWholeSettings(t *testing.T) {
 			t.Errorf("ReadSettings from %s = %+v, want %+v", name, got, want)
 		}
 	}
-	// Off is what a saved section says; missing says on, for the two guards.
 	on := wecom.ReadSettings(parse(t, `{"wecom":{"enabled":true,"botId":"b","secret":"s"}}`))
 	if !on.AllowlistOnly || !on.MentionOnly {
 		t.Errorf("the guards default to %+v, want both on", on)
@@ -237,7 +223,6 @@ func TestReadSettingsTakesTheSectionOrTheWholeSettings(t *testing.T) {
 	if got := wecom.ReadSettings(parse(t, `{"wecom":{"mentionOnly":false}}`)); got.MentionOnly || !got.AllowlistOnly {
 		t.Errorf("mentionOnly false = %+v", got)
 	}
-	// No section, a null one, or nothing at all: nothing is on.
 	for _, in := range []string{`{}`, `{"wecom":null}`, `{"dingtalk":{"enabled":true}}`} {
 		if got := wecom.ReadSettings(parse(t, in)); got.Enabled || got.BotID != "" {
 			t.Errorf("ReadSettings(%s) = %+v, want it off", in, got)

@@ -6,9 +6,6 @@ import (
 	"time"
 )
 
-// fakeClock is the service's clock under test time: Now is cfg.Now too,
-// and After arms a timer that Advance fires.
-
 type fakeTimer struct {
 	at time.Time
 	ch chan time.Time
@@ -42,7 +39,6 @@ func (c *FakeClock) After(d time.Duration) <-chan time.Time {
 	return ch
 }
 
-// Advance moves the clock and fires the timers that fell due.
 func (c *FakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	now := c.now.Add(d)
@@ -61,8 +57,6 @@ func (c *FakeClock) Advance(d time.Duration) {
 	}
 }
 
-// armed reports whether a timer of at most max is waiting, so a test can
-// advance only once the goroutine it is watching has armed it.
 func (c *FakeClock) armed(max time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -74,8 +68,6 @@ func (c *FakeClock) armed(max time.Duration) bool {
 	return false
 }
 
-// waitArmedFor waits until a timer of exactly d is armed (the wait a
-// goroutine is known to take, where others are armed for other times).
 func (c *FakeClock) waitArmedFor(t *testing.T, d time.Duration) {
 	t.Helper()
 	waitFor(t, func() bool { return c.armedFor(d) }, "a timer of "+d.String())

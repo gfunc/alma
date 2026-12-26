@@ -1,10 +1,5 @@
 package wecom
 
-// fakes_test.go: an in-test fake WeCom (the long-connection gateway: the
-// subscription, the heartbeat, pushed messages and events, the answers to
-// replies, sends and uploads; never openws.work.weixin.qq.com), made-up
-// credentials, a temp database and a fake /ws/threads.
-
 import (
 	"context"
 	"database/sql"
@@ -13,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,7 +28,6 @@ const (
 	testOwner  = "A205820"
 )
 
-// waitFor polls cond (a test never sleeps a fixed while for an effect).
 func waitFor(t *testing.T, cond func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -44,23 +39,18 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 	}
 }
 
-// ── fake gateway ──
-
-// GWFrame is one frame the gateway took from the bot.
 type GWFrame struct {
-	At     time.Time // the fake clock, on receipt
-	AtReal time.Time // the wall clock, on receipt
+	At     time.Time
+	AtReal time.Time
 	F      frame
 	Raw    string
 }
 
-// Body is the frame's body (nil for none).
 func (g GWFrame) Body() map[string]any {
 	m, _ := g.F.Body.(map[string]any)
 	return m
 }
 
-// Str is body[k] as a string.
 func (g GWFrame) Str(k string) string {
 	s, _ := g.Body()[k].(string)
 	return s
@@ -72,24 +62,25 @@ type FakeGateway struct {
 	srv *httptest.Server
 
 	mu        sync.Mutex
-	conns     int // connections open
-	authed    int // of them, authenticated
+	conns     int
+	authed    int
 	maxAuthed int
 	dials     int
 	frames    []GWFrame
 	fc        *FakeClock
 
-	closeSeen int // the WebSocket close status the bot sent (-1 for none)
+	closeSeen int
 	authCode  int
 	authMsg   string
 	dropPings bool
-	closeNow  bool            // drop right after the handshake: a dial that never authenticates
-	hold      map[string]bool // commands whose answers wait for Release
-	held      []*frame
-	failAfter map[string]int // command → answers that were fine before FailCode
+	closeNow  bool
+	hold      map[string]bool
+	held      []map[string]any
+	omitErr   map[string]bool
+	failAfter map[string]int
 	failCode  int
 	failMsg   string
-	tried     map[string]int // command → answers so far
+	tried     map[string]int
 	uploads   map[string]string
 	lastAuth  map[string]any
 
@@ -98,7 +89,7 @@ type FakeGateway struct {
 }
 
 func NewFakeGateway(t *testing.T, fc *FakeClock) *FakeGateway {
-	g := &FakeGateway{t: t, fc: fc, closeSeen: -1, hold: map[string]bool{}, failAfter: map[string]int{}, tried: map[string]int{}, uploads: map[string]string{}}
+	g := &FakeGateway{t: t, fc: fc, closeSeen: -1, hold: map[string]bool{}, omitErr: map[string]bool{}, failAfter: map[string]int{}, tried: map[string]int{}, uploads: map[string]string{}}
 	g.srv = httptest.NewServer(http.HandlerFunc(g.serve))
 	g.URL = "ws" + strings.TrimPrefix(g.srv.URL, "http")
 	t.Cleanup(g.srv.Close)
@@ -111,7 +102,7 @@ func (g *FakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
-	c.SetReadLimit(64 << 20) // an upload's chunk is a frame of about 700 KB
+	c.SetReadLimit(64 << 20)
 	g.mu.Lock()
 	g.conns++
 	g.dials++
@@ -128,7 +119,10 @@ func (g *FakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		g.mu.Unlock()
 	}()
-	if g.closeNow {
+	g.mu.Lock()
+	closeNow := g.closeNow
+	g.mu.Unlock()
+	if closeNow {
 		return
 	}
 	ctx := r.Context()
@@ -149,21 +143,36 @@ func (g *FakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 		g.frames = append(g.frames, GWFrame{At: g.fc.Now(), AtReal: time.Now(), F: f, Raw: string(raw)})
 		g.mu.Unlock()
 		if rep != nil && now {
-			g.write(c, rep)
+			g.writeMap(c, rep)
 		}
 	}
 }
 
-// answer is the gateway's reply to a frame; now is whether it goes out at
-// once (a held one waits for Release).
-func (g *FakeGateway) answer(c *websocket.Conn, f *frame, authed *bool) (rep *frame, now bool) {
+func (g *FakeGateway) ackMap(f *frame, code int, msg string) map[string]any {
+	m := map[string]any{
+		"headers": map[string]any{"req_id": f.Headers.ReqID},
+		"errcode": code,
+		"errmsg":  msg,
+	}
+	if g.omitErr[f.CMD] {
+		delete(m, "errcode")
+	}
+	return m
+}
+
+func (g *FakeGateway) answer(c *websocket.Conn, f *frame, authed *bool) (rep map[string]any, now bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	switch f.CMD {
 	case cmdSubscribe:
 		g.lastAuth, _ = f.Body.(map[string]any)
 		if g.authCode != 0 {
-			return &frame{Headers: f.Headers, ErrCode: g.authCode, ErrMsg: g.authMsg}, true
+			rep = g.ackMap(f, g.authCode, g.authMsg)
+			if g.hold[f.CMD] {
+				g.held = append(g.held, rep)
+				return nil, false
+			}
+			return rep, true
 		}
 		g.authed++
 		*authed = true
@@ -171,27 +180,32 @@ func (g *FakeGateway) answer(c *websocket.Conn, f *frame, authed *bool) (rep *fr
 			g.maxAuthed = g.authed
 		}
 		g.conn = c
-		return &frame{Headers: f.Headers, ErrMsg: "ok"}, true
+		rep = g.ackMap(f, 0, "ok")
+		if g.hold[f.CMD] {
+			g.held = append(g.held, rep)
+			return nil, false
+		}
+		return rep, true
 	case cmdPing:
 		if g.dropPings {
 			return nil, false
 		}
-		return &frame{Headers: f.Headers, ErrMsg: "ok"}, true
+		return g.ackMap(f, 0, "ok"), true
 	case cmdRespond, cmdSend, cmdUploadInit, cmdUploadChunk, cmdUploadFinish:
 		g.tried[f.CMD]++
 		if lim, ok := g.failAfter[f.CMD]; ok && g.tried[f.CMD] > lim {
-			return &frame{Headers: f.Headers, ErrCode: g.failCode, ErrMsg: g.failMsg}, true
+			return g.ackMap(f, g.failCode, g.failMsg), true
 		}
-		rep = &frame{Headers: f.Headers, ErrMsg: "ok"}
+		rep = g.ackMap(f, 0, "ok")
 		body, _ := f.Body.(map[string]any)
 		switch f.CMD {
 		case cmdUploadInit:
 			id := fmt.Sprintf("up%d", g.tried[cmdUploadInit])
 			g.uploads[f.Headers.ReqID] = id
-			rep.Body = map[string]any{"upload_id": id}
+			rep["body"] = map[string]any{"upload_id": id}
 		case cmdUploadFinish:
 			up, _ := body["upload_id"].(string)
-			rep.Body = map[string]any{"media_id": "media-" + up, "type": "file", "created_at": "2026-12-26T09:00:00Z"}
+			rep["body"] = map[string]any{"media_id": "media-" + up, "type": "file", "created_at": "2026-12-26T09:00:00Z"}
 		}
 		if g.hold[f.CMD] {
 			g.held = append(g.held, rep)
@@ -202,19 +216,47 @@ func (g *FakeGateway) answer(c *websocket.Conn, f *frame, authed *bool) (rep *fr
 	return nil, false
 }
 
-func (g *FakeGateway) write(c *websocket.Conn, f *frame) {
-	raw, _ := json.Marshal(f)
+func (g *FakeGateway) writeMap(c *websocket.Conn, m map[string]any) {
+	raw, _ := json.Marshal(m)
 	g.wmu.Lock()
 	defer g.wmu.Unlock()
 	if g.conn != c && g.conn != nil {
-		return // a newer connection took over
+		return
 	}
 	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = c.Write(wctx, websocket.MessageText, raw)
 }
 
-// Release answers the n oldest held frames.
+// SendRaw sends one arbitrary JSON frame from the gateway to the bot.
+func (g *FakeGateway) SendRaw(t *testing.T, m map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	c := g.conn
+	g.mu.Unlock()
+	if c == nil {
+		t.Fatal("the gateway has no authenticated connection")
+	}
+	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+	if err := c.Write(wctx, websocket.MessageText, raw); err != nil {
+		t.Fatalf("gateway raw write: %v", err)
+	}
+}
+
+// SetOmitErrCode makes acks to cmd omit the errcode field on the wire.
+func (g *FakeGateway) SetOmitErrCode(cmd string, v bool) {
+	g.mu.Lock()
+	g.omitErr[cmd] = v
+	g.mu.Unlock()
+}
+
 func (g *FakeGateway) Release(n int) {
 	for ; n > 0; n-- {
 		g.mu.Lock()
@@ -225,24 +267,25 @@ func (g *FakeGateway) Release(n int) {
 		rep, c := g.held[0], g.conn
 		g.held = g.held[1:]
 		g.mu.Unlock()
-		g.write(c, rep)
+		g.writeMap(c, rep)
 	}
 }
 
-// Hold keeps a command's answers back.
 func (g *FakeGateway) Hold(cmd string) {
+	g.SetHold(cmd, true)
+}
+
+func (g *FakeGateway) SetHold(cmd string, v bool) {
 	g.mu.Lock()
-	g.hold[cmd] = true
+	g.hold[cmd] = v
 	g.mu.Unlock()
 }
 
-// Push sends the bot a message (an aibot_msg_callback): its req_id.
 func (g *FakeGateway) Push(t *testing.T, body map[string]any) string {
 	req, _ := g.PushAt(t, body)
 	return req
 }
 
-// PushAt is Push, with the moment the message went out (for a latency).
 func (g *FakeGateway) PushAt(t *testing.T, body map[string]any) (string, time.Time) {
 	t.Helper()
 	req := newReqID("cb")
@@ -250,8 +293,6 @@ func (g *FakeGateway) PushAt(t *testing.T, body map[string]any) (string, time.Ti
 	return req, time.Now()
 }
 
-// Kick is the server telling the bot another connection took it over,
-// then dropping it.
 func (g *FakeGateway) Kick(t *testing.T) {
 	t.Helper()
 	g.send(t, &frame{CMD: cmdEvent, Headers: frameHeaders{ReqID: newReqID("ev")},
@@ -259,7 +300,6 @@ func (g *FakeGateway) Kick(t *testing.T) {
 	g.Drop()
 }
 
-// Drop closes the connection without a word (a network drop).
 func (g *FakeGateway) Drop() {
 	g.mu.Lock()
 	c := g.conn
@@ -308,16 +348,12 @@ func (g *FakeGateway) SetCloseOnDial(v bool) {
 	g.mu.Unlock()
 }
 
-// FailAfter makes the command's answers fail with code once n of them
-// were fine.
 func (g *FakeGateway) FailAfter(cmd string, n, code int, msg string) {
 	g.mu.Lock()
 	g.failAfter[cmd], g.failCode, g.failMsg = n, code, msg
 	g.mu.Unlock()
 }
 
-// Frames is every frame of a command ("" for the frames without one), in
-// order.
 func (g *FakeGateway) Frames(cmd string) []GWFrame {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -332,36 +368,30 @@ func (g *FakeGateway) Frames(cmd string) []GWFrame {
 
 func (g *FakeGateway) Count(cmd string) int { return len(g.Frames(cmd)) }
 
-// WaitFrames waits for n frames of a command.
 func (g *FakeGateway) WaitFrames(t *testing.T, cmd string, n int) []GWFrame {
 	t.Helper()
 	waitFor(t, func() bool { return g.Count(cmd) >= n }, fmt.Sprintf("%d %s frames", n, cmd))
 	return g.Frames(cmd)
 }
 
-// Settle waits until no frame of a command has come for a while.
 func (g *FakeGateway) Settle(cmd string) {
-	for {
-		n, at := g.Count(cmd), time.Now()
-		if time.Since(at) > 0 {
+	n := g.Count(cmd)
+	deadline := time.Now().Add(30 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if g.Count(cmd) != n {
+			n = g.Count(cmd)
+			deadline = time.Now().Add(30 * time.Millisecond)
 		}
-		time.Sleep(30 * time.Millisecond)
-		if g.Count(cmd) == n {
-			return
-		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
-// Stats is the dials so far, the authenticated connections now, and the
-// most there were at once.
 func (g *FakeGateway) Stats() (dials, authed, maxAuthed int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.dials, g.authed, g.maxAuthed
 }
 
-// CloseStatus is the WebSocket close status the bot sent when its
-// connection ended (-1 for none: an abort).
 func (g *FakeGateway) CloseStatus() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -374,7 +404,6 @@ func (g *FakeGateway) LastAuth() map[string]any {
 	return g.lastAuth
 }
 
-// ChunkBytes reassembles an upload's chunks in index order.
 func ChunkBytes(frames []GWFrame) ([]int, []byte) {
 	type part struct {
 		idx int
@@ -403,22 +432,29 @@ func ChunkBytes(frames []GWFrame) ([]int, []byte) {
 	return idxs, out
 }
 
-// ── fake /ws/threads ──
-
 type FakeThreads struct {
 	t   *testing.T
 	URL string
 	srv *httptest.Server
 
-	mu    sync.Mutex
-	conn  *websocket.Conn
-	inbox []map[string]any
-	at    []time.Time // when each frame came in (for a latency)
-	wmu   sync.Mutex
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	dials        int
+	inbox        []map[string]any
+	at           []time.Time
+	wmu          sync.Mutex
+	db           *sql.DB
+	autoAccept   bool
+	dropFirstGen bool
+	acceptedOpt  map[string]string // optimisticId → user row id
+	optRow       map[string]map[string]any
+	opts         []string
+	droppedOpts  []string
+	runStatus    func(threadID string) map[string]any
 }
 
 func NewFakeThreads(t *testing.T) *FakeThreads {
-	f := &FakeThreads{t: t}
+	f := &FakeThreads{t: t, acceptedOpt: map[string]string{}, optRow: map[string]map[string]any{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	f.URL = "ws" + strings.TrimPrefix(f.srv.URL, "http")
 	t.Cleanup(f.srv.Close)
@@ -426,14 +462,26 @@ func NewFakeThreads(t *testing.T) *FakeThreads {
 }
 
 func (f *FakeThreads) serve(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		f.serveHTTP(w, r)
+		return
+	}
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer c.CloseNow()
 	f.mu.Lock()
+	f.dials++
 	f.conn = c
 	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		if f.conn == c {
+			f.conn = nil
+		}
+		f.mu.Unlock()
+	}()
 	ctx := r.Context()
 	for {
 		_, raw, err := c.Read(ctx)
@@ -444,14 +492,158 @@ func (f *FakeThreads) serve(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(raw, &m) != nil {
 			continue
 		}
+		if m["type"] == "generate_response" {
+			f.mu.Lock()
+			drop := f.dropFirstGen
+			if drop {
+				f.dropFirstGen = false
+			}
+			d := mapField(m, "data")
+			um := mapField(d, "userMessageMetadata")
+			opt, _ := um["optimisticId"].(string)
+			if drop {
+				f.droppedOpts = append(f.droppedOpts, opt)
+			}
+			f.mu.Unlock()
+			if drop {
+				_ = c.Close(websocket.StatusNormalClosure, "drop before acceptance")
+				return
+			}
+		}
 		f.mu.Lock()
 		f.inbox = append(f.inbox, m)
 		f.at = append(f.at, time.Now())
 		f.mu.Unlock()
+		if m["type"] == "generate_response" {
+			f.afterGenerate(c, m)
+		}
 	}
 }
 
-// Emit sends the bot a frame the way /ws/threads does.
+func mapField(m map[string]any, k string) map[string]any {
+	v, _ := m[k].(map[string]any)
+	return v
+}
+
+func (f *FakeThreads) afterGenerate(c *websocket.Conn, m map[string]any) {
+	f.mu.Lock()
+	auto := f.autoAccept
+	db := f.db
+	d := mapField(m, "data")
+	threadID, _ := d["threadId"].(string)
+	umMeta := mapField(d, "userMessageMetadata")
+	opt, _ := umMeta["optimisticId"].(string)
+	f.opts = append(f.opts, opt)
+	if !auto || opt == "" {
+		f.mu.Unlock()
+		return
+	}
+	if rowID, ok := f.acceptedOpt[opt]; ok {
+		row := f.optRow[opt]
+		f.mu.Unlock()
+		_ = rowID
+		f.writeTo(c, map[string]any{"type": "message_added", "data": row})
+		return
+	}
+	rowID := newReqID("user")
+	meta := map[string]any{}
+	for k, v := range umMeta {
+		meta[k] = v
+	}
+	meta["optimisticId"] = opt
+	um := mapField(d, "userMessage")
+	userMsg := map[string]any{"id": rowID, "role": "user", "parts": um["parts"]}
+	row := map[string]any{"id": rowID, "threadId": threadID, "message": userMsg, "metadata": meta}
+	f.acceptedOpt[opt] = rowID
+	f.optRow[opt] = row
+	f.mu.Unlock()
+
+	if db != nil {
+		msgB, _ := json.Marshal(userMsg)
+		metaB, _ := json.Marshal(meta)
+		now := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+		_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			rowID, threadID, string(msgB), now, string(metaB), now, now)
+		_, _ = db.Exec(`UPDATE chat_threads SET is_generating = 1 WHERE id = ?`, threadID)
+	}
+	f.writeTo(c, map[string]any{"type": "message_added", "data": row})
+}
+
+func (f *FakeThreads) writeTo(c *websocket.Conn, m map[string]any) {
+	raw, _ := json.Marshal(m)
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
+	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.Write(wctx, websocket.MessageText, raw)
+}
+
+func (f *FakeThreads) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if strings.HasPrefix(p, "/api/threads/") && strings.HasSuffix(p, "/run-status") {
+		threadID := strings.TrimSuffix(strings.TrimPrefix(p, "/api/threads/"), "/run-status")
+		f.mu.Lock()
+		fn := f.runStatus
+		db := f.db
+		f.mu.Unlock()
+		out := map[string]any{"id": threadID, "busy": false, "state": "idle"}
+		if fn != nil {
+			out = fn(threadID)
+		} else if db != nil {
+			var gen bool
+			if db.QueryRow(`SELECT is_generating FROM chat_threads WHERE id = ?`, threadID).Scan(&gen) == nil && gen {
+				out["busy"] = true
+				out["state"] = "running"
+				out["activity"] = map[string]any{"generating": true}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *FakeThreads) SetRunStatus(fn func(threadID string) map[string]any) {
+	f.mu.Lock()
+	f.runStatus = fn
+	f.mu.Unlock()
+}
+
+func (f *FakeThreads) Drop() {
+	f.mu.Lock()
+	c := f.conn
+	f.conn = nil
+	f.mu.Unlock()
+	if c != nil {
+		c.CloseNow()
+	}
+}
+
+func (f *FakeThreads) Dials() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dials
+}
+
+func (f *FakeThreads) SetDropFirstGenerate(v bool) {
+	f.mu.Lock()
+	f.dropFirstGen = v
+	f.mu.Unlock()
+}
+
+func (f *FakeThreads) DroppedOpts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.droppedOpts...)
+}
+
+func (f *FakeThreads) Opts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.opts...)
+}
+
 func (f *FakeThreads) Emit(typ string, data map[string]any) {
 	raw, _ := json.Marshal(map[string]any{"type": typ, "data": data})
 	f.mu.Lock()
@@ -467,7 +659,6 @@ func (f *FakeThreads) Emit(typ string, data map[string]any) {
 	_ = c.Write(wctx, websocket.MessageText, raw)
 }
 
-// Frames is what the bot sent, of a type ("" for all), in order.
 func (f *FakeThreads) Frames(typ string) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -480,14 +671,12 @@ func (f *FakeThreads) Frames(typ string) []map[string]any {
 	return out
 }
 
-// Times is when each frame came in, as Frames("") lists them.
 func (f *FakeThreads) Times() []time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]time.Time{}, f.at...)
 }
 
-// Wait waits for a frame of a type and returns its data.
 func (f *FakeThreads) Wait(t *testing.T, typ string) map[string]any {
 	t.Helper()
 	waitFor(t, func() bool { return len(f.Frames(typ)) > 0 }, "a "+typ+" frame")
@@ -495,13 +684,10 @@ func (f *FakeThreads) Wait(t *testing.T, typ string) map[string]any {
 	return d
 }
 
-// Delta streams more reply text (a text_append delta).
 func (f *FakeThreads) Delta(threadID, messageID, text string) {
 	f.Emit("message_delta", map[string]any{"threadId": threadID, "messageId": messageID,
 		"deltas": []any{map[string]any{"type": "text_append", "partType": "text", "text": text}}})
 }
-
-// ── rig ──
 
 type syncBuffer struct {
 	mu sync.Mutex
@@ -521,7 +707,7 @@ func (b *syncBuffer) String() string {
 }
 
 type rig struct {
-	gens     int // generate_response frames read so far
+	gens     int
 	t        *testing.T
 	s        *Service
 	fc       *FakeClock
@@ -533,10 +719,39 @@ type rig struct {
 	settings string
 }
 
-func testDB(t *testing.T) *sql.DB {
+var (
+	tplDBDir  string
+	tplDBPath string
+	tplDBErr  error
+)
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "wecom-testdb-tpl-")
+	if err != nil {
+		tplDBErr = err
+	} else {
+		tplDBDir = dir
+		tplDBPath = filepath.Join(dir, store.DBFile)
+		_, tplDBErr = schema.Migrate(context.Background(), tplDBPath)
+	}
+	code := m.Run()
+	if tplDBDir != "" {
+		_ = os.RemoveAll(tplDBDir)
+	}
+	os.Exit(code)
+}
+
+func NewTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+	if tplDBErr != nil {
+		t.Fatalf("template schema migrate: %v", tplDBErr)
+	}
 	path := filepath.Join(t.TempDir(), store.DBFile)
-	if _, err := schema.Migrate(context.Background(), path); err != nil {
+	raw, err := os.ReadFile(tplDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	db, err := store.Open(path)
@@ -547,8 +762,11 @@ func testDB(t *testing.T) *sql.DB {
 	return db
 }
 
-// wecomJSON is settings.wecom as the settings store holds it, with over
-// on top of the defaults a saved WeCom section has.
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+	return NewTestDB(t)
+}
+
 func wecomJSON(over map[string]any) string {
 	m := map[string]any{
 		"enabled": true, "botId": testBot, "secret": testSecret, "defaultModel": testModel,
@@ -570,6 +788,8 @@ func newRig(t *testing.T, settings string) *rig {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	r := &rig{t: t, fc: NewFakeClock(), th: NewFakeThreads(t), db: testDB(t), data: t.TempDir(), logs: &syncBuffer{}, settings: settings}
+	r.th.db = r.db
+	r.th.autoAccept = true
 	r.g = NewFakeGateway(t, r.fc)
 	r.s = New(Config{
 		DB:       func() *sql.DB { return r.db },
@@ -607,7 +827,6 @@ func (r *rig) apply(t *testing.T) {
 	}
 }
 
-// start applies the enabled settings and waits for the connection.
 func (r *rig) start(t *testing.T) {
 	t.Helper()
 	r.apply(t)
@@ -629,13 +848,11 @@ func (r *rig) waitState(t *testing.T, st State) Status {
 	return got
 }
 
-// dm is a direct-chat text message from a user.
 func dm(from, id, text string) map[string]any {
 	return map[string]any{"msgid": id, "aibotid": testBot, "chattype": "single",
 		"from": map[string]any{"userid": from}, "msgtype": "text", "text": map[string]any{"content": text}}
 }
 
-// groupMsg is a group message (text unless tp says otherwise).
 func groupMsg(chatID, from, id, tp, text string) map[string]any {
 	m := map[string]any{"msgid": id, "aibotid": testBot, "chatid": chatID, "chattype": "group",
 		"from": map[string]any{"userid": from}, "msgtype": tp}
@@ -646,7 +863,6 @@ func groupMsg(chatID, from, id, tp, text string) map[string]any {
 		m["mixed"] = map[string]any{"msg_item": []any{map[string]any{"msgtype": "text", "text": map[string]any{"content": text}}}}
 	}
 	if tp == "image" {
-		// A picture at an address nothing answers: the download fails.
 		m["image"] = map[string]any{"url": "http://127.0.0.1:1/nope.png", "aeskey": "x"}
 	}
 	return m

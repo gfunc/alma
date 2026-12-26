@@ -1,12 +1,5 @@
 package wecom
 
-// conn.go is the long connection: link is one enabled lifetime (it dials
-// again whenever the connection drops, until the bot is stopped or
-// replaced); session is one WebSocket connection — the subscription that
-// authenticates it, the heartbeat that proves it, the frames it receives,
-// and the queue that sends one frame at a time for each req_id and waits
-// for its acknowledgement.
-
 import (
 	"context"
 	"crypto/rand"
@@ -19,9 +12,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
-// The protocol's commands (the Node SDK's WsCmd).
 const (
 	cmdSubscribe    = "aibot_subscribe"
 	cmdPing         = "ping"
@@ -33,15 +26,13 @@ const (
 	cmdCallback     = "aibot_msg_callback"
 	cmdEvent        = "aibot_event_callback"
 
-	// eventKicked is the event the server sends the old connection just
-	// before it drops it: a new connection has taken the bot over.
 	eventKicked = "disconnected_event"
 )
 
 // The connection's limits (the Node SDK's defaults).
 const (
-	maxMissedHeartbeats = 2   // in a row: the link is dead
-	queueMax            = 500 // frames waiting for one req_id
+	maxMissedHeartbeats = 2
+	queueMax            = 500
 	backoffMax          = 30 * time.Second
 )
 
@@ -52,7 +43,7 @@ type frame struct {
 	CMD     string       `json:"cmd,omitempty"`
 	Headers frameHeaders `json:"headers"`
 	Body    any          `json:"body,omitempty"`
-	ErrCode int          `json:"errcode,omitempty"`
+	ErrCode *int         `json:"errcode,omitempty"`
 	ErrMsg  string       `json:"errmsg,omitempty"`
 }
 
@@ -72,77 +63,81 @@ func (e *AckError) Error() string {
 }
 
 var (
-	errClosed       = errorString("WeCom: the connection is closed")
-	errAckTimeout   = errorString("WeCom: no acknowledgement in time")
-	errNotConnected = errorString("WeCom: the bot is not connected")
-	errKicked       = errorString("WeCom: replaced: another connection took this bot over")
-	errDeadLink     = errorString("WeCom: two heartbeats went unanswered")
+	errClosed         = errorString("WeCom: the connection is closed")
+	errAckTimeout     = errorString("WeCom: no acknowledgement in time")
+	errNotConnected   = errorString("WeCom: the bot is not connected")
+	errKicked         = errorString("WeCom: replaced: another connection took this bot over")
+	errDeadLink       = errorString("WeCom: two heartbeats went unanswered")
+	errReqIDTainted   = errorString("WeCom: an earlier frame on this req_id was not acknowledged; refusing to reuse req_id")
+	errMissingErrCode = errorString("WeCom: the gateway's answer has no errcode field")
 )
 
 type errorString string
 
 func (e errorString) Error() string { return string(e) }
 
-// endKind is why a session ended.
 type endKind int
 
 const (
-	endNet  endKind = iota // dropped, or the subscription went unanswered
-	endAuth                // the subscription was refused
-	endDead                // two heartbeats went unanswered
-	endKick                // another connection took the bot over
+	endNet endKind = iota
+	endAuth
+	endDead
+	endKick
 )
 
-// why is how run reports a session's end.
 type why struct {
 	kind endKind
 	err  error
 }
 
-// newReqID is a request id: the command, the time in milliseconds, and
-// eight hex digits (the SDK's generateReqId).
 func newReqID(prefix string) string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s_%d_%s", prefix, time.Now().UnixMilli(), hex.EncodeToString(b[:]))
 }
 
-// bucket is a chat's share of the limit every chat has, replies and
-// sends together: the burst at once, then one frame every tick.
-type bucket struct {
-	tokens float64
-	last   time.Time
-}
-
-// link is one enabled lifetime: the dial loop, the chat-to-thread bridge
-// and the generation counter. Every dial bumps gen; what a session reports
-// is dropped once its gen is no longer the current one or its lifetime is
-// over, so a late event of an old connection never moves a newer one's
-// state or dials again.
 type link struct {
 	s      *Service
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{} // closed when run returns
-	inbox  chan *frame   // the messages pushed, one bridge goroutine
+	done   chan struct{}
+	inbox  chan *frame
 
 	mu        sync.Mutex
 	set       Settings
 	gen       uint64
 	sess      *session
-	waits     int // dials in a row that did not authenticate
-	authFails int // subscriptions refused in a row
-	rates     map[string]*bucket
-	turns     *turnBook   // threads with a running turn
-	seen      *msgCache   // message ids seen lately
-	ws        threadsLink // the /ws/threads connection
+	waits     int
+	authFails int
+	rates     map[string][]time.Time
+	turns     *turnBook
+	seen      *msgCache
+	ws        threadsLink
+
+	mapMu     sync.Mutex
+	wsEvents  chan *jsonx.Object
+	subMu     sync.Mutex
+	subs      map[string]*submission
+	pendMu    sync.Mutex
+	pending   []*pendingDelivery
+	pendGen   uint64
+	flushMu   sync.Mutex
+	delivMu   sync.Mutex
+	delivered map[string]bool
+	delivOrd  []string
+	srMu      sync.Mutex
+	steerAt   map[string]time.Time
+	warnMu    sync.Mutex
+	warnAt    time.Time
 }
 
 func newLink(s *Service, set Settings) *link {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &link{
 		s: s, ctx: ctx, cancel: cancel, done: make(chan struct{}), inbox: make(chan *frame, 64),
-		set: set, rates: map[string]*bucket{}, turns: &turnBook{}, seen: &msgCache{},
+		set: set, rates: map[string][]time.Time{}, turns: &turnBook{}, seen: &msgCache{},
+		wsEvents: make(chan *jsonx.Object, 1024), subs: map[string]*submission{},
+		delivered: map[string]bool{}, steerAt: map[string]time.Time{},
 	}
 }
 
@@ -152,8 +147,6 @@ func (l *link) settings() Settings {
 	return l.set
 }
 
-// setSettings replaces the policy the bridge reads (allowed senders,
-// mention rule, model): none of it needs a new connection.
 func (l *link) setSettings(set Settings) {
 	l.mu.Lock()
 	l.set = set
@@ -161,33 +154,68 @@ func (l *link) setSettings(set Settings) {
 }
 
 func (l *link) run() {
-	defer close(l.done)
-	go l.inboxLoop()
-	go l.wsLoop()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); l.inboxLoop() }()
+	go func() { defer wg.Done(); l.wsLoop() }()
+	go func() { defer wg.Done(); l.wsEventsLoop() }()
 	l.dialLoop()
+	l.cancel()
+	wg.Wait()
+	close(l.done)
 }
 
-// stop ends the lifetime and waits for its loop, so the next one starts
-// with this one's connection closed.
-func (l *link) stop() {
+func (l *link) stopContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	l.cancel()
+	l.clearPending()
 	l.mu.Lock()
 	c := l.sess
 	l.mu.Unlock()
 	if c != nil {
-		c.close()
+		go c.close()
 	}
+	var out error
 	select {
 	case <-l.done:
+	case <-ctx.Done():
+		out = ctx.Err()
 	case <-time.After(5 * time.Second):
 		l.s.logf("the connection's loop did not stop in time")
+		if ctx.Err() != nil {
+			out = ctx.Err()
+		} else {
+			out = errors.New("WeCom: connection stop timed out")
+		}
 	}
 	l.turns.detachAll()
+	if out != nil {
+		return out
+	}
+	return ctx.Err()
+}
+
+func (l *link) noteOverload(format string, args ...any) {
+	l.warnMu.Lock()
+	now := time.Now()
+	if now.Sub(l.warnAt) < 5*time.Second {
+		l.warnMu.Unlock()
+		return
+	}
+	l.warnAt = now
+	l.warnMu.Unlock()
+	l.s.logf(format, args...)
 }
 
 func (l *link) dialLoop() {
 	for l.ctx.Err() == nil {
 		l.mu.Lock()
+		if l.ctx.Err() != nil {
+			l.mu.Unlock()
+			return
+		}
 		l.gen++
 		gen := l.gen
 		l.mu.Unlock()
@@ -199,6 +227,11 @@ func (l *link) dialLoop() {
 			continue
 		}
 		l.mu.Lock()
+		if l.ctx.Err() != nil {
+			l.mu.Unlock()
+			c.ws.CloseNow()
+			return
+		}
 		l.sess = c
 		l.mu.Unlock()
 		w := c.run()
@@ -232,12 +265,18 @@ func (l *link) dial(gen uint64) (*session, error) {
 	rctx, rcancel := context.WithCancel(context.Background())
 	return &session{l: l, gen: gen, ws: ws, rctx: rctx, rcancel: rcancel,
 		end: make(chan why, 1), done: make(chan struct{}),
-		pending: map[string]*pendingAck{}, queues: map[string]*queue{}}, nil
+		pending: map[string]*pendingAck{}, queues: map[string]*queue{}, tainted: map[string]bool{}}, nil
 }
 
-// retry waits after a dial that failed; false once the lifetime is over.
 func (l *link) retry(err error) bool {
+	if l.ctx.Err() != nil {
+		return false
+	}
 	l.mu.Lock()
+	if l.ctx.Err() != nil {
+		l.mu.Unlock()
+		return false
+	}
 	l.waits++
 	wait := backoffWait(l.s.cfg.Backoff, l.waits)
 	timer := l.s.clock.After(wait)
@@ -247,13 +286,12 @@ func (l *link) retry(err error) bool {
 	}
 	select {
 	case <-timer:
+		return true
 	case <-l.ctx.Done():
 		return false
 	}
-	return true
 }
 
-// backoffWait is the n-th wait: base, doubling, to backoffMax at most.
 func backoffWait(base time.Duration, n int) time.Duration {
 	if base <= 0 {
 		base = time.Second
@@ -264,17 +302,9 @@ func backoffWait(base time.Duration, n int) time.Duration {
 	return min(base<<uint(n-1), backoffMax)
 }
 
-// ended is a connection of this lifetime reporting how it ended. False
-// once its report is stale (a newer dial superseded it, or the lifetime
-// is over) or when it was the last: replaced, or one refusal too many.
-// The next wait is armed before the state is out, so whoever sees the
-// state can let the wait elapse.
 func (l *link) ended(gen uint64, w why) bool {
-	if l.ctx.Err() != nil {
-		return false
-	}
 	l.mu.Lock()
-	if gen != l.gen {
+	if l.ctx.Err() != nil || gen != l.gen {
 		l.mu.Unlock()
 		return false
 	}
@@ -293,6 +323,7 @@ func (l *link) ended(gen uint64, w why) bool {
 
 	switch {
 	case w.kind == endKick:
+		l.clearPending()
 		l.s.report(l, StateReplaced, w.err)
 	case last:
 		l.s.report(l, StateError, w.err)
@@ -305,81 +336,120 @@ func (l *link) ended(gen uint64, w why) bool {
 	}
 	select {
 	case <-timer:
+		return true
 	case <-l.ctx.Done():
 		return false
 	}
-	return true
 }
 
-// authenticated is the connection's subscription taken: it is the
-// service's connection from now on, and the dials before it are forgotten.
 func (l *link) authenticated(gen uint64) {
 	l.mu.Lock()
-	if gen != l.gen {
+	if gen != l.gen || l.ctx.Err() != nil {
 		l.mu.Unlock()
 		return
 	}
 	l.waits, l.authFails = 0, 0
 	l.mu.Unlock()
-	l.s.report(l, StateConnected, nil)
+	if l.s.report(l, StateConnected, nil) {
+		go l.flushPending()
+	}
 }
 
-// takeToken is a frame's turn for a chat under its limit: ok at once, else
-// the wait until one is due.
-func (l *link) takeToken(chatID string) (wait time.Duration, ok bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.s.cfg.Now()
-	b := l.rates[chatID]
-	if b == nil {
-		b = &bucket{tokens: float64(l.s.perChat.burst), last: now}
-		l.rates[chatID] = b
-	}
-	tick := l.s.perChat.every
-	b.tokens = min(float64(l.s.perChat.burst), b.tokens+float64(now.Sub(b.last))/float64(tick))
-	b.last = now
-	if b.tokens >= 1 {
-		b.tokens--
-		return 0, true
-	}
-	return time.Duration((1 - b.tokens) * float64(tick)), false
-}
-
-// waitToken holds a frame back until the chat has a frame to spare.
+// waitToken reserves a send slot in both sliding windows of the chat:
+// perMin within any 60 s and perHour within any hour. Timestamps are recorded
+// only when a slot is granted (right before the socket write) and never on a
+// cancelled context.
 func (l *link) waitToken(ctx context.Context, chatID string) error {
+	perMin, perHour := l.s.perChat.perMin, l.s.perChat.perHour
+	if perMin <= 0 {
+		perMin = 30
+	}
+	if perHour <= 0 {
+		perHour = 1000
+	}
 	for {
-		wait, ok := l.takeToken(chatID)
-		if ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if l.ctx.Err() != nil {
+			return errClosed
+		}
+		l.mu.Lock()
+		now := l.s.clock.Now()
+		stamps := l.rates[chatID]
+		hourAgo := now.Add(-time.Hour)
+		kept := make([]time.Time, 0, len(stamps)+1)
+		for _, ts := range stamps {
+			if ts.After(hourAgo) {
+				kept = append(kept, ts)
+			}
+		}
+		minAgo := now.Add(-time.Minute)
+		minStart := len(kept)
+		for i := len(kept) - 1; i >= 0; i-- {
+			if kept[i].After(minAgo) {
+				minStart = i
+			} else {
+				break
+			}
+		}
+		minCount := len(kept) - minStart
+		var wait time.Duration
+		if minCount >= perMin {
+			oldestMin := kept[minStart+(minCount-perMin)]
+			wait = oldestMin.Add(time.Minute).Sub(now)
+		}
+		if len(kept) >= perHour {
+			oldestHr := kept[len(kept)-perHour]
+			if w := oldestHr.Add(time.Hour).Sub(now); w > wait {
+				wait = w
+			}
+		}
+		if wait <= 0 {
+			l.rates[chatID] = append(kept, now)
+			l.mu.Unlock()
 			return nil
 		}
+		l.rates[chatID] = kept
+		l.mu.Unlock()
+
+		timer := l.s.clock.After(wait)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-l.ctx.Done():
 			return errClosed
-		case <-l.s.clock.After(wait):
+		case <-timer:
 		}
 	}
 }
 
-// proactive sends a message of the bot's own to a chat (an aibot_send_msg
-// with a req_id of its own), under the chat's limit.
 func (l *link) proactive(ctx context.Context, c *session, chatID string, body map[string]any) (*frame, error) {
-	if err := l.waitToken(ctx, chatID); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return c.request(ctx, newReqID(cmdSend), cmdSend, withChat(chatID, body))
+	if c == nil || !c.isAuthed() || c.closed() {
+		return nil, errNotConnected
+	}
+	return c.request(ctx, newReqID(cmdSend), cmdSend, withChat(chatID, body), chatID)
 }
 
-// reply answers the message of reqID on its chat's limit.
 func (l *link) reply(ctx context.Context, c *session, chatID, reqID string, body map[string]any) (*frame, error) {
-	if err := l.waitToken(ctx, chatID); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return c.request(ctx, reqID, cmdRespond, body)
+	if c == nil || !c.isAuthed() || c.closed() {
+		return nil, errNotConnected
+	}
+	return c.request(ctx, reqID, cmdRespond, body, chatID)
 }
 
-// withChat is a send's body: the chat first.
 func withChat(chatID string, body map[string]any) map[string]any {
 	out := make(map[string]any, len(body)+1)
 	out["chatid"] = chatID
@@ -389,25 +459,23 @@ func withChat(chatID string, body map[string]any) map[string]any {
 	return out
 }
 
-// markdownBody is a markdown message.
 func markdownBody(content string) map[string]any {
 	return map[string]any{"msgtype": "markdown", "markdown": map[string]any{"content": content}}
 }
 
-// mediaBody is a file, image, voice or video message by its media id.
 func mediaBody(kind, mediaID string) map[string]any {
 	return map[string]any{"msgtype": kind, kind: map[string]any{"media_id": mediaID}}
 }
 
-// queue is one req_id's frames not sent yet, oldest first.
 type queue struct {
 	items []*queued
 }
 
-// queued is a frame waiting to go out and be answered.
 type queued struct {
-	raw []byte
-	ch  chan answer
+	raw     []byte
+	ch      chan answer
+	ctx     context.Context
+	rateKey string
 }
 
 type answer struct {
@@ -422,53 +490,74 @@ func (q *queued) resolve(a answer) {
 	}
 }
 
-// pendingAck is the frame on the wire for a req_id.
 type pendingAck struct {
 	item *queued
+	stop chan struct{}
 }
 
-// session is one WebSocket connection.
 type session struct {
 	l       *link
 	gen     uint64
 	ws      *websocket.Conn
-	rctx    context.Context // the socket's (see dial)
+	rctx    context.Context
 	rcancel context.CancelFunc
 
-	end  chan why      // how a goroutine ended it, for run
-	done chan struct{} // closed when it ended
+	end  chan why
+	done chan struct{}
 	one  sync.Once
+	wg   sync.WaitGroup
 
 	mu      sync.Mutex
 	pending map[string]*pendingAck
 	queues  map[string]*queue
-	missed  int // heartbeats in a row without an answer
+	tainted map[string]bool
+	authed  bool
+	missed  int
 }
 
-// run subscribes and reads until the session ends, and says why. The
-// reader starts first: the subscription's answer is a frame like any other.
-func (c *session) run() why {
-	defer c.close()
+func (c *session) isAuthed() bool {
+	if c.closed() {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authed
+}
+
+func (c *session) run() (w why) {
+	defer func() {
+		c.close()
+		c.wg.Wait()
+	}()
+	if c.l.ctx.Err() != nil {
+		return why{kind: endNet, err: errClosed}
+	}
 	tick := c.l.s.clock.After(c.l.s.heartbeatEvery)
 	read := make(chan why, 1)
-	go func() { read <- c.read() }()
+	c.wg.Add(1)
+	go func() { defer c.wg.Done(); read <- c.read() }()
 	sub := make(chan *why, 1)
 	go func() { sub <- c.subscribe() }()
 	select {
 	case w := <-read:
-		return w // the connection ended first: that is why; close ends the subscription
+		return w
 	case w := <-sub:
 		if w != nil {
 			return *w
 		}
 	}
+	if c.l.ctx.Err() != nil || c.closed() {
+		return why{kind: endNet, err: errClosed}
+	}
+	c.mu.Lock()
+	c.authed = true
+	c.mu.Unlock()
 	c.l.authenticated(c.gen)
-	go c.heartbeat(tick)
+	c.wg.Add(1)
+	go func() { defer c.wg.Done(); c.heartbeat(tick) }()
 	return <-read
 }
 
-// subscribe authenticates the bot (an aibot_subscribe carrying its id and
-// secret); nil once the gateway took it.
 func (c *session) subscribe() *why {
 	set := c.l.settings()
 	_, err := c.request(c.l.ctx, newReqID(cmdSubscribe), cmdSubscribe,
@@ -508,46 +597,64 @@ func (c *session) read() why {
 	}
 }
 
-// handle is one frame the connection took; over says it ends the session.
 func (c *session) handle(f *frame) (w why, over bool) {
 	id := f.Headers.ReqID
 	switch f.CMD {
 	case cmdCallback:
+		// Reader never blocks on a full inbox: drop the oldest undispatched
+		// callback to make room, and keep reading acks, pings and kicks.
 		select {
 		case c.l.inbox <- f:
-		case <-c.done:
-		case <-c.l.ctx.Done():
+		default:
+			select {
+			case <-c.l.inbox:
+			default:
+			}
+			select {
+			case c.l.inbox <- f:
+			default:
+			}
+			c.l.noteOverload("WeCom: message queue full; dropped an older undispatched callback under overload")
 		}
 		return why{}, false
 	case cmdEvent:
 		if f.Body != nil && eventOf(f.Body) == eventKicked {
-			// Another connection has the bot now: ours is about to be
-			// dropped, and dialing again would only kick it back.
 			c.l.s.logf("the gateway says another connection took the bot over")
 			return why{kind: endKick, err: errKicked}, true
 		}
 		return why{}, false
 	case "":
+		if strings.HasPrefix(id, cmdPing) {
+			if f.ErrCode != nil && *f.ErrCode == 0 {
+				c.mu.Lock()
+				c.missed = 0
+				c.mu.Unlock()
+			} else {
+				c.l.s.logf("heartbeat ack %s without errcode 0: not counted as alive", id)
+			}
+			return why{}, false
+		}
+		if strings.HasPrefix(id, cmdSubscribe) {
+			if f.ErrCode != nil && *f.ErrCode == 0 {
+				c.mu.Lock()
+				c.authed = true
+				c.mu.Unlock()
+			}
+			if !c.ack(f) {
+				// Late subscribe ack after pending request settled: drop it.
+			}
+			return why{}, false
+		}
 		if c.ack(f) {
 			return why{}, false
 		}
-		switch {
-		case strings.HasPrefix(id, cmdSubscribe):
-			// The subscription's answer after request gave up on it.
-		case strings.HasPrefix(id, cmdPing):
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if f.ErrCode == 0 {
-				c.missed = 0
-			}
-		}
+		c.l.s.logf("ignoring a stale or unmatched ack for req_id %s", id)
 		return why{}, false
 	}
 	c.l.s.logf("a frame without a known command: %q", f.CMD)
 	return why{}, false
 }
 
-// eventOf is an event frame's eventtype ("" for none).
 func eventOf(body any) string {
 	m, _ := body.(map[string]any)
 	ev, _ := m["event"].(map[string]any)
@@ -555,8 +662,6 @@ func eventOf(body any) string {
 	return t
 }
 
-// heartbeat sends a ping every interval; two in a row unanswered end the
-// session (the socket is closed, so read returns).
 func (c *session) heartbeat(tick <-chan time.Time) {
 	every := c.l.s.heartbeatEvery
 	for {
@@ -566,6 +671,9 @@ func (c *session) heartbeat(tick <-chan time.Time) {
 		case <-c.l.ctx.Done():
 			return
 		case <-tick:
+		}
+		if c.closed() || c.l.ctx.Err() != nil {
+			return
 		}
 		next := c.l.s.clock.After(every)
 		c.mu.Lock()
@@ -600,21 +708,36 @@ func (c *session) endWith(w why) {
 	}
 }
 
-// request queues a frame for reqID behind the ones before it and returns
-// the gateway's answer (errAckTimeout when none comes for the frame on
-// the wire).
-func (c *session) request(ctx context.Context, reqID, cmd string, body any) (*frame, error) {
+func (c *session) request(ctx context.Context, reqID, cmd string, body any, rateKey ...string) (*frame, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(frame{CMD: cmd, Headers: frameHeaders{ReqID: reqID}, Body: body})
 	if err != nil {
 		return nil, err
 	}
-	item := &queued{raw: raw, ch: make(chan answer, 1)}
+	rk := ""
+	if len(rateKey) > 0 {
+		rk = rateKey[0]
+	}
+	item := &queued{raw: raw, ch: make(chan answer, 1), ctx: ctx, rateKey: rk}
 	c.mu.Lock()
 	select {
 	case <-c.done:
 		c.mu.Unlock()
 		return nil, errClosed
 	default:
+	}
+	if cmd != cmdSubscribe && !c.authed {
+		c.mu.Unlock()
+		return nil, errNotConnected
+	}
+	if c.tainted[reqID] {
+		c.mu.Unlock()
+		return nil, errReqIDTainted
 	}
 	q := c.queues[reqID]
 	if q == nil {
@@ -633,81 +756,208 @@ func (c *session) request(ctx context.Context, reqID, cmd string, body any) (*fr
 	}
 	select {
 	case a := <-item.ch:
-		if a.err == nil && a.f.ErrCode != 0 {
-			a.err = &AckError{Code: a.f.ErrCode, Message: c.l.s.redact(a.f.ErrMsg)}
+		if a.err != nil {
+			return a.f, a.err
 		}
-		return a.f, a.err
+		if a.f == nil || a.f.ErrCode == nil {
+			return a.f, errMissingErrCode
+		}
+		if *a.f.ErrCode != 0 {
+			return a.f, &AckError{Code: *a.f.ErrCode, Message: c.l.s.redact(a.f.ErrMsg)}
+		}
+		return a.f, nil
 	case <-ctx.Done():
+		c.dropIfQueued(reqID, item)
 		return nil, ctx.Err()
 	case <-c.done:
+		return nil, errClosed
+	case <-c.l.ctx.Done():
 		return nil, errClosed
 	}
 }
 
-// pump puts the queue's first frame on the wire unless one is there
-// already, and arms its timeout.
-func (c *session) pump(reqID string) {
+func (c *session) dropIfQueued(reqID string, item *queued) {
 	c.mu.Lock()
-	if c.pending[reqID] != nil {
+	defer c.mu.Unlock()
+	p := c.pending[reqID]
+	if p != nil && p.item == item {
+		return // already on the wire; its ack is handled by the session
+	}
+	q := c.queues[reqID]
+	if q == nil {
+		return
+	}
+	for i, it := range q.items {
+		if it == item {
+			q.items = append(q.items[:i], q.items[i+1:]...)
+			break
+		}
+	}
+	if len(q.items) == 0 {
+		delete(c.queues, reqID)
+	}
+}
+
+func (c *session) pump(reqID string) {
+	var dropped []*queued
+	c.mu.Lock()
+	if c.pending[reqID] != nil || c.tainted[reqID] {
+		if c.tainted[reqID] {
+			if q := c.queues[reqID]; q != nil {
+				items := append([]*queued(nil), q.items...)
+				delete(c.queues, reqID)
+				c.mu.Unlock()
+				for _, it := range items {
+					it.resolve(answer{err: errReqIDTainted})
+				}
+				return
+			}
+		}
 		c.mu.Unlock()
 		return
 	}
 	q := c.queues[reqID]
+	for q != nil && len(q.items) > 0 && q.items[0].ctx.Err() != nil {
+		dropped = append(dropped, q.items[0])
+		q.items = q.items[1:]
+	}
 	if q == nil || len(q.items) == 0 {
 		delete(c.queues, reqID)
 		c.mu.Unlock()
+		for _, d := range dropped {
+			d.resolve(answer{err: context.Canceled})
+		}
 		return
 	}
 	item := q.items[0]
-	c.pending[reqID] = &pendingAck{item: item}
+	p := &pendingAck{item: item, stop: make(chan struct{})}
+	c.pending[reqID] = p
 	c.mu.Unlock()
-	go c.ackWait(reqID, item)
+	for _, d := range dropped {
+		d.resolve(answer{err: context.Canceled})
+	}
+	go c.writeItem(reqID, p)
+}
+
+func (c *session) writeItem(reqID string, p *pendingAck) {
+	item := p.item
+	if item.rateKey != "" {
+		if err := c.l.waitToken(item.ctx, item.rateKey); err != nil {
+			c.settleWrite(reqID, p, answer{err: err}, c.l.ctx.Err() == nil && !c.closed())
+			return
+		}
+	}
+	if err := item.ctx.Err(); err != nil {
+		c.settleWrite(reqID, p, answer{err: err}, !c.closed())
+		return
+	}
+	if c.closed() {
+		c.settleWrite(reqID, p, answer{err: errClosed}, false)
+		return
+	}
 	if err := c.writeRaw(item.raw); err != nil {
-		c.settle(reqID, item, answer{err: err})
+		c.settleWrite(reqID, p, answer{err: err}, false)
+		c.endWith(why{kind: endNet, err: err})
+		c.close()
+		return
+	}
+	c.mu.Lock()
+	alive := c.pending[reqID] == p
+	c.mu.Unlock()
+	if alive {
+		// Ack timer starts only after the socket write completed.
+		go c.ackWait(reqID, p)
 	}
 }
 
-// ackWait gives the frame on the wire its ackTimeout to be answered.
-func (c *session) ackWait(reqID string, item *queued) {
+func (c *session) ackWait(reqID string, p *pendingAck) {
+	timer := c.l.s.clock.After(c.l.s.ackTimeout)
 	select {
 	case <-c.done:
 		return
-	case <-c.l.s.clock.After(c.l.s.ackTimeout):
+	case <-p.stop:
+		return
+	case <-timer:
 	}
-	c.settle(reqID, item, answer{err: errAckTimeout})
+	c.timeoutAck(reqID, p)
 }
 
-// ack settles the frame waiting for this answer, when there is one.
-func (c *session) ack(f *frame) bool {
+func (c *session) timeoutAck(reqID string, p *pendingAck) {
 	c.mu.Lock()
-	p := c.pending[f.Headers.ReqID]
-	c.mu.Unlock()
-	if p == nil {
-		return false
-	}
-	c.settle(f.Headers.ReqID, p.item, answer{f: f})
-	return true
-}
-
-// settle answers item, the frame on the wire for reqID (a stale timeout,
-// or an answer the frame is no longer waiting for, changes nothing), and
-// lets the next one go.
-func (c *session) settle(reqID string, item *queued, a answer) {
-	c.mu.Lock()
-	p := c.pending[reqID]
-	q := c.queues[reqID]
-	if p == nil || p.item != item || q == nil || q.items[0] != item {
+	if c.pending[reqID] != p {
 		c.mu.Unlock()
 		return
 	}
 	delete(c.pending, reqID)
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
+	close(p.stop)
+	c.tainted[reqID] = true
+	var aborted []*queued
+	if q := c.queues[reqID]; q != nil {
+		aborted = append(aborted, q.items...)
 		delete(c.queues, reqID)
 	}
 	c.mu.Unlock()
-	item.resolve(a)
+
+	p.item.resolve(answer{err: errAckTimeout})
+	for _, it := range aborted {
+		if it != p.item {
+			it.resolve(answer{err: errReqIDTainted})
+		}
+	}
+	c.l.s.logf("ack timed out for req_id %s: aborted %d queued frames on that req_id; use fresh req_id", reqID, max(0, len(aborted)-1))
+}
+
+func (c *session) settleWrite(reqID string, p *pendingAck, a answer, next bool) {
+	c.mu.Lock()
+	if c.pending[reqID] != p {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.pending, reqID)
+	close(p.stop)
+	if q := c.queues[reqID]; q != nil {
+		for i, it := range q.items {
+			if it == p.item {
+				q.items = append(q.items[:i], q.items[i+1:]...)
+				break
+			}
+		}
+		if len(q.items) == 0 {
+			delete(c.queues, reqID)
+		}
+	}
+	c.mu.Unlock()
+	p.item.resolve(a)
+	if next {
+		c.pump(reqID)
+	}
+}
+
+func (c *session) ack(f *frame) bool {
+	reqID := f.Headers.ReqID
+	c.mu.Lock()
+	p := c.pending[reqID]
+	if p == nil {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.pending, reqID)
+	close(p.stop)
+	if q := c.queues[reqID]; q != nil {
+		for i, it := range q.items {
+			if it == p.item {
+				q.items = append(q.items[:i], q.items[i+1:]...)
+				break
+			}
+		}
+		if len(q.items) == 0 {
+			delete(c.queues, reqID)
+		}
+	}
+	c.mu.Unlock()
+	p.item.resolve(answer{f: f})
 	c.pump(reqID)
+	return true
 }
 
 func (c *session) writeRaw(raw []byte) error {
@@ -716,11 +966,24 @@ func (c *session) writeRaw(raw []byte) error {
 	return c.ws.Write(wctx, websocket.MessageText, raw)
 }
 
-// close ends the session once: a close frame for the peer (for a second
-// at most), the socket for sure, and every frame still waiting.
 func (c *session) close() {
 	c.one.Do(func() {
 		close(c.done)
+		c.mu.Lock()
+		c.authed = false
+		var items []*queued
+		for id, p := range c.pending {
+			close(p.stop)
+			delete(c.pending, id)
+		}
+		for id, q := range c.queues {
+			items = append(items, q.items...)
+			delete(c.queues, id)
+		}
+		c.mu.Unlock()
+		for _, it := range items {
+			it.resolve(answer{err: errClosed})
+		}
 		closed := make(chan struct{})
 		go func() {
 			_ = c.ws.Close(websocket.StatusNormalClosure, "")
@@ -732,14 +995,5 @@ func (c *session) close() {
 		}
 		c.rcancel()
 		c.ws.CloseNow()
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		for id, q := range c.queues {
-			for _, item := range q.items {
-				item.resolve(answer{err: errClosed})
-			}
-			delete(c.queues, id)
-		}
-		c.pending = map[string]*pendingAck{}
 	})
 }

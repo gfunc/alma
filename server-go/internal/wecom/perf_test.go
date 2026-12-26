@@ -1,12 +1,3 @@
-// perf_test.go: the bridge's own overhead. A stub turn answers at once
-// (no model): what is measured is from a callback frame leaving the
-// gateway's socket to the first stream command (the placeholder) coming
-// back — split at the moment /ws/threads took the turn, so the number
-// says where it goes — and from the completion leaving /ws/threads to
-// the final frame. The first message of a chat also makes its thread
-// and mapping, so one warm-up turn is measured apart. The test counts
-// the work it timed: a turn, a placeholder and a final frame each.
-
 package wecom
 
 import (
@@ -19,38 +10,68 @@ import (
 )
 
 type turnCost struct {
-	pushed               time.Time // the callback frame left the gateway
-	turned               time.Time // /ws/threads took generate_response
-	first, emitted, last time.Time // the placeholder came back; the completion left; the final frame came back
+	pushed  time.Time // callback frame left gateway
+	turned  time.Time // /ws/threads took this turn's generate_response
+	first   time.Time // first stream command (finish:false) on this callback req_id
+	ready   time.Time // assistant content ready at harness (excludes model think time)
+	emitted time.Time // completion emitted to /ws/threads
+	last    time.Time // final finish:true stream frame on this callback req_id
+}
+
+func streamFrameFlags(f GWFrame) (isStream bool, finish bool) {
+	s, ok := f.Body()["stream"].(map[string]any)
+	if !ok {
+		return false, false
+	}
+	b, _ := s["finish"].(bool)
+	return true, b
 }
 
 func oneTurn(t *testing.T, r *rig, id string) (c turnCost) {
 	t.Helper()
-	_, c.pushed = r.g.PushAt(t, dm(testOwner, id, "perf "+id))
-	r.gen(t)
-	c.turned = r.th.Times()[len(r.th.Times())-1]
-	frames := r.g.Frames(cmdRespond)
-	c.first = frames[len(frames)-1].AtReal
-	n := len(frames)
-	c.emitted = r.completeAt(t, c.threadID(t, r), "a-"+id, "done "+id)
+	beforeGens := len(r.th.Frames("generate_response"))
+	reqID, pushed := r.g.PushAt(t, dm(testOwner, id, "perf "+id))
+	c.pushed = pushed
+
+	waitFor(t, func() bool { return len(r.th.Frames("generate_response")) > beforeGens }, "this turn's generate_response")
+	c.turned = r.th.Times()[beforeGens]
+
 	waitFor(t, func() bool {
-		fs := r.g.Frames(cmdRespond)
-		return len(fs) > n && fs[len(fs)-1].Body()["stream"].(map[string]any)["finish"] == true
-	}, "the final frame")
-	fs := r.g.Frames(cmdRespond)
-	c.last = fs[len(fs)-1].AtReal
+		for _, f := range r.g.Frames(cmdRespond) {
+			if f.F.Headers.ReqID != reqID {
+				continue
+			}
+			if ok, fin := streamFrameFlags(f); ok && !fin {
+				c.first = f.AtReal
+				return true
+			}
+		}
+		return false
+	}, "first stream command on callback req_id "+reqID)
+
+	threadID := r.threadID(t, mustGenData(r, beforeGens))
+	c.ready = time.Now()
+	c.emitted = r.completeAt(t, threadID, "a-"+id, "done "+id)
+
+	waitFor(t, func() bool {
+		for _, f := range r.g.Frames(cmdRespond) {
+			if f.F.Headers.ReqID != reqID {
+				continue
+			}
+			if ok, fin := streamFrameFlags(f); ok && fin {
+				c.last = f.AtReal
+				return true
+			}
+		}
+		return false
+	}, "final finish:true stream frame on callback req_id "+reqID)
 	return c
 }
 
-func (c turnCost) threadID(t *testing.T, r *rig) string {
-	t.Helper()
+func mustGenData(r *rig, idx int) map[string]any {
 	frames := r.th.Frames("generate_response")
-	d, _ := frames[len(frames)-1]["data"].(map[string]any)
-	id, _ := d["threadId"].(string)
-	if id == "" {
-		t.Fatal("generate_response has no threadId")
-	}
-	return id
+	d, _ := frames[idx]["data"].(map[string]any)
+	return d
 }
 
 func spread(xs []time.Duration) (median, p95 time.Duration) {
@@ -62,83 +83,102 @@ func spread(xs []time.Duration) (median, p95 time.Duration) {
 func TestPerfBridgeOverhead(t *testing.T) {
 	const n = 50
 	r := newRig(t, rootJSON(wecomJSON(nil)))
-	r.s.perChat = rateLimit{burst: 1 << 30, every: time.Second} // the pacing is not what is measured
+	r.s.perChat = rateLimit{perMin: 1 << 30, perHour: 1 << 30}
 	r.start(t)
-	oneTurn(t, r, "warm") // the chat's thread and mapping are made here
+	oneTurn(t, r, "warm")
 	costs := make([]turnCost, 0, n)
 	for i := 0; i < n; i++ {
 		costs = append(costs, oneTurn(t, r, fmt.Sprintf("p%d", i)))
 	}
-	// The work happened: every turn its thread's turn, its placeholder and
-	// its final frame, nothing else on the wire.
+
 	if turns := len(r.th.Frames("generate_response")); turns != n+1 {
 		t.Fatalf("%d turns started, want %d", turns, n+1)
 	}
-	if frames := r.g.Frames(cmdRespond); len(frames) != 2*(n+1) {
-		t.Fatalf("%d reply frames, want a placeholder and a final frame per turn (%d)", len(frames), 2*(n+1))
-	}
-	done := 0
+	finishes := map[string]int{}
+	opens := map[string]int{}
 	for _, f := range r.g.Frames(cmdRespond) {
-		if f.Body()["stream"].(map[string]any)["finish"] == true {
-			done++
+		ok, fin := streamFrameFlags(f)
+		if !ok {
+			t.Fatalf("non-stream aibot_respond_msg during perf run: %s", f.Raw)
+		}
+		if fin {
+			finishes[f.F.Headers.ReqID]++
+		} else {
+			opens[f.F.Headers.ReqID]++
 		}
 	}
-	if done != n+1 || r.g.Count(cmdSend) != 0 {
-		t.Fatalf("%d finished turns, %d proactive sends; want %d and 0", done, r.g.Count(cmdSend), n+1)
+	if len(finishes) != n+1 || r.g.Count(cmdSend) != 0 {
+		t.Fatalf("%d distinct finished req_ids, %d proactive sends; want %d and 0", len(finishes), r.g.Count(cmdSend), n+1)
+	}
+	finTotal := 0
+	for _, cnt := range finishes {
+		finTotal += cnt
+	}
+	if finTotal != n+1 {
+		t.Fatalf("%d finish:true frames total, want %d (one per turn)", finTotal, n+1)
+	}
+	for req, cnt := range finishes {
+		if cnt != 1 || opens[req] < 1 {
+			t.Fatalf("req %s has %d finishes and %d opens, want 1 finish and >=1 open", req, cnt, opens[req])
+		}
 	}
 	if st := r.s.Status(); st.State != StateConnected {
 		t.Fatalf("state = %s after the run, want connected", st.State)
 	}
 
-	bridge := make([]time.Duration, 0, n) // callback out → generate_response taken by /ws/threads
-	pump := make([]time.Duration, 0, n)   // … → the placeholder back at the gateway
-	first := make([]time.Duration, 0, n)  // both together
-	last := make([]time.Duration, 0, n)   // completion out → final frame back
+	bridge := make([]time.Duration, 0, n)
+	first := make([]time.Duration, 0, n)      // callback out -> first stream command on this req_id
+	readyFinal := make([]time.Duration, 0, n) // assistant content ready -> finish:true on this req_id
+	emitFinal := make([]time.Duration, 0, n)  // completion emitted -> finish:true on this req_id
+	cbFinal := make([]time.Duration, 0, n)    // callback out -> finish:true (informational)
 	for _, c := range costs {
-		b, f := c.turned.Sub(c.pushed), c.first.Sub(c.pushed)
-		bridge, pump, first, last = append(bridge, b), append(pump, f-b), append(first, f), append(last, c.last.Sub(c.emitted))
+		if c.first.IsZero() || c.last.IsZero() || c.first.Before(c.pushed) || c.last.Before(c.ready) {
+			t.Fatalf("unmatched turn timestamps: %+v", c)
+		}
+		bridge = append(bridge, c.turned.Sub(c.pushed))
+		first = append(first, c.first.Sub(c.pushed))
+		readyFinal = append(readyFinal, c.last.Sub(c.ready))
+		emitFinal = append(emitFinal, c.last.Sub(c.emitted))
+		cbFinal = append(cbFinal, c.last.Sub(c.pushed))
 	}
 	bMed, bP95 := spread(bridge)
-	pMed, pP95 := spread(pump)
 	fMed, fP95 := spread(first)
-	lMed, lP95 := spread(last)
-	t.Logf("N=%d turns, loopback TCP + WebSocket, stub turn: callback → first stream command median %v P95 %v (of which → generate_response on /ws/threads %v P95 %v, then → placeholder back %v P95 %v); completion → final frame median %v P95 %v",
-		n, fMed, fP95, bMed, bP95, pMed, pP95, lMed, lP95)
-	if out := os.Getenv("WECOM_PERF_OUT"); out != "" {
-		f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err == nil {
-			fmt.Fprintf(f, "turns=%d race=%v first_median_ms=%.3f first_p95_ms=%.3f first_min_ms=%.3f first_max_ms=%.3f bridge_median_ms=%.3f bridge_p95_ms=%.3f pump_median_ms=%.3f pump_p95_ms=%.3f final_median_ms=%.3f final_p95_ms=%.3f\n",
-				n, raceOn, ms(fMed), ms(fP95), ms(minOf(first)), ms(maxOf(first)), ms(bMed), ms(bP95), ms(pMed), ms(pP95), ms(lMed), ms(lP95))
-			f.Close()
-		}
-	}
-	// What the bridge's segment is made of, from the same run: the two
-	// SQLite reads each turn makes (mapping, thread model), timed on the
-	// same database.
+	rfMed, rfP95 := spread(readyFinal)
+	efMed, efP95 := spread(emitFinal)
+	cfMed, cfP95 := spread(cbFinal)
+	t.Logf("N=%d turns, loopback TCP + WebSocket, req_id-correlated stub turns: callback → first stream median %v P95 %v (→ generate_response on /ws/threads %v P95 %v); content-ready → final finish:true median %v P95 %v; completion-emit → final median %v P95 %v; callback → final median %v P95 %v",
+		n, fMed, fP95, bMed, bP95, rfMed, rfP95, efMed, efP95, cfMed, cfP95)
+
 	sel := medians(t, r, 50)
-	t.Logf("per turn, the two SQLite reads take %v (mapping) + %v (thread model); the rest of the %v is the callback's WebSocket read, the allowlist check, the stream's start, and the WebSocket write to /ws/threads",
+	t.Logf("per turn, SQLite mapping + model selects take %v + %v; bridge median %v",
 		sel[0], sel[1], bMed)
 	if out := os.Getenv("WECOM_PERF_OUT"); out != "" {
 		if f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			fmt.Fprintf(f, "turns=%d race=%v sqlite_mapping_select_median_us=%.1f sqlite_model_select_median_us=%.1f\n", n, raceOn, float64(sel[0].Microseconds()), float64(sel[1].Microseconds()))
+			fmt.Fprintf(f, "turns=%d race=%v first_median_ms=%.3f first_p95_ms=%.3f first_min_ms=%.3f first_max_ms=%.3f bridge_median_ms=%.3f bridge_p95_ms=%.3f final_median_ms=%.3f final_p95_ms=%.3f final_min_ms=%.3f final_max_ms=%.3f emit_final_median_ms=%.3f emit_final_p95_ms=%.3f callback_final_median_ms=%.3f callback_final_p95_ms=%.3f sqlite_mapping_select_median_us=%.1f sqlite_model_select_median_us=%.1f\n",
+				n, raceOn, ms(fMed), ms(fP95), ms(minOf(first)), ms(maxOf(first)), ms(bMed), ms(bP95),
+				ms(rfMed), ms(rfP95), ms(minOf(readyFinal)), ms(maxOf(readyFinal)), ms(efMed), ms(efP95), ms(cfMed), ms(cfP95),
+				float64(sel[0].Microseconds()), float64(sel[1].Microseconds()))
 			f.Close()
 		}
 	}
+
 	budget := 30 * time.Millisecond
 	if raceOn {
-		budget *= 5 // the detector's own overhead; the logged run is without it
+		budget *= 5
 	}
 	if fMed > budget {
-		t.Fatalf("callback → first stream command median %v, over the %v budget", fMed, budget)
+		t.Fatalf("callback → first stream median %v, over the %v budget", fMed, budget)
+	}
+	if rfMed > budget {
+		t.Fatalf("content-ready → final finish:true median %v, over the %v budget", rfMed, budget)
 	}
 }
 
-// medians times the two SQLite reads of a dispatch n times each.
 func medians(t *testing.T, r *rig, n int) [2]time.Duration {
 	t.Helper()
 	var a, b []time.Duration
-	threadID := r.th.Frames("generate_response")
-	d, _ := threadID[len(threadID)-1]["data"].(map[string]any)
+	frames := r.th.Frames("generate_response")
+	d, _ := frames[len(frames)-1]["data"].(map[string]any)
 	id, _ := d["threadId"].(string)
 	for i := 0; i < n; i++ {
 		start := time.Now()

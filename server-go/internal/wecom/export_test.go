@@ -2,8 +2,6 @@ package wecom
 
 import "time"
 
-// TestTune sets one of the service's timings, for a test in another
-// package (one in this one sets the field); call it before ApplySettings.
 func (s *Service) TestTune(knob string, v time.Duration) {
 	switch knob {
 	case "heartbeat":

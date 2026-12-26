@@ -16,21 +16,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
 
-// The Node SDK's own decryptFile (index.esm.js) accepts this vector: the
-// key is the Base64 aeskey, the IV the key's first 16 bytes, PKCS#7 to
-// 32-byte blocks (made once with node v22 for this test).
 const (
 	vectorKeyB64    = "Aa7jR5UxPhofccyIoLxixSRyBifT8KVgnQa8mITY8L0="
 	vectorPlainHex  = "e4bc81e4b89ae5beaee4bfa1205765436f6d20656e637279707465642066696c6520766563746f7220303132333435363738390a239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
 	vectorCipherB64 = "AuKCvJrHRedZftJbz1Xkt5Jwox67ZQtRT8qwgGZTAgcsiWbf1UK+lgR69SJFP14pUkg9JtgSWiGtJIaOIGNghkqhN9UZtLgdwS8pAMNKZhT/UzaSuCQUfs13jgkBYvlh"
 )
 
-// encryptForTest is the gateway's encryption, in the test's own words.
 func encryptForTest(t *testing.T, plain, key []byte) []byte {
 	t.Helper()
 	pad := 32 - len(plain)%32
@@ -68,7 +65,7 @@ func TestDecryptAESRefusesWhatItCannotRead(t *testing.T) {
 	enc := encryptForTest(t, []byte("hello file"), key)
 	keyB64 := base64.StdEncoding.EncodeToString(key)
 	bad := append([]byte{}, enc...)
-	bad[len(bad)-1] ^= 0xff // the padding byte no longer matches
+	bad[len(bad)-1] ^= 0xff
 	for name, in := range map[string][]byte{
 		"nothing":        {},
 		"not a block":    enc[:len(enc)-1],
@@ -135,27 +132,23 @@ func TestSplitText(t *testing.T) {
 			}
 			var whole strings.Builder
 			for i, m := range got {
-				if n := len([]rune(m)); n > textChunkRunes {
-					t.Errorf("message %d has %d runes, over %d", i, n, textChunkRunes)
+				if n := len([]rune(m)); n > maxMarkdownRunes {
+					t.Errorf("message %d has %d runes, over %d", i, n, maxMarkdownRunes)
 				}
 				if !utf8.ValidString(m) {
 					t.Errorf("message %d is not valid UTF-8: %q", i, m)
 				}
 				whole.WriteString(m)
 			}
-			// In order and whole: the same runes, the line breaks of the
-			// cuts aside.
 			if stripBreaks(whole.String()) != stripBreaks(c.in) {
 				t.Fatalf("the messages read back as %d runes, the text was %d", len([]rune(whole.String())), len([]rune(c.in)))
 			}
 		})
 	}
-	// A cut at a paragraph keeps each paragraph whole.
 	paras := splitText(strings.Repeat("a", 3900) + "\n\n" + strings.Repeat("b", 3990) + "\n\n" + strings.Repeat("c", 100))
 	if len(paras) != 3 || paras[0] != strings.Repeat("a", 3900) || paras[1] != strings.Repeat("b", 3990) || paras[2] != strings.Repeat("c", 100) {
 		t.Fatalf("the paragraphs were cut open: %d messages", len(paras))
 	}
-	// A fenced block that fits is never cut open.
 	fence := "intro\n\n```go\n" + strings.Repeat("x", 1500) + "\n```\n\n" + strings.Repeat("y", 3500)
 	msgs := splitText(fence)
 	if len(msgs) != 2 || !strings.Contains(msgs[0], "intro") || strings.Count(msgs[0], "```") != 2 || strings.Contains(msgs[1], "```") {
@@ -163,7 +156,6 @@ func TestSplitText(t *testing.T) {
 	}
 }
 
-// stripBreaks drops the line breaks a cut adds or takes.
 func stripBreaks(s string) string { return strings.NewReplacer("\n", "", " ", "").Replace(s) }
 
 func TestMediaKindDowngrades(t *testing.T) {
@@ -224,7 +216,6 @@ func writeFile(t *testing.T, dir, name string, n int64) string {
 	if _, err := f.Write(make([]byte, n)); err != nil {
 		t.Fatal(err)
 	}
-	// The head is random, so a mix-up of two uploads shows.
 	if n > 0 {
 		head := make([]byte, min(n, 4096))
 		if _, err := rand.Read(head); err != nil {
@@ -320,7 +311,6 @@ func TestSendFileDowngradesAnOversizedImageAndRefusesWhatCannotUpload(t *testing
 		t.Fatalf("an oversized image is sent as %v, want file", media.Body()["msgtype"])
 	}
 
-	// Over a hundred chunks: refused before anything is uploaded.
 	huge := writeFile(t, t.TempDir(), "huge.bin", 100*512*1024+1)
 	err := r.s.SendFile(ctx, testOwner, huge, "")
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "large") {
@@ -334,16 +324,16 @@ func TestSendFileDowngradesAnOversizedImageAndRefusesWhatCannotUpload(t *testing
 	}
 }
 
-// fileServer serves data encrypted under key, with the filename a real
-// gateway hands out in Content-Disposition.
-func fileServer(t *testing.T, plain, key []byte, disposition string) (url, aesKey string) {
+func fileServer(t *testing.T, plain, key []byte, disposition string) (url, aesKey string, hits func() int) {
 	t.Helper()
+	var count atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
 		w.Header().Set("Content-Disposition", disposition)
 		_, _ = w.Write(encryptForTest(t, plain, key))
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL + "/download", base64.StdEncoding.EncodeToString(key)
+	return srv.URL + "/download", base64.StdEncoding.EncodeToString(key), func() int { return int(count.Load()) }
 }
 
 func TestInboundFileIsDownloadedDecryptedAndKeptUnderTheDataDir(t *testing.T) {
@@ -351,7 +341,7 @@ func TestInboundFileIsDownloadedDecryptedAndKeptUnderTheDataDir(t *testing.T) {
 	r.start(t)
 	key := bytes.Repeat([]byte{9}, 32)
 	plain := []byte("%PDF-1.4 the user's file\n")
-	url, aesKey := fileServer(t, plain, key, `attachment; filename="../../evil.pdf"`)
+	url, aesKey, hits := fileServer(t, plain, key, `attachment; filename="../../evil.pdf"`)
 
 	r.g.Push(t, map[string]any{"msgid": "f1", "chattype": "single", "from": map[string]any{"userid": testOwner},
 		"msgtype": "file", "file": map[string]any{"url": url, "aeskey": aesKey}})
@@ -372,15 +362,27 @@ func TestInboundFileIsDownloadedDecryptedAndKeptUnderTheDataDir(t *testing.T) {
 	if err != nil || !bytes.Equal(got, plain) {
 		t.Fatalf("the saved file = %d bytes, %v; want the %d decrypted bytes", len(got), err, len(plain))
 	}
-	// A message that was turned away downloads nothing.
-	r.setSettings(wecomJSON(map[string]any{"allowedUserIds": []string{}}))
+	// A rejected sender's file downloads nothing, starts no turn, and
+	// steers nothing; an allowed sender pushed after it still runs (positive control).
+	r.complete(t, r.threadID(t, d), "a-file-1", "got the file")
+	r.g.WaitFrames(t, cmdRespond, 2)
+	r.setSettings(wecomJSON(map[string]any{"allowedUserIds": []string{"uOtherAllowed"}}))
 	r.apply(t)
-	r.waitState(t, StateConnected)
 	r.g.Push(t, map[string]any{"msgid": "f2", "chattype": "single", "from": map[string]any{"userid": testOwner},
 		"msgtype": "file", "file": map[string]any{"url": url, "aeskey": aesKey}})
-	time.Sleep(50 * time.Millisecond)
-	if n := len(r.th.Frames("generate_response")); n != 1 {
-		t.Fatalf("%d turns, want the second message turned away", n)
+	r.g.Push(t, dm("uOtherAllowed", "dm-allowed-barrier", "allowed barrier after f2"))
+	d3 := r.gen(t)
+	if got := turnText(d3); got != "allowed barrier after f2" {
+		t.Fatalf("turn after rejected f2 = %q, want the allowed barrier DM (f2 produced a turn or steer)", got)
+	}
+	if n := len(r.th.Frames("generate_response")); n != 2 {
+		t.Fatalf("%d turns, want f1 and the allowed barrier only (f2 rejected)", n)
+	}
+	if n := len(r.th.Frames("steer_generation")); n != 0 {
+		t.Fatalf("%d steers, want none (f2 must not steer or turn)", n)
+	}
+	if got := hits(); got != 1 {
+		t.Fatalf("%d HTTP download hits, want exactly 1 (only f1; f2 downloaded nothing)", got)
 	}
 }
 
@@ -389,9 +391,8 @@ func TestInboundImageVoiceAndMixedMessagesReachTheTurn(t *testing.T) {
 	r.start(t)
 	key := bytes.Repeat([]byte{3}, 32)
 	png := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), bytes.Repeat([]byte{0}, 600)...)
-	url, aesKey := fileServer(t, png, key, `inline; filename="shot.png"`)
+	url, aesKey, _ := fileServer(t, png, key, `inline; filename="shot.png"`)
 
-	// An image alone is a picture part.
 	r.g.Push(t, map[string]any{"msgid": "i1", "chattype": "single", "from": map[string]any{"userid": testOwner},
 		"msgtype": "image", "image": map[string]any{"url": url, "aeskey": aesKey}})
 	d := r.gen(t)
@@ -410,7 +411,6 @@ func TestInboundImageVoiceAndMixedMessagesReachTheTurn(t *testing.T) {
 	r.complete(t, r.threadID(t, d), "a1", "a screenshot")
 	r.g.WaitFrames(t, cmdRespond, 2)
 
-	// A voice message is its transcript.
 	r.g.Push(t, map[string]any{"msgid": "v1", "chattype": "single", "from": map[string]any{"userid": testOwner},
 		"msgtype": "voice", "voice": map[string]any{"content": "please remind me tomorrow"}})
 	if d := r.gen(t); d["userMessage"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"] != "please remind me tomorrow" {
@@ -419,7 +419,6 @@ func TestInboundImageVoiceAndMixedMessagesReachTheTurn(t *testing.T) {
 	r.complete(t, r.threadID(t, d), "a2", "ok")
 	r.g.WaitFrames(t, cmdRespond, 3)
 
-	// A mixed message is its texts, and its pictures are attached.
 	r.g.Push(t, map[string]any{"msgid": "x1", "chattype": "single", "from": map[string]any{"userid": testOwner},
 		"msgtype": "mixed", "mixed": map[string]any{"msg_item": []any{
 			map[string]any{"msgtype": "text", "text": map[string]any{"content": "what is"}},
@@ -438,8 +437,6 @@ func TestCronSendSplitsALongReportInOrderAndPacesIt(t *testing.T) {
 	r.start(t)
 	ctx := context.Background()
 
-	// 10 504 runes: three messages at least, the paragraphs kept whole where
-	// they fit.
 	text := strings.Repeat("段落", 2000) + "\n\n" + strings.Repeat("x", 4500) + "\n\n🙂" + strings.Repeat("é", 3999)
 	if err := r.s.CronSend(ctx, testOwner, text); err != nil {
 		t.Fatalf("CronSend: %v", err)
@@ -455,7 +452,7 @@ func TestCronSendSplitsALongReportInOrderAndPacesIt(t *testing.T) {
 		if b["chatid"] != testOwner || b["msgtype"] != "markdown" {
 			t.Fatalf("send %d = %s", i, f.Raw)
 		}
-		if len([]rune(content)) > textChunkRunes || !utf8.ValidString(content) {
+		if len([]rune(content)) > maxMarkdownRunes || !utf8.ValidString(content) {
 			t.Errorf("send %d has %d runes or a broken one", i, len([]rune(content)))
 		}
 		whole.WriteString(content)
@@ -469,21 +466,20 @@ func TestASendBiggerThanAMinuteIsPaced(t *testing.T) {
 	r := newRig(t, rootJSON(wecomJSON(nil)))
 	r.start(t)
 	ctx := context.Background()
-	// Thirty-two messages where a minute holds thirty: two wait for a token.
 	long := strings.Repeat(strings.Repeat("y", 3999)+"\n\n", 32)
 	done := make(chan error, 1)
 	go func() { done <- r.s.CronSend(ctx, testOwner, long) }()
 	r.g.WaitFrames(t, cmdSend, 30)
-	r.g.Settle(cmdSend)
 	if n := r.g.Count(cmdSend); n != 30 {
-		t.Fatalf("%d sends before any wait, want the 30 a minute holds", n)
+		t.Fatalf("%d sends initially, want the 30 a minute holds", n)
 	}
-	r.fc.waitArmed(t, 3*time.Second)
+	// Sustained sliding window: 31st is still blocked at t=2s and t=59s,
+	// never released one token per 2 s (which would sustain 1800/hour).
+	waitFor(t, func() bool { return r.fc.armedFor(time.Minute) || r.fc.armedFor(2*time.Second) }, "rate window timer armed")
 	r.fc.Advance(2 * time.Second)
-	r.g.WaitFrames(t, cmdSend, 31)
-	r.g.Settle(cmdSend)
-	if n := r.g.Count(cmdSend); n != 31 {
-		t.Fatalf("%d sends after one token, want 31", n)
+	r.fc.Advance(57 * time.Second)
+	if n := r.g.Count(cmdSend); n != 30 {
+		t.Fatalf("%d sends at t=59s, want still 30 (sustained 30/min window)", n)
 	}
 	r.fc.Advance(2 * time.Second)
 	r.g.WaitFrames(t, cmdSend, 32)

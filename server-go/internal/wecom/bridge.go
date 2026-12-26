@@ -1,12 +1,5 @@
 package wecom
 
-// bridge.go is the channel: each chat (a direct chat, or a group message
-// that mentions the bot) is an Alma thread (platform "wecom" in
-// channel_mappings); a message starts a turn over /ws/threads, or steers
-// the one running. A direct chat's answer streams into the message's
-// bubble; a group's is one reply at the end, so that a NO_REPLY from the
-// model is not sent at all (a bubble, once started, cannot be unsent).
-
 import (
 	"context"
 	"crypto/rand"
@@ -16,55 +9,57 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
 
 	"github.com/coder/websocket"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/nooutput"
+	"github.com/yetone/alma/server-go/internal/threadshttp"
 )
 
 const (
-	turnMax       = 60 * time.Minute
-	maxReplyChars = 30000
-	seenMax       = 10000
+	turnMax     = 60 * time.Minute
+	seenMax     = 10000
+	pendingTTL  = 10 * time.Minute
+	pendingCap  = 64
+	steerWindow = 30 * time.Minute
 
 	helpText = "/new — start a new conversation (新对话)\n/help — this help"
 )
 
-// Group is the routes' group name.
 const Group = "wecom"
 
-// attachment is a file a user sent: where to fetch it, and its key.
 type attachment struct {
-	kind        string // image, file, video, voice
+	kind        string
 	url, aesKey string
 }
 
-// msg is a message the gateway pushed (an aibot_msg_callback).
 type msg struct {
-	reqID  string
-	msgID  string
-	chatID string // a group's chatid ("" in a direct chat)
-	chatTp string // single, group
-	userID string // from.userid
-	msgTp  string // text, image, mixed, voice, file, video
-
-	text string // the text, a mixed message's texts, a voice's transcript
-	atts []attachment
+	reqID          string
+	msgID          string
+	chatID         string
+	chatTp         string
+	userID         string
+	msgTp          string
+	text           string
+	atts           []attachment
+	fromQuote      bool
+	mentionPresent bool
+	mentioned      bool
 }
 
-// group says whether it came from a group.
 func (m *msg) group() bool { return m.chatTp == "group" }
 
-// chat is where its answer goes: the group's chatid, or the sender.
 func (m *msg) chat() string {
 	if m.group() {
 		return m.chatID
@@ -72,7 +67,44 @@ func (m *msg) chat() string {
 	return m.userID
 }
 
-// parseMsg reads a pushed message's body (the Node SDK's BaseMessage).
+// mentionEvidence checks optional explicit mention fields if a gateway or
+// future callback supplies them. SDK 1.0.6's BaseMessage defines no mention
+// field, so absence is normal and handled by mentionOnly's upstream rule.
+func mentionEvidence(body map[string]any) (present, mentioned bool) {
+	aibotid := str(body["aibotid"])
+	for _, k := range []string{"bot_mentioned", "mentioned", "is_mentioned"} {
+		if b, ok := body[k].(bool); ok {
+			return true, b
+		}
+	}
+	for _, k := range []string{"mentions", "at_list"} {
+		if arr, ok := body[k].([]any); ok {
+			present = true
+			for _, item := range arr {
+				switch v := item.(type) {
+				case string:
+					if v != "" && v == aibotid {
+						mentioned = true
+					}
+				case map[string]any:
+					id := str(v["userid"])
+					if id == "" {
+						id = str(v["aibotid"])
+					}
+					if id == "" {
+						id = str(v["bot_id"])
+					}
+					if (id != "" && id == aibotid) || v["is_bot"] == true || v["bot"] == true {
+						mentioned = true
+					}
+				}
+			}
+			return present, mentioned
+		}
+	}
+	return false, false
+}
+
 func parseMsg(reqID string, f *frame) (*msg, bool) {
 	body := bodyOf(f)
 	if body == nil {
@@ -87,6 +119,7 @@ func parseMsg(reqID string, f *frame) (*msg, bool) {
 	if m.userID == "" || tp == "" || tp == "event" {
 		return nil, false
 	}
+	m.mentionPresent, m.mentioned = mentionEvidence(body)
 	content := func(o map[string]any, k string) string {
 		c, _ := o[k].(map[string]any)
 		return str(c["content"])
@@ -122,10 +155,12 @@ func parseMsg(reqID string, f *frame) (*msg, bool) {
 		media(body, "file", "file")
 		media(body, "video", "video")
 	}
-	// A quote stands in for the text when the user only mentioned the bot.
-	if strings.Join(texts, "") == "" {
+	ownText := strings.Join(texts, "")
+	_, hasQuote := body["quote"].(map[string]any)
+	if ownText == "" {
 		if q, ok := body["quote"].(map[string]any); ok {
 			texts = append(texts, content(q, "text"), content(q, "voice"))
+			m.fromQuote = hasQuote
 		}
 	}
 	m.text = strings.TrimSpace(strings.Join(texts, "\n"))
@@ -140,7 +175,6 @@ type msgCache struct {
 	order []string
 }
 
-// first says whether a message id is new.
 func (c *msgCache) first(id string) bool {
 	if id == "" {
 		return true
@@ -162,17 +196,32 @@ func (c *msgCache) first(id string) bool {
 	return true
 }
 
-// turn is a thread's running turn.
-type turn struct {
-	threadID string
-	chatID   string
-	reqID    string // the message that started it (a group's reply goes on it)
-	group    bool
-	stream   *stream // nil in a group
-	started  time.Time
+type steerTarget struct {
+	reqID  string
+	chatID string
+	group  bool
+	at     time.Time
+}
 
-	mu   sync.Mutex
-	text string // the text streamed so far
+type turn struct {
+	threadID        string
+	chatID          string
+	reqID           string
+	group           bool
+	subID           string
+	baseAssistantID string
+	started         time.Time
+
+	mu              sync.Mutex
+	stream          *stream
+	text            string
+	followText      string
+	counted         map[string]string
+	deliveredIDs    map[string]bool
+	mainDone        bool
+	mainAssistantID string
+	steers          []steerTarget
+	accepted        bool
 }
 
 func (t *turn) snapshotText() string {
@@ -181,7 +230,30 @@ func (t *turn) snapshotText() string {
 	return t.text
 }
 
-// turnBook is the threads with a running turn.
+func (t *turn) followSnapshot() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.followText
+}
+
+func (t *turn) isMainDone() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.mainDone
+}
+
+func (t *turn) isAccepted() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.accepted
+}
+
+func (t *turn) setAccepted() {
+	t.mu.Lock()
+	t.accepted = true
+	t.mu.Unlock()
+}
+
 type turnBook struct {
 	mu   sync.Mutex
 	byID map[string]*turn
@@ -193,63 +265,605 @@ func (b *turnBook) get(threadID string) *turn {
 	return b.byID[threadID]
 }
 
-// put notes the turn, forgetting the ones that ran out of time.
+func (b *turnBook) pruneLocked(now time.Time) {
+	for id, other := range b.byID {
+		if now.Sub(other.started) > turnMax {
+			delete(b.byID, id)
+		}
+	}
+}
+
+func (b *turnBook) live(threadID string, now time.Time) *turn {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	return b.byID[threadID]
+}
+
 func (b *turnBook) put(t *turn, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.byID == nil {
 		b.byID = map[string]*turn{}
 	}
-	for id, other := range b.byID {
-		if now.Sub(other.started) > turnMax {
-			delete(b.byID, id)
-		}
-	}
+	b.pruneLocked(now)
 	b.byID[t.threadID] = t
 }
 
-// count is how many threads have a running turn.
 func (b *turnBook) count() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.byID)
 }
 
-// take is the thread's turn, and no longer the book's.
-func (b *turnBook) take(threadID string) *turn {
+func (b *turnBook) takeIf(threadID string, t *turn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	t := b.byID[threadID]
+	if b.byID[threadID] != t {
+		return false
+	}
 	delete(b.byID, threadID)
-	return t
+	return true
 }
 
-// detachAll marks every running turn's stream over: their connection is
-// gone, so their final text goes as a message of the bot's own.
+func (b *turnBook) list() []*turn {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*turn, 0, len(b.byID))
+	for _, t := range b.byID {
+		out = append(out, t)
+	}
+	return out
+}
+
 func (b *turnBook) detachAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, t := range b.byID {
-		if t.stream != nil {
-			t.stream.detach()
+		t.mu.Lock()
+		st := t.stream
+		t.mu.Unlock()
+		if st != nil {
+			st.detach()
 		}
 	}
 }
 
-// threadsLink is the /ws/threads connection: open or not, and its out queue.
+type submission struct {
+	id       string
+	typ      string
+	threadID string
+	raw      []byte
+}
+
+type pendingDelivery struct {
+	chatID    string
+	parts     []string
+	createdAt time.Time
+}
+
+type wsGen struct {
+	conn    *websocket.Conn
+	out     chan []byte
+	gctx    context.Context
+	gcancel context.CancelFunc
+	wg      sync.WaitGroup
+	done    chan struct{}
+}
+
 type threadsLink struct {
 	mu   sync.Mutex
 	open bool
-	out  chan []byte
+	cur  *wsGen
 }
 
-// inboxLoop is the bridge: one pushed message at a time.
+func (l *link) wsLoop() {
+	for l.ctx.Err() == nil {
+		wsURL := ""
+		if l.s.cfg.WSURL != nil {
+			wsURL = l.s.cfg.WSURL()
+		}
+		if wsURL == "" {
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		if l.wsConnectOnce() {
+			// A connected generation that later drops retries after 1 s.
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		if l.ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (l *link) wsConnectOnce() bool {
+	wsURL := ""
+	if l.s.cfg.WSURL != nil {
+		wsURL = l.s.cfg.WSURL()
+	}
+	if wsURL == "" {
+		return false
+	}
+	dctx, dcancel := context.WithTimeout(l.ctx, 10*time.Second)
+	conn, _, err := websocket.Dial(dctx, wsURL, nil)
+	dcancel()
+	if err != nil {
+		l.logf("WS error: %v", err)
+		return false
+	}
+	conn.SetReadLimit(64 << 20)
+	gctx, gcancel := context.WithCancel(l.ctx)
+	gen := &wsGen{conn: conn, out: make(chan []byte, 256), gctx: gctx, gcancel: gcancel, done: make(chan struct{})}
+
+	l.ws.mu.Lock()
+	if l.ctx.Err() != nil {
+		l.ws.mu.Unlock()
+		gcancel()
+		conn.CloseNow()
+		return false
+	}
+	l.ws.cur = gen
+	l.ws.open = true
+	l.ws.mu.Unlock()
+
+	gen.wg.Add(1)
+	go func() {
+		defer gen.wg.Done()
+		for {
+			select {
+			case <-gctx.Done():
+				return
+			case raw := <-gen.out:
+				wctx, cancel := context.WithTimeout(gctx, 30*time.Second)
+				err := conn.Write(wctx, websocket.MessageText, raw)
+				cancel()
+				if err != nil {
+					gcancel()
+					conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
+	l.bridgeConnected(gen)
+
+loop:
+	for {
+		_, data, err := conn.Read(gctx)
+		if err != nil {
+			break
+		}
+		v, err := jsonx.Parse(data)
+		if err != nil {
+			continue
+		}
+		m, _ := jsonx.AsObject(v)
+		if m == nil {
+			continue
+		}
+		select {
+		case l.wsEvents <- m:
+		case <-l.ctx.Done():
+			break loop
+		case <-gctx.Done():
+			break loop
+		}
+	}
+
+	gcancel()
+	conn.CloseNow()
+	gen.wg.Wait()
+	close(gen.done)
+	l.ws.mu.Lock()
+	if l.ws.cur == gen {
+		l.ws.cur = nil
+		l.ws.open = false
+	}
+	l.ws.mu.Unlock()
+	return true
+}
+
+func (l *link) wsEventsLoop() {
+	for {
+		if l.ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-l.ctx.Done():
+			return
+		case m := <-l.wsEvents:
+			if l.ctx.Err() != nil {
+				return
+			}
+			l.handleWS(m)
+		}
+	}
+}
+
+func (l *link) wsIsOpen() bool {
+	l.ws.mu.Lock()
+	defer l.ws.mu.Unlock()
+	return l.ws.open && l.ws.cur != nil
+}
+
+func (l *link) wsCurrent() *wsGen {
+	l.ws.mu.Lock()
+	defer l.ws.mu.Unlock()
+	if !l.ws.open || l.ws.cur == nil {
+		return nil
+	}
+	return l.ws.cur
+}
+
+// wsSubmit records an unacknowledged submission before enqueueing it on the
+// current socket generation. Unacknowledged submissions survive socket drops
+// and are reconciled/resent with the same optimisticId on the next socket.
+func (l *link) wsSubmit(typ string, data *jsonx.Object, subID, threadID string) error {
+	raw := jsonx.Marshal(obj("type", typ, "data", data))
+	l.subMu.Lock()
+	if l.subs == nil {
+		l.subs = map[string]*submission{}
+	}
+	if _, ok := l.subs[subID]; !ok {
+		l.subs[subID] = &submission{id: subID, typ: typ, threadID: threadID, raw: raw}
+	}
+	l.subMu.Unlock()
+	if g := l.wsCurrent(); g != nil {
+		select {
+		case g.out <- raw:
+		default:
+			l.logf("WS send queue full; submission %s kept for reconnect", subID)
+		}
+	}
+	return nil
+}
+
+func (l *link) markSubAccepted(threadID, opt string) {
+	if opt != "" {
+		l.subMu.Lock()
+		delete(l.subs, opt)
+		l.subMu.Unlock()
+	}
+	if threadID == "" {
+		return
+	}
+	if t := l.turns.get(threadID); t != nil {
+		t.mu.Lock()
+		if opt != "" && t.subID == opt {
+			t.accepted = true
+		}
+		t.mu.Unlock()
+	}
+}
+
+func (l *link) markThreadGenAccepted(threadID string) {
+	l.subMu.Lock()
+	for id, s := range l.subs {
+		if s.threadID == threadID && s.typ == "generate_response" {
+			delete(l.subs, id)
+		}
+	}
+	l.subMu.Unlock()
+	if t := l.turns.get(threadID); t != nil {
+		t.setAccepted()
+	}
+}
+
+func (l *link) submissionInDB(threadID, opt string) bool {
+	if opt == "" {
+		return false
+	}
+	db, err := l.db()
+	if err != nil {
+		return false
+	}
+	ctx, cancel := l.opCtx()
+	defer cancel()
+	var id string
+	err = db.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE thread_id = ? AND json_valid(metadata) AND json_extract(metadata, '$.optimisticId') = ? LIMIT 1`, threadID, opt).Scan(&id)
+	return err == nil && id != ""
+}
+
+func (l *link) bridgeConnected(gen *wsGen) {
+	l.subMu.Lock()
+	pending := make([]*submission, 0, len(l.subs))
+	for _, s := range l.subs {
+		cp := *s
+		pending = append(pending, &cp)
+	}
+	l.subMu.Unlock()
+	for _, s := range pending {
+		if l.submissionInDB(s.threadID, s.id) {
+			l.markSubAccepted(s.threadID, s.id)
+			continue
+		}
+		select {
+		case gen.out <- s.raw:
+		case <-gen.gctx.Done():
+			return
+		default:
+		}
+	}
+	go l.reconcileLoop(gen)
+}
+
+func (l *link) reconcileLoop(gen *wsGen) {
+	for attempt := 0; attempt < 12; attempt++ {
+		if l.ctx.Err() != nil || gen.gctx.Err() != nil {
+			return
+		}
+		l.reconcileTurnsOnce()
+		timer := time.NewTimer(400 * time.Millisecond)
+		select {
+		case <-l.ctx.Done():
+			timer.Stop()
+			return
+		case <-gen.gctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (l *link) reconcileTurnsOnce() {
+	turns := l.turns.list()
+	for _, t := range turns {
+		if l.ctx.Err() != nil {
+			return
+		}
+		if t.isMainDone() {
+			continue
+		}
+		if !t.isAccepted() && l.submissionInDB(t.threadID, t.subID) {
+			t.setAccepted()
+		}
+		if !t.isAccepted() {
+			continue
+		}
+		busy, known := l.runStatusBusy(t.threadID)
+		if !known {
+			busy = l.dbGenerating(t.threadID)
+		}
+		if busy {
+			continue
+		}
+		rowID, m := l.findAssistantRow(t.threadID, "")
+		if rowID == "" || rowID == t.baseAssistantID || m == nil {
+			continue
+		}
+		l.completeFrom(t.threadID, rowID, Platform)
+	}
+}
+
+func (l *link) dbGenerating(threadID string) bool {
+	db, err := l.db()
+	if err != nil {
+		return true // when store unreadable, do not declare a turn finished
+	}
+	ctx, cancel := l.opCtx()
+	defer cancel()
+	var gen bool
+	if db.QueryRowContext(ctx, `SELECT is_generating FROM chat_threads WHERE id = ?`, threadID).Scan(&gen) != nil {
+		return true
+	}
+	return gen
+}
+
+func (l *link) httpBase() string {
+	if l.s.cfg.WSURL == nil {
+		return ""
+	}
+	raw := l.s.cfg.WSURL()
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch u.Scheme {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/ws/threads")
+	u.RawQuery, u.Fragment = "", ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func (l *link) fetchRunStatus(threadID string) (*jsonx.Object, bool) {
+	base := l.httpBase()
+	if base == "" || threadID == "" {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/threads/"+url.PathEscape(threadID)+"/run-status?reply=1", nil)
+	if err != nil {
+		return nil, false
+	}
+	client := l.s.cfg.HTTP()
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, false
+	}
+	v, err := jsonx.Parse(raw)
+	if err != nil {
+		return nil, false
+	}
+	o, ok := jsonx.AsObject(v)
+	return o, ok && o != nil
+}
+
+func (l *link) runStatusBusy(threadID string) (busy, known bool) {
+	o, ok := l.fetchRunStatus(threadID)
+	if !ok {
+		return false, false
+	}
+	b, isBool := o.Val("busy").(bool)
+	return b, isBool
+}
+
+func (l *link) findAssistantRow(threadID, assistantMessageID string) (string, *jsonx.Object) {
+	db, err := l.db()
+	if err != nil {
+		return "", nil
+	}
+	rows, err := threadshttp.ThreadMessages(db, threadID)
+	if err != nil {
+		return "", nil
+	}
+	parseRow := func(v any) *jsonx.Object {
+		o, _ := jsonx.AsObject(v)
+		if o == nil {
+			return nil
+		}
+		mv := o.Val("message")
+		if s, ok := mv.(string); ok {
+			pv, err := jsonx.Parse([]byte(s))
+			if err != nil {
+				return nil
+			}
+			mv = pv
+		}
+		m, _ := jsonx.AsObject(mv)
+		return m
+	}
+	if assistantMessageID != "" {
+		for _, r := range rows {
+			o, _ := jsonx.AsObject(r)
+			if o == nil || jsonx.ToString(o.Val("id")) != assistantMessageID || jsonx.Truthy(o.Val("parentToolCallId")) {
+				continue
+			}
+			m := parseRow(r)
+			if m != nil && m.Val("role") == "assistant" {
+				return assistantMessageID, m
+			}
+		}
+		return "", nil
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		o, _ := jsonx.AsObject(rows[i])
+		if o == nil || jsonx.Truthy(o.Val("parentToolCallId")) {
+			continue
+		}
+		m := parseRow(rows[i])
+		if m != nil && m.Val("role") == "assistant" {
+			return jsonx.ToString(o.Val("id")), m
+		}
+	}
+	return "", nil
+}
+
+func (l *link) assistantText(threadID, assistantMessageID, fallback string) string {
+	_, m := l.findAssistantRow(threadID, assistantMessageID)
+	if m != nil {
+		if parts, ok := m.Val("parts").([]any); ok {
+			if s := answerText(parts); s != "" {
+				return s
+			}
+		}
+	}
+	return fallback
+}
+
+func (l *link) wecomThreadChat(threadID string) (string, bool) {
+	db, err := l.db()
+	if err != nil {
+		return "", false
+	}
+	ctx, cancel := l.opCtx()
+	defer cancel()
+	var chatID string
+	if db.QueryRowContext(ctx, `SELECT external_chat_id FROM channel_mappings WHERE thread_id = ? AND platform = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, threadID, Platform).Scan(&chatID) != nil || chatID == "" {
+		return "", false
+	}
+	return chatID, true
+}
+
+func (l *link) isDelivered(threadID, assistantMessageID string) bool {
+	l.delivMu.Lock()
+	defer l.delivMu.Unlock()
+	return l.delivered[threadID+"\x00"+assistantMessageID]
+}
+
+func (l *link) claimDelivered(threadID, assistantMessageID string) bool {
+	if assistantMessageID == "" {
+		return true
+	}
+	l.delivMu.Lock()
+	defer l.delivMu.Unlock()
+	k := threadID + "\x00" + assistantMessageID
+	if l.delivered[k] {
+		return false
+	}
+	l.delivered[k] = true
+	l.delivOrd = append(l.delivOrd, k)
+	if len(l.delivOrd) > 1024 {
+		delete(l.delivered, l.delivOrd[0])
+		l.delivOrd = l.delivOrd[1:]
+	}
+	return true
+}
+
+func (l *link) markDelivered(threadID, assistantMessageID string) {
+	_ = l.claimDelivered(threadID, assistantMessageID)
+}
+
+func (l *link) noteRecentSteer(threadID string, now time.Time) {
+	l.srMu.Lock()
+	l.steerAt[threadID] = now
+	l.srMu.Unlock()
+}
+
+func (l *link) hasRecentSteer(threadID string, now time.Time) bool {
+	l.srMu.Lock()
+	defer l.srMu.Unlock()
+	at, ok := l.steerAt[threadID]
+	return ok && now.Sub(at) >= 0 && now.Sub(at) < steerWindow
+}
+
 func (l *link) inboxLoop() {
 	for {
+		if l.ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-l.ctx.Done():
 			return
 		case f := <-l.inbox:
+			if f == nil || l.ctx.Err() != nil {
+				continue
+			}
 			m, ok := parseMsg(f.Headers.ReqID, f)
 			if !ok || !l.seen.first(m.msgID) {
 				continue
@@ -276,35 +890,52 @@ func str(v any) string {
 	return s
 }
 
-// session is the live connection of this lifetime (nil between two dials).
 func (l *link) session() *session {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.sess
+	c := l.sess
+	l.mu.Unlock()
+	if c == nil || !c.isAuthed() || c.closed() || l.ctx.Err() != nil {
+		return nil
+	}
+	return c
 }
 
 // admit says whether the sender and the chat are welcome. WeCom delivers
 // a group message to the bot only when it mentions it, and takes the
 // mention out of the text; so under mentionOnly a group's text and mixed
 // messages are the mentions, and the rest is turned away. Under the
-// allowlist, a direct chat's sender must be allowed; a group must be
-// allowed when any group is (the list is then the whole rule for groups),
-// and otherwise its sender must be.
+// sender allowlist, allowedUserIds are checked for senders in both private and group chats.
+// mentionOnly gateway-mode assumption: WeCom AI Bot's documented long-link
+// delivery pushes a group message to the bot when the bot is @-mentioned (and
+// strips the @ token); plugin monitor.ts and SDK index.d.ts carry no mention
+// field. Under that mode non-quote text/mixed are mention deliveries. If a
+// callback DOES carry explicit mention metadata (bot_mentioned/mentioned/
+// is_mentioned or mentions/at_list) we require the bot to be mentioned. A
+// quote-only group frame with empty own text and no explicit mention proof is
+// ambiguous (its body came from quote context, which does not prove an @), so
+// mentionOnly conservatively drops it.
 func (l *link) admit(m *msg) bool {
 	set := l.settings()
-	if m.group() && set.MentionOnly && m.msgTp != "text" && m.msgTp != "mixed" {
-		return false
+	if set.AllowlistOnly {
+		if !slices.Contains(set.AllowedUserIDs, m.userID) {
+			return false
+		}
+		if m.group() && len(set.AllowedChatIDs) > 0 && !slices.Contains(set.AllowedChatIDs, m.chatID) {
+			return false
+		}
 	}
-	if !set.AllowlistOnly {
+	if !m.group() || !set.MentionOnly {
 		return true
 	}
-	if m.group() && len(set.AllowedChatIDs) > 0 {
-		return slices.Contains(set.AllowedChatIDs, m.chatID)
+	if m.mentionPresent {
+		return m.mentioned
 	}
-	return slices.Contains(set.AllowedUserIDs, m.userID)
+	if m.fromQuote {
+		return false
+	}
+	return m.msgTp == "text" || m.msgTp == "mixed"
 }
 
-// handle is one welcome message: a command, or a turn.
 func (l *link) handle(m *msg) error {
 	if m.msgTp == "text" || m.msgTp == "mixed" {
 		switch strings.ToLower(strings.TrimSpace(m.text)) {
@@ -317,14 +948,25 @@ func (l *link) handle(m *msg) error {
 			return l.replyOnce(m.reqID, m.chat(), helpText)
 		}
 	}
-	var images, notes []string
+	var images, notes, voiceTexts []string
+	voiceNoWhisper, voiceErrNote := false, ""
 	for _, a := range m.atts {
+		if a.kind == "voice" && m.text != "" {
+			continue
+		}
+		if a.kind == "voice" {
+			if l.s.cfg.Transcribe == nil {
+				voiceNoWhisper = true
+				continue
+			}
+			if a.url == "" {
+				voiceErrNote = "收到语音但音频不可用，请发送文字消息 (voice audio unavailable)"
+				continue
+			}
+		}
 		if a.url == "" {
 			notes = append(notes, "[The user sent a "+a.kind+" that could not be downloaded]")
 			continue
-		}
-		if a.kind == "voice" && m.text != "" {
-			continue // the transcript is the message
 		}
 		dir := filepath.Join(l.s.cfg.DataDir, "wecom", "downloads", shortHash(m.chat()))
 		ctx, cancel := context.WithTimeout(l.ctx, 2*time.Minute)
@@ -332,6 +974,10 @@ func (l *link) handle(m *msg) error {
 		cancel()
 		if err != nil {
 			l.logf("the %s of message %s could not be downloaded: %v", a.kind, m.msgID, err)
+			if a.kind == "voice" {
+				voiceErrNote = "⚠️ 语音下载失败，请稍后重试或发送文字 (voice download failed)"
+				continue
+			}
 			notes = append(notes, "[The user sent a "+a.kind+" that could not be downloaded]")
 			continue
 		}
@@ -339,12 +985,37 @@ func (l *link) handle(m *msg) error {
 		case "image":
 			images = append(images, p)
 		case "voice":
-			notes = append(notes, "[The user sent a voice message with no transcript; the audio is at: "+p+"]")
+			tr := l.s.cfg.Transcribe
+			tctx, tcancel := context.WithTimeout(l.ctx, 60*time.Second)
+			txt, terr := tr(tctx, p)
+			tcancel()
+			if terr != nil {
+				l.logf("voice transcription failed for %s: %v", m.msgID, terr)
+				voiceErrNote = "⚠️ 语音转写失败，请发送文字或稍后重试 (voice transcription failed)"
+				continue
+			}
+			txt = strings.TrimSpace(txt)
+			if txt == "" {
+				voiceErrNote = "⚠️ 语音没有识别出文字，请发送文字消息 (empty voice transcript)"
+				continue
+			}
+			voiceTexts = append(voiceTexts, txt)
 		default:
 			notes = append(notes, "[The user sent a "+a.kind+": "+p+"]")
 		}
 	}
-	text := m.text
+	if voiceNoWhisper {
+		return l.replyOnce(m.reqID, m.chat(), "收到语音但当前未配置语音转写，请发送文字消息 (voice transcription not configured)")
+	}
+	if voiceErrNote != "" && strings.TrimSpace(m.text) == "" && len(images) == 0 {
+		return l.replyOnce(m.reqID, m.chat(), voiceErrNote)
+	}
+	baseParts := []string{}
+	if m.text != "" {
+		baseParts = append(baseParts, m.text)
+	}
+	baseParts = append(baseParts, voiceTexts...)
+	text := strings.TrimSpace(strings.Join(baseParts, "\n"))
 	if len(notes) > 0 {
 		text = strings.TrimSpace(text + "\n\n" + strings.Join(notes, "\n"))
 	}
@@ -363,8 +1034,6 @@ func (l *link) handle(m *msg) error {
 	return l.dispatch(m, text, images)
 }
 
-// replyOnce answers a message with markdown, on its req_id (a group's
-// reply, a command's answer).
 func (l *link) replyOnce(reqID, chatID, text string) error {
 	c := l.session()
 	if c == nil {
@@ -374,10 +1043,21 @@ func (l *link) replyOnce(reqID, chatID, text string) error {
 	return err
 }
 
-// shortHash is a chat's directory name under the download directory.
 func shortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
+}
+
+func stableSubID(msgID string) string {
+	if msgID == "" {
+		return newReqID("wecom-sub")
+	}
+	id := "wecom-" + msgID
+	if len(id) > 200 {
+		sum := sha256.Sum256([]byte(msgID))
+		return "wecom-" + hex.EncodeToString(sum[:24])
+	}
+	return id
 }
 
 func orString(v, or string) string {
@@ -386,8 +1066,6 @@ func orString(v, or string) string {
 	}
 	return v
 }
-
-// ── Alma side ──
 
 var errNoDB = errors.New("database not open")
 
@@ -421,7 +1099,6 @@ func obj(kv ...any) *jsonx.Object {
 	return o
 }
 
-// or is a || b || ….
 func or(vs ...any) any {
 	for _, v := range vs {
 		if jsonx.Truthy(v) {
@@ -431,7 +1108,11 @@ func or(vs ...any) any {
 	return vs[len(vs)-1]
 }
 
-// mapping is the chat's thread, made (with its mapping) when it has none.
+// mapping returns the chat's thread, storing RAW sender userid in
+// external_user_id (memory consumers build namespace as platform + ":" +
+// external_user_id, so external_user_id must not carry a wecom: prefix).
+// Group threads update external_user_id to the current speaker before each
+// turn/steer enqueue so the active thread mapping names this message's speaker.
 func (l *link) mapping(chatID, sender, title string, model, workspaceID any) (string, error) {
 	db, err := l.db()
 	if err != nil {
@@ -439,9 +1120,13 @@ func (l *link) mapping(chatID, sender, title string, model, workspaceID any) (st
 	}
 	ctx, cancel := l.opCtx()
 	defer cancel()
+	now := l.s.cfg.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	var threadID string
 	err = db.QueryRowContext(ctx, `SELECT thread_id FROM channel_mappings WHERE platform = ? AND external_chat_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, Platform, chatID).Scan(&threadID)
 	if err == nil {
+		if _, uerr := db.ExecContext(ctx, `UPDATE channel_mappings SET external_user_id = ?, updated_at = ? WHERE platform = ? AND external_chat_id = ? AND is_active = 1`, sender, now, Platform, chatID); uerr != nil {
+			return "", uerr
+		}
 		return threadID, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -451,15 +1136,13 @@ func (l *link) mapping(chatID, sender, title string, model, workspaceID any) (st
 	if err != nil {
 		return "", err
 	}
-	now := l.s.cfg.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	if _, err := db.ExecContext(ctx, `INSERT INTO channel_mappings (id, platform, external_chat_id, external_user_id, thread_id, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-		randomUUID(), Platform, chatID, "wecom:"+sender, threadID, now, now); err != nil {
+		randomUUID(), Platform, chatID, sender, threadID, now, now); err != nil {
 		return "", err
 	}
 	return threadID, nil
 }
 
-// endMapping is /new: the chat's next message starts a new thread.
 func (l *link) endMapping(chatID string) error {
 	db, err := l.db()
 	if err != nil {
@@ -486,7 +1169,6 @@ func (l *link) threadModel(threadID string) any {
 	return m.String
 }
 
-// dispatch starts a turn on the chat's thread, or steers the running one.
 func (l *link) dispatch(m *msg, text string, images []string) error {
 	set := l.settings()
 	ctx, cancel := l.opCtx()
@@ -511,24 +1193,6 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 	} else if m.userID != "" {
 		name = m.userID
 	}
-	threadID, err := l.mapping(m.chat(), m.userID, "WeCom · "+name, defaultModel, workspaceID)
-	if err != nil {
-		return err
-	}
-	model := or(own, l.threadModel(threadID), defaultModel)
-	if !jsonx.Truthy(model) {
-		return errors.New("no model configured. Please set a default model in Alma settings (请在 Alma 设置中选择默认模型)")
-	}
-	if !l.wsIsOpen() {
-		l.waitForSocket()
-	}
-	if !l.wsIsOpen() {
-		return errors.New("Alma connection not available (Alma 内部连接不可用，请稍后重试)")
-	}
-	c := l.session()
-	if c == nil {
-		return fmt.Errorf("%w (state %s)", errNotConnected, l.s.Status().State)
-	}
 	parts := []any{obj("type", "text", "text", text)}
 	for _, p := range images {
 		data, err := os.ReadFile(p)
@@ -542,38 +1206,69 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 		parts = append(parts, obj("type", "file", "url", "data:"+mime+";base64,"+base64.StdEncoding.EncodeToString(data), "mediaType", mime))
 	}
 	userMessage := obj("role", "user", "parts", parts)
-	l.mu.Lock()
-	t := l.turns.get(threadID)
-	if t != nil {
-		l.mu.Unlock()
-		return l.wsSend("steer_generation", obj("threadId", threadID, "model", model, "userMessage", userMessage, "source", Platform))
+	now := l.s.clock.Now()
+	subID := stableSubID(m.msgID)
+	isOwner := set.OwnerID != "" && m.userID == set.OwnerID
+	userMeta := map[string]any{
+		"optimisticId":   subID,
+		"externalUserId": m.userID,
+		"senderId":       m.userID,
+		"isOwner":        isOwner,
 	}
-	t = &turn{threadID: threadID, chatID: m.chat(), reqID: m.reqID, group: m.group(), started: l.s.cfg.Now()}
+
+	l.mapMu.Lock()
+	defer l.mapMu.Unlock()
+	threadID, err := l.mapping(m.chat(), m.userID, "WeCom · "+name, defaultModel, workspaceID)
+	if err != nil {
+		return err
+	}
+	model := or(own, l.threadModel(threadID), defaultModel)
+	if !jsonx.Truthy(model) {
+		return errors.New("no model configured. Please set a default model in Alma settings (请在 Alma 设置中选择默认模型)")
+	}
+
+	if t := l.turns.live(threadID, now); t != nil && !t.isMainDone() {
+		t.mu.Lock()
+		t.steers = append(t.steers, steerTarget{reqID: m.reqID, chatID: m.chat(), group: m.group(), at: now})
+		t.mu.Unlock()
+		l.noteRecentSteer(threadID, now)
+		data := obj("threadId", threadID, "model", model, "userMessage", userMessage, "userMessageMetadata", userMeta,
+			"externalUserId", m.userID, "senderId", m.userID, "isOwner", isOwner, "source", Platform)
+		return l.wsSubmit("steer_generation", data, subID, threadID)
+	}
+
+	prevAssistantID, _ := l.findAssistantRow(threadID, "")
+	t := &turn{threadID: threadID, chatID: m.chat(), reqID: m.reqID, group: m.group(), subID: subID,
+		baseAssistantID: prevAssistantID, started: now, counted: map[string]string{}, deliveredIDs: map[string]bool{}}
+	if prevAssistantID != "" {
+		l.markDelivered(threadID, prevAssistantID)
+	}
 	if !m.group() {
-		t.stream = l.newStream(c, m.reqID, m.chat())
+		if c := l.s.current(); c != nil {
+			t.stream = l.newStream(c, m.reqID, m.chat())
+		}
 	}
-	l.turns.put(t, l.s.cfg.Now())
-	l.mu.Unlock()
+	l.turns.put(t, now)
 	if t.stream != nil {
 		t.stream.start()
 	}
-	err = l.wsSend("generate_response", obj("threadId", threadID, "model", model, "userMessage", userMessage, "ephemeralContext", l.ephemeral(m), "source", Platform))
-	if err != nil {
-		l.turns.take(threadID)
-		if t.stream != nil {
-			_ = t.stream.finish("⚠️ " + err.Error())
-		}
+	data := obj("threadId", threadID, "model", model, "userMessage", userMessage, "userMessageMetadata", userMeta,
+		"ephemeralContext", l.ephemeral(m), "externalUserId", m.userID, "senderId", m.userID, "isOwner", isOwner, "source", Platform)
+	if err := l.wsSubmit("generate_response", data, subID, threadID); err != nil {
+		l.turns.takeIf(threadID, t)
+		return err
 	}
-	return err
+	return nil
 }
 
 func subObject(o *jsonx.Object, k string) *jsonx.Object {
+	if o == nil {
+		return nil
+	}
 	v, _ := jsonx.AsObject(o.Val(k))
 	return v
 }
 
-// ephemeral is the turn's note on where the message came from, and
-// whether its sender is the owner (settings.wecom.ownerId).
 func (l *link) ephemeral(m *msg) string {
 	set := l.settings()
 	e := "[System: The user is chatting via WeCom (企业微信), sender userid: wecom:" + m.userID + ", chatId: " + m.chat()
@@ -595,179 +1290,8 @@ func (l *link) ephemeral(m *msg) string {
 		" ALWAYS reply in the language the user writes in.]"
 }
 
-func (l *link) waitForSocket() {
-	deadline := time.Now().Add(10 * time.Second)
-	for !l.wsIsOpen() && time.Now().Before(deadline) && l.ctx.Err() == nil {
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// --- /ws/threads ---
-
-var errWSClosed = errors.New("WebSocket is not open")
-
-func (l *link) wsIsOpen() bool {
-	l.ws.mu.Lock()
-	defer l.ws.mu.Unlock()
-	return l.ws.open
-}
-
-func (l *link) wsSend(typ string, data *jsonx.Object) error {
-	raw := jsonx.Marshal(obj("type", typ, "data", data))
-	l.ws.mu.Lock()
-	defer l.ws.mu.Unlock()
-	if !l.ws.open {
-		return errWSClosed
-	}
-	select {
-	case l.ws.out <- raw:
-		return nil
-	default:
-		return errors.New("WebSocket send queue full")
-	}
-}
-
-// wsLoop keeps /ws/threads open: again after 1 s, doubling to 30 s; a
-// connection that opens resets the delay.
-func (l *link) wsLoop() {
-	l.ws.out = make(chan []byte, 64)
-	attempts := 0
-	for l.ctx.Err() == nil {
-		if l.wsConnectOnce() {
-			attempts = 0
-		}
-		if l.ctx.Err() != nil {
-			return
-		}
-		delay := min(time.Second<<min(attempts, 5), 30*time.Second)
-		attempts++
-		select {
-		case <-l.ctx.Done():
-			return
-		case <-time.After(delay):
-		}
-	}
-}
-
-func (l *link) wsConnectOnce() bool {
-	wsURL := ""
-	if l.s.cfg.WSURL != nil {
-		wsURL = l.s.cfg.WSURL()
-	}
-	if wsURL == "" {
-		return false
-	}
-	dctx, dcancel := context.WithTimeout(l.ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dctx, wsURL, nil)
-	dcancel()
-	if err != nil {
-		l.logf("WS error: %v", err)
-		return false
-	}
-	conn.SetReadLimit(64 << 20)
-	defer conn.CloseNow()
-	l.ws.mu.Lock()
-	l.ws.open = true
-	for len(l.ws.out) > 0 {
-		<-l.ws.out
-	}
-	l.ws.mu.Unlock()
-	defer func() {
-		l.ws.mu.Lock()
-		l.ws.open = false
-		l.ws.mu.Unlock()
-	}()
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
-			case <-done:
-				return
-			case raw := <-l.ws.out:
-				wctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
-				err := conn.Write(wctx, websocket.MessageText, raw)
-				cancel()
-				if err != nil {
-					conn.CloseNow()
-					return
-				}
-			}
-		}
-	}()
-	for {
-		_, data, err := conn.Read(l.ctx)
-		if err != nil {
-			return true
-		}
-		v, err := jsonx.Parse(data)
-		if err != nil {
-			continue
-		}
-		m, _ := jsonx.AsObject(v)
-		l.handleWS(m)
-	}
-}
-
-// handleWS is one frame from /ws/threads: the reply's text as it streams,
-// and how the generation ended.
-func (l *link) handleWS(m *jsonx.Object) {
-	if m == nil {
-		return
-	}
-	data := subObject(m, "data")
-	if data == nil {
-		return
-	}
-	threadID := str(data.Val("threadId"))
-	if threadID == "" {
-		return
-	}
-	switch m.Val("type") {
-	case "message_added":
-		if text := firstText(data.Val("message")); text != "" {
-			l.noteText(threadID, text, false)
-		}
-	case "message_delta":
-		deltas, _ := data.Val("deltas").([]any)
-		for _, d := range deltas {
-			if text := deltaText(d); text != "" {
-				l.noteText(threadID, text, true)
-			}
-		}
-	case "generation_completed":
-		go l.complete(threadID, str(data.Val("assistantMessageId")))
-	case "generation_error":
-		go l.fail(threadID, str(data.Val("error")))
-	case "generation_stopped":
-		go l.stopped(threadID)
-	}
-}
-
-// noteText brings the turn's reply text to its bubble.
-func (l *link) noteText(threadID, text string, more bool) {
-	t := l.turns.get(threadID)
-	if t == nil || t.stream == nil {
-		return
-	}
-	t.mu.Lock()
-	if more {
-		t.text += text
-	} else {
-		t.text = text
-	}
-	current := t.text
-	t.mu.Unlock()
-	t.stream.update(current)
-}
-
-// isReplyText is a part type whose text is the reply's.
 func isReplyText(t string) bool { return t == "text" || t == "output_text" }
 
-// deltaText is the reply text one delta carries ("" when it carries none),
-// as telegrambridge reads them.
 func deltaText(d any) string {
 	o, _ := jsonx.AsObject(d)
 	if o == nil {
@@ -789,8 +1313,7 @@ func deltaText(d any) string {
 	return ""
 }
 
-// firstText is the reply text in the row a message_added carries (its
-// first chunk; deltas only follow it).
+// firstText reads an assistant row ({id, message}) such as message_added's data.
 func firstText(v any) string {
 	row, _ := jsonx.AsObject(v)
 	if row == nil || jsonx.Truthy(row.Val("parentToolCallId")) {
@@ -804,106 +1327,517 @@ func firstText(v any) string {
 	return answerText(parts)
 }
 
-// complete sends the turn's answer to its chat.
-func (l *link) complete(threadID, assistantMessageID string) {
-	t := l.turns.take(threadID)
-	if t == nil {
+func (l *link) handleWS(m *jsonx.Object) {
+	if m == nil {
 		return
 	}
-	text := t.snapshotText()
-	if db, err := l.db(); err == nil {
-		ctx, cancel := l.opCtx()
-		if m, err := chanops.AssistantMessage(ctx, db, threadID, assistantMessageID); err == nil && m != nil {
-			parts, _ := m.Val("parts").([]any)
-			if s := answerText(parts); s != "" {
-				text = s
+	data := subObject(m, "data")
+	if data == nil {
+		return
+	}
+	typ, _ := m.Val("type").(string)
+	if typ == "thread_generating" {
+		threadID := str(data.Val("threadId"))
+		if threadID == "" {
+			threadID = str(data.Val("id"))
+		}
+		if threadID != "" && data.Val("isGenerating") == true {
+			l.markThreadGenAccepted(threadID)
+		}
+		return
+	}
+	threadID := str(data.Val("threadId"))
+	if threadID == "" {
+		return
+	}
+	switch typ {
+	case "message_added":
+		meta := subObject(data, "metadata")
+		opt := ""
+		if meta != nil {
+			opt = str(meta.Val("optimisticId"))
+		}
+		if opt == "" {
+			if inner := subObject(data, "message"); inner != nil {
+				if im := subObject(inner, "metadata"); im != nil {
+					opt = str(im.Val("optimisticId"))
+				}
 			}
 		}
-		cancel()
-	}
-	if cut := cut16(text, maxReplyChars); cut != text {
-		text = cut + "\n…"
-	}
-	text, files := splitAnswer(text)
-	if t.group && len(files) == 0 && chanops.IsSilentReply(text) {
-		l.logf("the group's reply is NO_REPLY: nothing is sent")
-		return
-	}
-	if t.stream != nil {
-		if err := t.stream.finish(text); err != nil {
-			l.logf("the reply to %s could not be sent: %v", t.chatID, err)
+		if opt != "" {
+			l.markSubAccepted(threadID, opt)
 		}
-	} else if text != "" {
-		if err := l.replyOnce(t.reqID, t.chatID, text); err != nil {
-			l.logf("the reply to %s could not be sent: %v", t.chatID, err)
+		// Pass the row itself: data carries both id and message.
+		if text := firstText(data); text != "" {
+			l.noteRow(threadID, str(data.Val("id")), text)
 		}
-	}
-	for _, f := range files {
-		l.sendAttachment(t.chatID, f)
+	case "message_delta":
+		msgID := str(data.Val("messageId"))
+		deltas, _ := data.Val("deltas").([]any)
+		for _, d := range deltas {
+			if text := deltaText(d); text != "" {
+				l.noteDelta(threadID, msgID, text)
+			}
+		}
+	case "generation_completed":
+		l.markThreadGenAccepted(threadID)
+		l.completeFrom(threadID, str(data.Val("assistantMessageId")), str(data.Val("source")))
+	case "generation_error":
+		l.fail(threadID, str(data.Val("error")))
+	case "generation_stopped":
+		l.stopped(threadID)
 	}
 }
 
-// fail sends the turn's error to its chat; a group does not hear of an
-// empty stream (routine chatter, telegrambridge's rule).
-func (l *link) fail(threadID, errText string) {
-	t := l.turns.take(threadID)
+func (l *link) noteRow(threadID, rowID, full string) {
+	if full == "" {
+		return
+	}
+	t := l.turns.get(threadID)
 	if t == nil {
 		return
 	}
+	t.mu.Lock()
+	st := t.stream
+	mainDone := t.mainDone
+	group := t.group
+	if mainDone {
+		if rowID == "" {
+			t.followText = full
+		} else {
+			counted := t.counted[rowID]
+			if strings.HasPrefix(full, counted) && len(full) > len(counted) {
+				t.followText += full[len(counted):]
+				t.counted[rowID] = full
+			}
+		}
+		t.mu.Unlock()
+		return
+	}
+	if rowID == "" {
+		if t.text == "" {
+			t.text = full
+		}
+	} else {
+		counted := t.counted[rowID]
+		if strings.HasPrefix(full, counted) && len(full) > len(counted) {
+			t.text += full[len(counted):]
+			t.counted[rowID] = full
+		}
+	}
+	cur := t.text
+	t.mu.Unlock()
+
+	if st != nil {
+		st.update(cur)
+	} else if group {
+		l.maybeOpenGroupStream(t, cur)
+	}
+}
+
+func (l *link) noteDelta(threadID, messageID, text string) {
+	if text == "" {
+		return
+	}
+	t := l.turns.get(threadID)
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	st := t.stream
+	mainDone := t.mainDone
+	group := t.group
+	if mainDone {
+		t.followText += text
+		if messageID != "" {
+			t.counted[messageID] += text
+		}
+		t.mu.Unlock()
+		return
+	}
+	t.text += text
+	if messageID != "" {
+		t.counted[messageID] += text
+	}
+	cur := t.text
+	t.mu.Unlock()
+
+	if st != nil {
+		st.update(cur)
+	} else if group {
+		l.maybeOpenGroupStream(t, cur)
+	}
+}
+
+func (l *link) maybeOpenGroupStream(t *turn, cur string) {
+	if mayBeGroupSilent(cur) {
+		return
+	}
+	c := l.s.current()
+	if c == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.stream != nil || t.mainDone {
+		st := t.stream
+		t.mu.Unlock()
+		if st != nil {
+			st.update(cur)
+		}
+		return
+	}
+	st := l.newStream(c, t.reqID, t.chatID)
+	st.text = cur // first stream frame carries accumulated text, not the placeholder
+	t.stream = st
+	t.mu.Unlock()
+	st.start()
+}
+
+func isSilentText(text string) bool {
+	return chanops.IsSilentReply(text) || nooutput.IsWholeSentinel(text)
+}
+
+// mayBeGroupSilent reports whether accumulated group text is still a prefix
+// of a silent sentinel (so the group bubble must stay unopened).
+func mayBeGroupSilent(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" || isSilentText(t) {
+		return true
+	}
+	u := strings.ToLower(strings.TrimLeft(t, "\"'`_*~([（【"))
+	u = strings.Join(strings.Fields(u), " ")
+	if u == "" {
+		return true
+	}
+	for _, cand := range []string{"no_reply", "no output", "(no output)"} {
+		if strings.HasPrefix(cand, u) {
+			return true
+		}
+	}
+	squash := strings.ReplaceAll(u, " ", "")
+	for _, cand := range []string{"no_reply", "nooutput", "nooutput)"} {
+		if strings.HasPrefix(cand, squash) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *link) sendTurnText(t *turn, text string) {
+	t.mu.Lock()
+	st := t.stream
+	t.mu.Unlock()
+	if st != nil {
+		if err := st.finish(text); err != nil {
+			l.logf("stream finish for %s failed: %v", t.chatID, err)
+		}
+		return
+	}
+	if text == "" {
+		return
+	}
+	_ = l.deliverMarkdownDurable(t.chatID, splitText(text))
+}
+
+func (l *link) complete(threadID, assistantMessageID string) {
+	l.completeFrom(threadID, assistantMessageID, Platform)
+}
+
+func (l *link) completeFrom(threadID, assistantMessageID, source string) {
+	if assistantMessageID != "" && l.isDelivered(threadID, assistantMessageID) {
+		return
+	}
+	now := l.s.clock.Now()
+	t := l.turns.get(threadID)
+	if t == nil {
+		l.completeUnclaimed(threadID, assistantMessageID, source, now)
+		return
+	}
+
+	t.mu.Lock()
+	if assistantMessageID != "" && t.deliveredIDs[assistantMessageID] {
+		t.mu.Unlock()
+		return
+	}
+	if t.mainDone {
+		if assistantMessageID != "" {
+			t.deliveredIDs[assistantMessageID] = true
+		}
+		followText := t.followText
+		t.steers = nil
+		t.mu.Unlock()
+		if assistantMessageID == "" || l.claimDelivered(threadID, assistantMessageID) {
+			text := l.assistantText(threadID, assistantMessageID, followText)
+			clean, files := splitAnswer(text)
+			if strings.TrimSpace(clean) != "" && !isSilentText(clean) {
+				_ = l.deliverMarkdownDurable(t.chatID, splitText(clean))
+			}
+			for _, f := range files {
+				l.sendAttachment(t.chatID, f)
+			}
+		}
+		l.turns.takeIf(threadID, t)
+		return
+	}
+
+	t.mainDone = true
+	t.mainAssistantID = assistantMessageID
+	if assistantMessageID != "" {
+		t.deliveredIDs[assistantMessageID] = true
+	}
+	t.accepted = true
+	steerCount := len(t.steers)
+	t.mu.Unlock()
+
+	if assistantMessageID == "" || l.claimDelivered(threadID, assistantMessageID) {
+		text := l.assistantText(threadID, assistantMessageID, t.snapshotText())
+		clean, files := splitAnswer(text)
+		textSilent := strings.TrimSpace(clean) == "" || isSilentText(clean)
+		if t.group {
+			if !textSilent {
+				l.sendTurnText(t, clean)
+			}
+		} else {
+			t.mu.Lock()
+			hasStream := t.stream != nil
+			t.mu.Unlock()
+			if hasStream {
+				l.sendTurnText(t, clean)
+			} else if textSilent {
+				_ = l.deliverMarkdownDurable(t.chatID, []string{emptyReplyNote})
+			} else {
+				l.sendTurnText(t, clean)
+			}
+		}
+		for _, f := range files {
+			l.sendAttachment(t.chatID, f)
+		}
+	}
+
+	if steerCount == 0 {
+		l.turns.takeIf(threadID, t)
+	}
+}
+
+func (l *link) completeUnclaimed(threadID, assistantMessageID, source string, now time.Time) {
+	if source != Platform && source != "steering-followup" && !l.hasRecentSteer(threadID, now) {
+		return
+	}
+	chatID, ok := l.wecomThreadChat(threadID)
+	if !ok {
+		return
+	}
+	effID := assistantMessageID
+	if effID == "" {
+		effID, _ = l.findAssistantRow(threadID, "")
+		if effID == "" {
+			return
+		}
+	}
+	if !l.claimDelivered(threadID, effID) {
+		return
+	}
+	text := l.assistantText(threadID, effID, "")
+	clean, files := splitAnswer(text)
+	if strings.TrimSpace(clean) != "" && !isSilentText(clean) {
+		_ = l.deliverMarkdownDurable(chatID, splitText(clean))
+	}
+	for _, f := range files {
+		l.sendAttachment(chatID, f)
+	}
+}
+
+func (l *link) deliverMarkdownDurable(chatID string, parts []string) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, 2*time.Minute)
+	defer cancel()
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		c := l.s.current()
+		if c == nil {
+			l.enqueuePending(chatID, nonEmpty(parts[i:]))
+			return nil
+		}
+		if _, err := l.proactive(ctx, c, chatID, markdownBody(part)); err != nil {
+			l.enqueuePending(chatID, nonEmpty(parts[i:]))
+			return nil
+		}
+	}
+	return nil
+}
+
+func nonEmpty(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (l *link) enqueuePending(chatID string, parts []string) {
+	parts = nonEmpty(parts)
+	if len(parts) == 0 || chatID == "" || l.ctx.Err() != nil {
+		return
+	}
+	now := l.s.clock.Now()
+	l.pendMu.Lock()
+	kept := l.pending[:0]
+	for _, p := range l.pending {
+		if now.Sub(p.createdAt) <= pendingTTL {
+			kept = append(kept, p)
+		}
+	}
+	l.pending = append(kept, &pendingDelivery{chatID: chatID, parts: parts, createdAt: now})
+	dropped := 0
+	for len(l.pending) > pendingCap {
+		l.pending = l.pending[1:]
+		dropped++
+	}
+	l.pendMu.Unlock()
+	if dropped > 0 {
+		l.noteOverload("WeCom: pending delivery queue full; dropped %d oldest undelivered results", dropped)
+	}
+	go l.flushPending()
+}
+
+func (l *link) clearPending() {
+	l.pendMu.Lock()
+	l.pending = nil
+	l.pendGen++
+	l.pendMu.Unlock()
+}
+
+// flushPending runs only on an authenticated StateConnected session and
+// removes each part (and item) from the queue ONLY after its send got an
+// errcode==0 ack. Items survive network/backoff gaps within one link lifetime.
+func (l *link) flushPending() {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	for l.ctx.Err() == nil {
+		if l.s.Status().State != StateConnected {
+			return
+		}
+		l.pendMu.Lock()
+		now := l.s.clock.Now()
+		kept := l.pending[:0]
+		for _, p := range l.pending {
+			if now.Sub(p.createdAt) <= pendingTTL {
+				kept = append(kept, p)
+			}
+		}
+		l.pending = kept
+		if len(l.pending) == 0 {
+			l.pendMu.Unlock()
+			return
+		}
+		item := l.pending[0]
+		gen := l.pendGen
+		l.pendMu.Unlock()
+
+		c := l.s.current()
+		if c == nil {
+			return
+		}
+		part := item.parts[0]
+		if _, err := l.proactive(l.ctx, c, item.chatID, markdownBody(part)); err != nil {
+			return
+		}
+		l.pendMu.Lock()
+		if l.pendGen == gen && len(l.pending) > 0 && l.pending[0] == item {
+			item.parts = item.parts[1:]
+			if len(item.parts) == 0 {
+				l.pending = l.pending[1:]
+			}
+		}
+		l.pendMu.Unlock()
+	}
+}
+
+func (l *link) fail(threadID, errText string) {
+	t := l.turns.get(threadID)
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.mainDone {
+		t.mu.Unlock()
+		return
+	}
+	t.mainDone = true
+	st := t.stream
+	t.steers = nil
+	t.mu.Unlock()
+
 	if errText == "" {
 		errText = "Unknown error"
 	}
 	if t.group && chanops.IsEmptyStreamError(errText) {
+		l.turns.takeIf(threadID, t)
 		return
 	}
 	note := "⚠️ " + errText
-	if t.stream != nil {
-		if err := t.stream.finish(note); err != nil {
-			l.logf("the error note to %s could not be sent: %v", t.chatID, err)
-		}
-	} else if err := l.replyOnce(t.reqID, t.chatID, note); err != nil {
-		l.logf("the error note to %s could not be sent: %v", t.chatID, err)
+	if st != nil {
+		_ = st.finish(note)
+	} else {
+		_ = l.deliverMarkdownDurable(t.chatID, splitText(note))
 	}
+	l.turns.takeIf(threadID, t)
 }
 
-// stopped ends the turn the user stopped from Alma; a bubble has to end
-// with something visible, a group hears nothing.
 func (l *link) stopped(threadID string) {
-	t := l.turns.take(threadID)
-	if t == nil || t.stream == nil {
+	t := l.turns.get(threadID)
+	if t == nil {
 		return
 	}
-	if err := t.stream.finish("⏹️ 已停止 (stopped)"); err != nil {
-		l.logf("the stop note to %s could not be sent: %v", t.chatID, err)
+	t.mu.Lock()
+	if t.mainDone {
+		t.mu.Unlock()
+		return
 	}
+	st := t.stream
+	t.mainDone = true
+	t.steers = nil
+	t.mu.Unlock()
+
+	if st != nil {
+		if err := st.finish("⏹️ 已停止 (stopped)"); err != nil {
+			l.logf("the stop note to %s could not be sent: %v", t.chatID, err)
+		}
+	}
+	l.turns.takeIf(threadID, t)
 }
 
-// sendAttachment uploads a file the answer named and pushes it to the chat.
 func (l *link) sendAttachment(chatID, path string) {
+	f, size, kind, err := openUploadFile(path)
+	if err != nil {
+		l.logf("attachment skipped (%s): %v", filepath.Base(path), err)
+		return
+	}
+	defer f.Close()
 	c := l.session()
 	if c == nil {
-		l.logf("%s could not be sent: the bot is not connected", path)
+		l.logf("%s could not be sent: the bot is not connected", filepath.Base(path))
 		return
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, 2*time.Minute)
 	defer cancel()
-	mediaID, err := l.upload(ctx, c, path)
+	mediaID, err := l.uploadOpen(ctx, c, f, path, size, kind)
 	if err == nil {
-		var st os.FileInfo
-		st, err = os.Stat(path)
-		if err == nil {
-			_, err = l.proactive(ctx, c, chatID, mediaBody(mediaKind(path, st.Size()), mediaID))
-		}
+		_, err = l.proactive(ctx, c, chatID, mediaBody(kind, mediaID))
 	}
 	if err != nil {
-		l.logf("file send failed (%s): %v", path, err)
+		l.logf("file send failed (%s): %v", filepath.Base(path), err)
 	}
 }
 
 var reSpaces = lazyre.New(`\s+`)
 
-// answerText is a turn's answer: its text parts, and an AttemptCompletion
-// result the text does not already hold.
 func answerText(parts []any) string {
 	var texts []string
 	completion := ""
@@ -938,8 +1872,14 @@ var (
 	filePathRe = lazyre.New("(?i)(?:^|[\\s(（`\"'])((?:/|[a-z]:[\\\\/])[^\\s`\"'<>()（）\\[\\]{}]+\\.(?:jpe?g|png|gif|webp|pdf|zip|csv|xlsx?|docx?|pptx?|txt|md|mp3|mp4|wav|ogg|m4a))")
 )
 
-// splitAnswer takes out of an answer the absolute paths of files that
-// exist (each once), leaving the rest of the text.
+func attachableFile(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	return st.Size() >= minUploadBytes && st.Size() <= maxUploadBytes
+}
+
 func splitAnswer(text string) (string, []string) {
 	var files []string
 	seen := map[string]bool{}
@@ -948,7 +1888,7 @@ func splitAnswer(text string) (string, []string) {
 		if seen[p] {
 			continue
 		}
-		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
+		if !attachableFile(p) {
 			continue
 		}
 		seen[p] = true
@@ -962,13 +1902,4 @@ func splitAnswer(text string) (string, []string) {
 		text = strings.ReplaceAll(text, p, "")
 	}
 	return strings.TrimSpace(text), files
-}
-
-// cut16 is s.slice(0, n) in UTF-16 units.
-func cut16(s string, n int) string {
-	u := utf16.Encode([]rune(s))
-	if len(u) <= n {
-		return s
-	}
-	return string(utf16.Decode(u[:n]))
 }

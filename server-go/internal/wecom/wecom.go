@@ -4,12 +4,6 @@
 // chat, or a group message that mentions the bot) is an Alma thread; the
 // turn's answer streams back into the chat's bubble, and cron delivery and
 // `alma send` push to a chat proactively.
-//
-// wecom.go is the service and its connection state machine. conn.go holds
-// the long connection (authentication, heartbeat, the per-req_id reply
-// queue). stream.go is the streaming reply. media.go is the upload, the
-// download, and the text splitter. bridge.go is the chat-to-thread side.
-// routes.go is /api/wecom/*.
 package wecom
 
 import (
@@ -18,8 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -27,14 +19,10 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
-// Platform is the channel's name in channel_mappings, cron delivery and
-// `alma send`.
 const Platform = "wecom"
 
-// DefaultBotWSURL is WeCom's long-connection gateway.
 const DefaultBotWSURL = "wss://openws.work.weixin.qq.com"
 
-// State is where the connection is.
 type State string
 
 // The connection's states: stopped → connecting → connected; a drop goes
@@ -48,10 +36,9 @@ const (
 	StateError      State = "error"
 )
 
-// Config wires the channel.
 type Config struct {
 	DB       func() *sql.DB
-	Settings func(context.Context) (*jsonx.Object, error) // the stored settings
+	Settings func(context.Context) (*jsonx.Object, error)
 	DataDir  string
 	WSURL    func() string       // ws://127.0.0.1:<port>/ws/threads
 	HTTP     func() *http.Client // media downloads (the proxy settings' client)
@@ -62,16 +49,17 @@ type Config struct {
 	BotWSURL string
 	// Backoff is the first wait before dialling again (0: 1 s).
 	Backoff time.Duration
+	// Transcribe turns a downloaded voice file into text when the callback
+	// has no transcript (optional; nil falls back to a user-facing notice).
+	Transcribe func(ctx context.Context, audioPath string) (string, error)
 }
 
-// Status is what Status and GET /api/wecom/status report.
 type Status struct {
 	State       State      `json:"state"`
 	LastError   string     `json:"lastError"`
 	ConnectedAt *time.Time `json:"connectedAt"`
 }
 
-// Settings is settings.wecom.
 type Settings struct {
 	Enabled      bool
 	BotID        string
@@ -102,7 +90,7 @@ func ReadSettings(st *jsonx.Object) Settings {
 	switch {
 	case isObj && d != nil:
 	case st.Has("wecom"):
-		return s // wecom is null, or not an object: off, guards on
+		return s
 	default:
 		d = st
 	}
@@ -122,7 +110,6 @@ func ReadSettings(st *jsonx.Object) Settings {
 	return s
 }
 
-// idList is an id list: an array, or one string of them.
 func idList(v any) []string {
 	var out []string
 	switch v := v.(type) {
@@ -138,13 +125,10 @@ func idList(v any) []string {
 	return out
 }
 
-// sameConnection says whether the settings change nothing the connection
-// is made with.
 func (a Settings) sameConnection(b Settings) bool {
 	return a.BotID == b.BotID && a.BotSecret == b.BotSecret
 }
 
-// fingerprint tells two settings apart (what an error state blames).
 func (a Settings) fingerprint() string { return fmt.Sprintf("%#v", a) }
 
 // Clock is what the service waits on: Now is cfg.Now, After is time.After.
@@ -160,10 +144,9 @@ func (c realClock) Now() time.Time { return c.now() }
 
 func (c realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
-// rateLimit is a chat's limit: burst frames at once, then one every tick.
 type rateLimit struct {
-	burst int
-	every time.Duration
+	perMin  int
+	perHour int
 }
 
 // Service is the server's WeCom slot. Nothing starts before ApplySettings.
@@ -171,30 +154,25 @@ type Service struct {
 	cfg   Config
 	clock Clock
 
-	// Timing and limits (the Node SDK's defaults); a test tunes them
-	// before ApplySettings.
-	heartbeatEvery time.Duration // 30 s between two pings
-	ackTimeout     time.Duration // 5 s for a frame's answer
-	dialTimeout    time.Duration // 15 s for the WebSocket handshake
-	reconnectWait  time.Duration // 10 s a Reconnect waits to be connected
-	streamEvery    time.Duration // 2 s between two stream refreshes
-	streamMaxAge   time.Duration // 5.5 min, then a stream falls back
-	maxAuthFails   int           // 5 subscriptions refused, then error
-	placeholder    string        // a stream's first content
-	perChat        rateLimit     // 30 messages a minute, per chat
+	heartbeatEvery time.Duration
+	ackTimeout     time.Duration
+	dialTimeout    time.Duration
+	reconnectWait  time.Duration
+	streamEvery    time.Duration
+	streamMaxAge   time.Duration
+	maxAuthFails   int
+	placeholder    string
+	perChat        rateLimit
 
-	life sync.Mutex // start / stop, one at a time
+	life sync.Mutex
 	mu   sync.Mutex
 
 	state       State
 	lastError   string
 	connectedAt *time.Time
-	// secret is kept to be redacted out of every error and log line.
-	secret string
-	// failedFP is the settings an error state blames; ApplySettings starts
-	// an errored bot again only once they change.
-	failedFP string
-	link     *link // the enabled lifetime (nil: stopped)
+	secret      string
+	failedFP    string
+	link        *link
 }
 
 // New makes the service; nothing starts before ApplySettings.
@@ -219,7 +197,7 @@ func New(cfg Config) *Service {
 		streamMaxAge:   5*time.Minute + 30*time.Second,
 		maxAuthFails:   5,
 		placeholder:    "<think></think>",
-		perChat:        rateLimit{burst: 30, every: 2 * time.Second},
+		perChat:        rateLimit{perMin: 30, perHour: 1000},
 		state:          StateStopped,
 	}
 }
@@ -266,12 +244,12 @@ func (s *Service) botURL() string {
 // the connection is made with changed. A replaced bot is left alone (only
 // Reconnect brings it back), and so is one in error on the same settings.
 func (s *Service) ApplySettings(ctx context.Context) error {
+	s.life.Lock()
+	defer s.life.Unlock()
 	set, err := s.readSettings(ctx)
 	if err != nil {
 		return err
 	}
-	s.life.Lock()
-	defer s.life.Unlock()
 	return s.applyLocked(ctx, set)
 }
 
@@ -306,14 +284,13 @@ func (s *Service) applyLocked(ctx context.Context, set Settings) error {
 	return s.startLocked(set)
 }
 
-// stopLocked is a clean stop: nothing dials, and nothing is left over.
 func (s *Service) stopLocked() {
 	s.mu.Lock()
 	l := s.link
 	s.link, s.failedFP = nil, ""
 	s.mu.Unlock()
 	if l != nil {
-		l.stop()
+		_ = l.stopContext(context.Background())
 	}
 	s.transition(StateStopped, nil)
 }
@@ -328,15 +305,27 @@ func (s *Service) startLocked(set Settings) error {
 	return nil
 }
 
-// Close stops the bot (server shutdown).
 func (s *Service) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.life.Lock()
 	defer s.life.Unlock()
-	s.stopLocked()
-	return nil
+	s.mu.Lock()
+	l := s.link
+	s.link, s.failedFP = nil, ""
+	s.mu.Unlock()
+	var err error
+	if l != nil {
+		err = l.stopContext(ctx)
+	}
+	s.transition(StateStopped, nil)
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-// Status is the connection's state.
 func (s *Service) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -352,14 +341,16 @@ func (s *Service) Status() Status {
 // error. It waits a little for the connection, and says what went wrong
 // when it is known by then.
 func (s *Service) Reconnect(ctx context.Context) error {
+	s.life.Lock()
 	set, err := s.readSettings(ctx)
 	if err != nil {
+		s.life.Unlock()
 		return err
 	}
 	if !set.Enabled || set.BotID == "" || set.BotSecret == "" {
+		s.life.Unlock()
 		return errors.New("WeCom: nothing to reconnect to: turn the bot on and give it a botId and a secret")
 	}
-	s.life.Lock()
 	s.stopLocked()
 	s.startLocked(set)
 	s.life.Unlock()
@@ -380,23 +371,25 @@ func (s *Service) waitUp(ctx context.Context) error {
 			return errNotConnected
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {
-			return nil // still trying: the status says so
+			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// current is the live connection (nil between two dials, or stopped).
 func (s *Service) current() *session {
 	s.mu.Lock()
-	l := s.link
+	l, st := s.link, s.state
 	s.mu.Unlock()
-	if l == nil {
+	if l == nil || st != StateConnected || l.ctx.Err() != nil {
 		return nil
 	}
 	l.mu.Lock()
 	c := l.sess
 	l.mu.Unlock()
+	if c == nil || !c.isAuthed() || c.closed() {
+		return nil
+	}
 	return c
 }
 
@@ -436,18 +429,11 @@ func (s *Service) SendFile(ctx context.Context, chatID, filePath, caption string
 	if chatID == "" {
 		return errors.New("WeCom: no chat to send to")
 	}
-	st, err := os.Stat(filePath)
+	f, size, kind, err := openUploadFile(filePath)
 	if err != nil {
 		return err
 	}
-	if !st.Mode().IsRegular() {
-		return fmt.Errorf("WeCom: %s is not a file", filePath)
-	}
-	chunks, ok := chunkPlan(st.Size())
-	if !ok {
-		return fmt.Errorf("WeCom: %s is too large: %d bytes make %d chunks, and an upload takes %d chunks of %d KB at least 5 bytes",
-			filepath.Base(filePath), st.Size(), chunks, uploadMaxChunks, uploadChunkSize/1024)
-	}
+	defer f.Close()
 	c := s.current()
 	if c == nil {
 		return fmt.Errorf("%w (state %s)", errNotConnected, s.Status().State)
@@ -457,15 +443,14 @@ func (s *Service) SendFile(ctx context.Context, chatID, filePath, caption string
 			return err
 		}
 	}
-	mediaID, err := c.l.upload(ctx, c, filePath)
+	mediaID, err := c.l.uploadOpen(ctx, c, f, filePath, size, kind)
 	if err != nil {
 		return err
 	}
-	_, err = c.l.proactive(ctx, c, chatID, mediaBody(mediaKind(filePath, st.Size()), mediaID))
+	_, err = c.l.proactive(ctx, c, chatID, mediaBody(kind, mediaID))
 	return err
 }
 
-// sendTo is a message of the bot's own to a chat.
 func (s *Service) sendTo(ctx context.Context, chatID string, body map[string]any) error {
 	c := s.current()
 	if c == nil {
@@ -475,21 +460,24 @@ func (s *Service) sendTo(ctx context.Context, chatID string, body map[string]any
 	return err
 }
 
-// report is a lifetime's word on the state; false once the lifetime is no
-// longer the service's (the word is dropped).
 func (s *Service) report(l *link, st State, err error) bool {
 	s.mu.Lock()
-	mine := s.link == l
-	s.mu.Unlock()
-	if !mine {
+	if s.link != l || l.ctx.Err() != nil {
+		s.mu.Unlock()
 		return false
 	}
-	s.transition(st, err)
+	prev := s.transitionLocked(st, err)
+	s.mu.Unlock()
+	if prev != st || err != nil {
+		msg := ""
+		if err != nil {
+			msg = ": " + s.redact(err.Error())
+		}
+		s.logf("state %s → %s%s", prev, st, msg)
+	}
 	return true
 }
 
-// failed notes what an error state blames, so the same settings start
-// nothing until they change.
 func (s *Service) failed(l *link) {
 	s.mu.Lock()
 	if s.link == l {
@@ -498,9 +486,20 @@ func (s *Service) failed(l *link) {
 	s.mu.Unlock()
 }
 
-// transition is the only writer of the state.
 func (s *Service) transition(next State, err error) {
 	s.mu.Lock()
+	prev := s.transitionLocked(next, err)
+	s.mu.Unlock()
+	if prev != next || err != nil {
+		msg := ""
+		if err != nil {
+			msg = ": " + s.redact(err.Error())
+		}
+		s.logf("state %s → %s%s", prev, next, msg)
+	}
+}
+
+func (s *Service) transitionLocked(next State, err error) State {
 	prev := s.state
 	s.state = next
 	s.connectedAt = nil
@@ -512,17 +511,7 @@ func (s *Service) transition(next State, err error) {
 	if err != nil {
 		s.lastError = s.redactLocked(err.Error())
 	}
-	s.mu.Unlock()
-	if prev != next || err != nil {
-		s.logf("state %s → %s%s", prev, next, whySuffix(err))
-	}
-}
-
-func whySuffix(err error) string {
-	if err == nil {
-		return ""
-	}
-	return ": " + err.Error()
+	return prev
 }
 
 func (s *Service) redact(text string) string {

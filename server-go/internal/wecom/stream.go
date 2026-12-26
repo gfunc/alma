@@ -1,71 +1,64 @@
 package wecom
 
-// stream.go is the streaming reply to a message: a placeholder bubble at
-// once, then the bubble's content refreshed at most once every
-// streamEvery with the latest text, then one last frame that finishes it.
-// Once the stream is older than streamMaxAge, or the gateway refuses it
-// with 846608 (expired) or 846605 (no valid reply context), the final text
-// goes out once as a message of the bot's own instead.
-
 import (
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
 
-// The gateway's answers that end a stream (the WeCom plugin's
-// message-sender.ts).
 const (
 	errStreamExpired  = 846608
 	errNoReplyContext = 846605
 )
 
-// streamBubbleMax is the most a stream frame's content may carry (the
-// SDK's StreamReplyBody: 20 480 bytes of UTF-8).
 const streamBubbleMax = 20480
 
-// bubbleOverflowNote ends a bubble whose answer is longer than the bubble.
 const bubbleOverflowNote = "\n\n（内容较长，其余部分随后另发消息 / the rest follows in the next message）"
 
 // emptyReplyNote ends a bubble the turn left without text (the gateway
 // ignores invisible content, and the thinking animation would stay).
 const emptyReplyNote = "（没有回复内容 / empty reply）"
 
-// errSessionGone is the pump's word that it left with its connection.
 var errSessionGone = errorString("WeCom: the stream's connection is gone")
 
-// stream is one turn's reply bubble. One goroutine (the pump) sends every
-// frame, so a refresh never follows the frame that finishes the bubble.
 type stream struct {
 	l      *link
 	c      *session
-	reqID  string // the message's req_id, on every frame
-	chatID string // where the fallback goes
-	id     string // the bubble's id
+	reqID  string
+	chatID string
+	id     string
 	began  time.Time
 
 	mu        sync.Mutex
-	text      string // the latest text
-	dirty     bool   // text changed since the last frame
+	text      string
+	dirty     bool
 	lastSend  time.Time
 	finishing bool
-	expired   bool // over (too old, or refused): the final text goes as its own message
-	fallback  bool // ... and it has
+	expired   bool
+	fallback  bool
 	pumping   bool
 	wake      chan struct{}
-	result    chan error
+	doneCh    chan struct{}
+	finalErr  error
+	doneOne   sync.Once
+	fbMu      sync.Mutex
 }
 
-// newStream makes the bubble's sender.
 func (l *link) newStream(c *session, reqID, chatID string) *stream {
 	return &stream{l: l, c: c, reqID: reqID, chatID: chatID, id: newReqID("stream"),
 		began: l.s.cfg.Now(), dirty: true, text: l.s.placeholder,
-		wake: make(chan struct{}, 1), result: make(chan error, 1)}
+		wake: make(chan struct{}, 1), doneCh: make(chan struct{})}
 }
 
-// start sends the placeholder, then keeps the bubble up to date. The
-// placeholder goes at once: the first refresh is the one that waits.
+func (st *stream) signalDone(err error) {
+	st.doneOne.Do(func() {
+		st.mu.Lock()
+		st.finalErr = err
+		st.mu.Unlock()
+		close(st.doneCh)
+	})
+}
+
 func (st *stream) start() {
 	st.mu.Lock()
 	st.pumping = true
@@ -73,7 +66,6 @@ func (st *stream) start() {
 	go st.pump()
 }
 
-// update notes the turn's latest text; the pump sends it in time.
 func (st *stream) update(text string) {
 	st.mu.Lock()
 	st.text, st.dirty = text, true
@@ -81,8 +73,6 @@ func (st *stream) update(text string) {
 	st.nudge()
 }
 
-// finish ends the bubble with the turn's final text, or sends that text
-// as its own message when the stream can no longer be updated.
 func (st *stream) finish(text string) error {
 	st.mu.Lock()
 	st.text, st.finishing = text, true
@@ -90,17 +80,21 @@ func (st *stream) finish(text string) error {
 	st.mu.Unlock()
 	st.nudge()
 	if pumping {
-		// The pump ends the bubble, or has left with its connection: then
-		// (and only then) this is what still can be done.
-		if err := <-st.result; !errors.Is(err, errSessionGone) {
+		select {
+		case <-st.doneCh:
+		case <-st.l.ctx.Done():
+			return st.fallbackSend(text)
+		}
+		st.mu.Lock()
+		err := st.finalErr
+		st.mu.Unlock()
+		if !errors.Is(err, errSessionGone) {
 			return err
 		}
 	}
 	return st.finishSend(text)
 }
 
-// detach marks the stream over: its connection is gone, so whatever is
-// still to send goes out as the bot's own message over the next one.
 func (st *stream) detach() {
 	st.mu.Lock()
 	st.expired = true
@@ -114,8 +108,6 @@ func (st *stream) nudge() {
 	}
 }
 
-// pump is the one sender: a refresh when text changed and the interval
-// passed, the final frame when finishing; it stops with the connection.
 func (st *stream) pump() {
 	s := st.l.s
 	for {
@@ -129,7 +121,7 @@ func (st *stream) pump() {
 			text := st.text
 			st.pumping = false
 			st.mu.Unlock()
-			st.result <- st.finishSend(text)
+			st.signalDone(st.finishSend(text))
 			return
 		}
 		text, due := "", false
@@ -152,17 +144,21 @@ func (st *stream) pump() {
 			st.mu.Lock()
 			st.pumping = false
 			st.mu.Unlock()
-			st.result <- errSessionGone
+			st.signalDone(errSessionGone)
+			return
+		case <-st.l.ctx.Done():
+			st.mu.Lock()
+			st.pumping = false
+			st.mu.Unlock()
+			st.signalDone(errSessionGone)
 			return
 		}
 	}
 }
 
-// refresh sends the bubble's latest text; true once the gateway takes no
-// more of them.
 func (st *stream) refresh(text string) bool {
 	err := st.sendFrame(cutBytes(text, streamBubbleMax), false)
-	if isStreamOver(err) {
+	if streamUnrecoverable(err) {
 		st.over(err)
 		return true
 	}
@@ -172,7 +168,6 @@ func (st *stream) refresh(text string) bool {
 	return false
 }
 
-// finishSend is the final frame, or the fallback once the stream is over.
 func (st *stream) finishSend(text string) error {
 	st.mu.Lock()
 	expired := st.expired || st.c.closed()
@@ -186,25 +181,23 @@ func (st *stream) finishSend(text string) error {
 	}
 	var rest []string
 	if len(bubble) > streamBubbleMax {
-		// The bubble holds the first message; the whole answer is too
-		// long for one bubble, so the rest follows as its own messages.
 		parts := splitText(text)
-		bubble, rest = parts[0]+bubbleOverflowNote, parts[1:]
+		if len(parts) == 0 {
+			bubble = emptyReplyNote
+		} else {
+			bubble, rest = parts[0]+bubbleOverflowNote, parts[1:]
+		}
 	}
 	err := st.sendFrame(bubble, true)
 	switch {
-	case isStreamOver(err), err != nil && st.c.closed():
-		// Refused for good, or the connection went under it: the text
-		// goes as the bot's own instead.
+	case streamUnrecoverable(err), err != nil && st.c.closed():
 		st.over(err)
 		return st.fallbackSend(text)
 	case err != nil:
 		return err
 	}
-	for i, part := range rest {
-		if err := st.fallbackSendOnce(part); err != nil {
-			return fmt.Errorf("message %d of %d: %w", i+2, len(rest)+1, err)
-		}
+	if len(rest) > 0 {
+		return st.l.deliverMarkdownDurable(st.chatID, rest)
 	}
 	return nil
 }
@@ -216,34 +209,28 @@ func (st *stream) over(err error) {
 	st.l.s.logf("the stream is over (%v): its final text goes as a message", err)
 }
 
-// fallbackSend is the final text as messages of the bot's own, once.
+// fallbackSend delivers the final text as proactive markdown parts; every
+// part leaves st.fallback only once acknowledged or handed to l's bounded
+// pending queue (never marked delivered before a successful send).
 func (st *stream) fallbackSend(text string) error {
+	st.fbMu.Lock()
+	defer st.fbMu.Unlock()
 	st.mu.Lock()
-	once := !st.fallback
-	st.fallback = true
+	already := st.fallback
 	st.mu.Unlock()
-	if !once {
+	if already {
 		return nil
 	}
 	if text == "" {
 		text = emptyReplyNote
 	}
 	parts := splitText(text)
-	for i, part := range parts {
-		if err := st.fallbackSendOnce(part); err != nil {
-			return fmt.Errorf("message %d of %d: %w", i+1, len(parts), err)
-		}
+	err := st.l.deliverMarkdownDurable(st.chatID, parts)
+	if err == nil {
+		st.mu.Lock()
+		st.fallback = true
+		st.mu.Unlock()
 	}
-	return nil
-}
-
-// fallbackSendOnce goes out over whatever connection there is now.
-func (st *stream) fallbackSendOnce(text string) error {
-	c := st.l.s.current()
-	if c == nil {
-		return fmt.Errorf("%w (state %s)", errNotConnected, st.l.s.Status().State)
-	}
-	_, err := st.l.proactive(st.l.ctx, c, st.chatID, markdownBody(text))
 	return err
 }
 
@@ -255,7 +242,6 @@ func (st *stream) sendFrame(content string, finish bool) error {
 	return err
 }
 
-// closed says whether the session is over.
 func (c *session) closed() bool {
 	select {
 	case <-c.done:
@@ -265,7 +251,13 @@ func (c *session) closed() bool {
 	}
 }
 
-// isStreamOver says whether an answer ends the stream.
+func streamUnrecoverable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isStreamOver(err) || errors.Is(err, errAckTimeout) || errors.Is(err, errReqIDTainted)
+}
+
 func isStreamOver(err error) bool {
 	var ack *AckError
 	return errors.As(err, &ack) && (ack.Code == errStreamExpired || ack.Code == errNoReplyContext)

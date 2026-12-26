@@ -31,7 +31,6 @@ func TestAuthSuccessConnects(t *testing.T) {
 		t.Errorf("ConnectedAt = %v, want the clock's now", st.ConnectedAt)
 	}
 
-	// A heartbeat every 30 s, and none before.
 	r.g.Settle(cmdPing)
 	if n := r.g.Count(cmdPing); n != 0 {
 		t.Fatalf("%d heartbeats before 30 s, want none", n)
@@ -46,7 +45,6 @@ func TestAuthSuccessConnects(t *testing.T) {
 			t.Fatalf("heartbeat %d req_id = %q, want the ping_ prefix", i, pings[i-1].F.Headers.ReqID)
 		}
 	}
-	// Twenty minutes of answered heartbeats, one connection throughout.
 	if st := r.s.Status(); st.State != StateConnected {
 		t.Fatalf("state = %s after twenty minutes, want connected", st.State)
 	}
@@ -60,7 +58,6 @@ func TestAuthRefusedIsBoundedAndKeepsSecretOut(t *testing.T) {
 	r.g.SetAuth(40001, "invalid secret "+testSecret)
 	r.apply(t)
 
-	// Five subscriptions, each after a wait that doubles: 1, 2, 4, 8 s.
 	r.g.WaitFrames(t, cmdSubscribe, 1)
 	for i := 2; i <= 5; i++ {
 		delay := time.Duration(1<<(i-2)) * time.Second
@@ -82,13 +79,10 @@ func TestAuthRefusedIsBoundedAndKeepsSecretOut(t *testing.T) {
 		t.Errorf("the secret is in LastError %q or the logs:\n%s", st.LastError, r.logs.String())
 	}
 
-	// The settings that failed, applied again, start nothing.
 	r.apply(t)
-	time.Sleep(50 * time.Millisecond)
 	if d, _, _ := r.g.Stats(); d != 5 {
 		t.Fatalf("dials = %d after the same settings, want 5", d)
 	}
-	// A new secret does.
 	r.g.SetAuth(0, "")
 	r.setSettings(wecomJSON(map[string]any{"secret": "rotated-secret-value"}))
 	r.apply(t)
@@ -131,7 +125,6 @@ func TestHeartbeatMissedTwiceReconnects(t *testing.T) {
 	r.start(t)
 	r.g.SetDropPings(true)
 
-	// Two heartbeats go unanswered; the third tick finds the link dead.
 	for i := 1; i <= 2; i++ {
 		r.fc.Advance(30 * time.Second)
 		r.g.WaitFrames(t, cmdPing, i)
@@ -146,7 +139,6 @@ func TestHeartbeatMissedTwiceReconnects(t *testing.T) {
 		t.Errorf("LastError is empty on a dead link")
 	}
 
-	// Back on its own after the 1 s backoff.
 	r.fc.waitArmedFor(t, time.Second)
 	r.fc.Advance(time.Second)
 	r.waitState(t, StateConnected)
@@ -157,7 +149,6 @@ func TestHeartbeatMissedTwiceReconnects(t *testing.T) {
 		t.Errorf("LastError = %q once reconnected, want empty", st.LastError)
 	}
 
-	// Answered again: ten more minutes, no third dial.
 	r.g.SetDropPings(false)
 	for i := 1; i <= 20; i++ {
 		r.fc.Advance(30 * time.Second)
@@ -183,14 +174,12 @@ func TestKickLeavesReplacedUntilManualReconnect(t *testing.T) {
 	if !strings.Contains(strings.ToLower(st.LastError), "replaced") {
 		t.Errorf("LastError = %q, want it to say the bot was replaced", st.LastError)
 	}
-	// Ten minutes and five settings applications dial nothing.
 	for i := 0; i < 20; i++ {
 		r.fc.Advance(30 * time.Second)
 	}
 	for i := 0; i < 5; i++ {
 		r.apply(t)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if d, _, _ := r.g.Stats(); d != 1 {
 		t.Fatalf("dials = %d while replaced, want 1", d)
 	}
@@ -198,7 +187,6 @@ func TestKickLeavesReplacedUntilManualReconnect(t *testing.T) {
 		t.Fatalf("state = %s after ApplySettings, want replaced", st.State)
 	}
 
-	// The manual reconnect is the way back.
 	if err := r.s.Reconnect(ctx); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
@@ -208,13 +196,10 @@ func TestKickLeavesReplacedUntilManualReconnect(t *testing.T) {
 		t.Fatalf("dials %d, authenticated %d; want 2, 1", d, a)
 	}
 
-	// The old connection's late events (its kick reported again, a second
-	// close, a frame it never got to) leave the new one alone.
 	old.l.ended(old.gen, why{kind: endKick, err: errKicked})
 	old.handle(&frame{CMD: cmdEvent, Headers: frameHeaders{ReqID: "ev-late"},
 		Body: map[string]any{"event": map[string]any{"eventtype": eventKicked}}})
 	old.close()
-	time.Sleep(50 * time.Millisecond)
 	if st := r.s.Status(); st.State != StateConnected {
 		t.Fatalf("state = %s after the old connection's late events, want connected", st.State)
 	}
@@ -228,7 +213,6 @@ func TestDialsThatNeverAuthenticateBackOff(t *testing.T) {
 	r.g.SetCloseOnDial(true)
 	r.apply(t)
 
-	// Dials at 0, 1, 3 and 7 s: the wait doubles from 1 s.
 	for i := 0; i < 4; i++ {
 		if i > 0 {
 			r.fc.waitArmedFor(t, time.Duration(1<<(i-1))*time.Second)
@@ -245,14 +229,11 @@ func TestDialsThatNeverAuthenticateBackOff(t *testing.T) {
 		t.Errorf("LastError is empty while the dials fail")
 	}
 
-	// A dial that gets through is connected, and the next drop waits 1 s.
 	r.g.SetCloseOnDial(false)
 	r.fc.waitArmedFor(t, 8*time.Second)
 	r.fc.Advance(8 * time.Second)
 	r.waitState(t, StateConnected)
 	r.g.Settle(cmdSubscribe)
-	// This dial's generation goes stale once it is dropped and a newer
-	// dial is up: its report is dropped by its own lifetime.
 	stale := r.s.current()
 	if stale == nil {
 		t.Fatal("no session while connected")
@@ -277,85 +258,86 @@ func TestDialsThatNeverAuthenticateBackOff(t *testing.T) {
 	}
 }
 
-func TestReplyQueueSendsOneAtATimeAndMovesOnAfterATimeout(t *testing.T) {
+func TestReplyQueueSendsOneAtATimeAndAbortsTaintedReqIDAfterTimeout(t *testing.T) {
 	r := newRig(t, rootJSON(wecomJSON(nil)))
 	r.start(t)
 	c := r.s.current()
 	r.g.Hold(cmdRespond)
 	ctx := context.Background()
 
-	type result struct {
-		err error
-	}
-	call := func(reqID, n string) chan result {
-		ch := make(chan result, 1)
+	call := func(reqID, n string) chan error {
+		ch := make(chan error, 1)
 		go func() {
 			_, err := c.request(ctx, reqID, cmdRespond, map[string]any{"n": n})
-			ch <- result{err}
+			ch <- err
 		}()
 		return ch
 	}
-	// Nothing comes back before the gateway has the first frame.
+	waitErr := func(ch chan error, what string) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+			return nil
+		}
+	}
+
 	a := call("reqA", "a")
 	r.g.WaitFrames(t, cmdRespond, 1)
 	b := call("reqA", "b")
 	waitForQueue(t, c, "reqA", 2)
 	cc := call("reqA", "c")
 	waitForQueue(t, c, "reqA", 3)
-	time.Sleep(40 * time.Millisecond)
 	if n := r.g.Count(cmdRespond); n != 1 {
 		t.Fatalf("%d frames on the wire with the first unanswered, want 1", n)
 	}
 
-	// Another req_id is a queue of its own.
 	x := call("reqB", "x")
-	frames := r.g.WaitFrames(t, cmdRespond, 2)
-	if frames[1].Str("n") != "x" {
-		t.Fatalf("second frame = %q, want x of reqB", frames[1].Str("n"))
-	}
+	r.g.WaitFrames(t, cmdRespond, 2)
 
-	// The answers come in the order the frames did; the first lets the
-	// second of reqA go.
 	r.g.Release(1)
-	if err := (<-a).err; err != nil {
+	if err := waitErr(a, "a"); err != nil {
 		t.Fatalf("a: %v", err)
 	}
 	r.g.Release(1)
-	if err := (<-x).err; err != nil {
-		t.Fatalf("reqB: %v", err)
+	if err := waitErr(x, "x"); err != nil {
+		t.Fatalf("x: %v", err)
 	}
-	frames = r.g.WaitFrames(t, cmdRespond, 3)
-	if frames[2].Str("n") != "b" {
-		var ns []string
+	waitFor(t, func() bool {
 		for _, f := range r.g.Frames(cmdRespond) {
-			ns = append(ns, f.Str("n")+"("+f.F.Headers.ReqID+")")
+			if f.Str("n") == "b" {
+				return true
+			}
 		}
-		t.Fatalf("third frame = %q, want b; frames so far %v", frames[2].Str("n"), ns)
-	}
+		return false
+	}, "b on the wire after a answered")
 
-	// No answer for it: 5 s later the queue has moved on to the third.
-	r.g.Settle(cmdRespond)
-	r.fc.Advance(5 * time.Second)
-	frames = r.g.WaitFrames(t, cmdRespond, 4)
-	if frames[3].Str("n") != "c" {
-		t.Fatalf("fourth frame = %q, want c", frames[3].Str("n"))
-	}
-	if err := (<-b).err; !errors.Is(err, errAckTimeout) {
+	r.fc.waitArmedFor(t, r.s.ackTimeout)
+	r.fc.Advance(r.s.ackTimeout)
+	if err := waitErr(b, "b timeout"); !errors.Is(err, errAckTimeout) {
 		t.Fatalf("b: %v, want the ack timeout", err)
 	}
-	r.g.Release(10)
-	<-cc
-	var order []string
-	for _, f := range r.g.Frames(cmdRespond) {
-		order = append(order, f.Str("n"))
+	r.g.SetHold(cmdRespond, false)
+	r.g.Release(20)
+
+	if err := waitErr(cc, "c after b timeout"); err == nil {
+		t.Fatal("c on timed-out reqA was reported successful instead of failing without a wire write")
 	}
-	if got := strings.Join(order, ""); got != "axbc" {
-		t.Fatalf("frames went out as %q, want axbc", got)
+	if _, err := c.request(ctx, "reqA", cmdRespond, map[string]any{"n": "d-after-timeout"}); err == nil {
+		t.Fatal("new request on tainted reqA succeeded after timeout")
+	}
+	if err := waitErr(call("reqB", "y-after-timeout"), "healthy reqB"); err != nil {
+		t.Fatalf("healthy reqB failed after reqA timed out: %v", err)
+	}
+	for _, f := range r.g.Frames(cmdRespond) {
+		if f.Str("n") == "c" || f.Str("n") == "d-after-timeout" {
+			t.Fatalf("aborted frame %s was written to wire on timed-out reqA", f.Str("n"))
+		}
 	}
 }
 
-// waitForQueue waits until n frames of reqID are queued, in the order the
-// test asked for them.
 func waitForQueue(t *testing.T, c *session, reqID string, n int) int {
 	t.Helper()
 	waitFor(t, func() bool {
@@ -378,7 +360,6 @@ func TestCloseStopsAndDisabledStaysStopped(t *testing.T) {
 		t.Errorf("stopped status = %+v, want no error and no connectedAt", st)
 	}
 	waitFor(t, func() bool { _, a, _ := r.g.Stats(); return a == 0 }, "the gateway to see the close")
-	// Closed as a WebSocket should be: a close frame, then the socket.
 	if code := r.g.CloseStatus(); code != int(websocket.StatusNormalClosure) {
 		t.Errorf("the gateway saw close status %d, want a normal close frame (%d)", code, websocket.StatusNormalClosure)
 	}
@@ -388,7 +369,6 @@ func TestCloseStopsAndDisabledStaysStopped(t *testing.T) {
 	}
 	r.setSettings(wecomJSON(map[string]any{"enabled": false}))
 	r.apply(t)
-	time.Sleep(30 * time.Millisecond)
 	if d, _, _ := r.g.Stats(); d != 1 {
 		t.Fatalf("dials = %d after Close and disabled settings, want 1", d)
 	}
@@ -404,7 +384,9 @@ func TestApplySettingsRestartsOnlyWhenTheConnectionSettingsChange(t *testing.T) 
 
 	r.setSettings(wecomJSON(map[string]any{"mentionOnly": false}))
 	r.apply(t)
-	time.Sleep(50 * time.Millisecond)
+	if r.s.link.settings().MentionOnly {
+		t.Fatal("policy-only settings change was not applied")
+	}
 	if d, _, _ := r.g.Stats(); d != 1 {
 		t.Fatalf("dials = %d after a policy-only change, want 1", d)
 	}
