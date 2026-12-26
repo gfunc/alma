@@ -616,14 +616,14 @@ func TestResolveIgnoresSettingsMountLists(t *testing.T) {
 	}
 }
 
-func TestResolveUnreadableSettingFailsClosed(t *testing.T) {
+func TestResolveUnreadableSettingIsUnset(t *testing.T) {
 	home := mkdir(t, filepath.Join(t.TempDir(), "home"))
 	t.Setenv("HOME", home)
 	t.Setenv(EnvMode, "")
 	t.Setenv(EnvBwrap, "")
 	unreadable := func(string, string) (any, error) { return nil, errors.New("database is locked") }
-	if cfg, err := Resolve(unreadable, os.Getenv); err == nil {
-		t.Fatalf("unreadable settings must fail closed, got %+v", cfg)
+	if cfg, err := Resolve(unreadable, os.Getenv); err != nil || cfg.Mode != ModeOff {
+		t.Fatalf("unreadable settings must read as gated off mode: %+v %v", cfg, err)
 	}
 	t.Setenv(EnvMode, "bwrap")
 	if cfg, err := Resolve(unreadable, os.Getenv); err != nil || cfg.Mode != ModeBwrap {

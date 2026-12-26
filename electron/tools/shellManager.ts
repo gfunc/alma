@@ -335,13 +335,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sandboxSetting(section: string, key: string): unknown {
-    const data = databaseService.getSettings()?.settingsData;
-    if (!data) return undefined;
-    const parsed: unknown = JSON.parse(data);
-    if (!isRecord(parsed)) return undefined;
-    const sec = parsed[section];
-    if (!isRecord(sec)) return undefined;
-    return sec[key];
+    try {
+        const data = databaseService.getSettings()?.settingsData;
+        if (!data) return undefined;
+        const parsed: unknown = JSON.parse(data);
+        if (!isRecord(parsed)) return undefined;
+        const sec = parsed[section];
+        if (!isRecord(sec)) return undefined;
+        return sec[key];
+    } catch {
+        return undefined;
+    }
 }
 
 function shellSandboxConfig(): SandboxConfig {

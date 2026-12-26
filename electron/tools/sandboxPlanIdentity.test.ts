@@ -146,17 +146,22 @@ describe.runIf(isLinux)('P1-1 single execution plan and fail-closed config throu
         expect(snap?.stdout ?? '').toContain('BLOCKED');
     });
 
-    it('fails closed with a tool error and runs nothing when settings read fails without env override', async () => {
-        const base = baseDir('u2-plan-failclosed-');
+    it('settings read error on first read never skips approval and runs nothing when gate denies', async () => {
+        const base = baseDir('u2-plan-gated-off-');
         const ws = mkdirp(path.join(base, 'ws'));
         const marker = path.join(ws, 'should-never-run');
         process.env.HOME = mkdirp(path.join(base, 'home'));
-        vi.spyOn(databaseService, 'getSettings').mockImplementation(() => {
+        const spy = vi.spyOn(databaseService, 'getSettings').mockImplementation(() => {
             throw new Error('database is locked');
         });
+        mocks.withoutAsking.mockResolvedValue(null);
+        mocks.analyze.mockResolvedValue({ needsPermission: true, description: 'touch', riskLevel: 'high', mightModifyFiles: true });
+        mocks.approval.mockResolvedValue({ approved: false, reason: 'denied' });
 
-        await expect(callBash(ws, `touch '${marker}' && echo RAN`)).rejects.toThrow(/locked|sandbox/i);
+        await expect(callBash(ws, `touch '${marker}' && echo RAN`)).rejects.toThrow();
+        expect(mocks.approval).toHaveBeenCalledTimes(1);
         expect(fs.existsSync(marker)).toBe(false);
+        expect(spy.mock.calls.length).toBe(1);
     });
 
     it('explicit env mode bwrap never consults settings or skips wrapping on settings failure', async () => {

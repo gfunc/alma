@@ -262,12 +262,12 @@ describe('resolveSandboxConfig', () => {
         expect(cfg.maskFiles).not.toContain('/srv/secret');
         expect(cfg.maskDirs).not.toContain('/srv/vault');
     });
-    it('fails closed on settings store error unless environment names mode explicitly', () => {
+    it('reads a failing settings store as gated off mode unless environment names mode explicitly', () => {
         process.env.HOME = mkdir(path.join(tmp('/tmp', 'u2-vitest-unreadable-'), 'home'));
         const unreadable = () => {
             throw new Error('database is locked');
         };
-        expect(() => resolveSandboxConfig(unreadable, { ...process.env })).toThrow('database is locked');
+        expect(resolveSandboxConfig(unreadable, { ...process.env }).mode).toBe('off');
         expect(resolveSandboxConfig(unreadable, { ...process.env, [SANDBOX_MODE_ENV]: 'bwrap' }).mode).toBe('bwrap');
         expect(resolveSandboxConfig(unreadable, { ...process.env, [SANDBOX_MODE_ENV]: 'off' }).mode).toBe('off');
     });

@@ -233,7 +233,6 @@ export function isTerminalSocketAllowed(socket: PeerSocketInfo): boolean {
     return peerNamespaceAllowed(socket);
 }
 
-/** Express middleware for terminal write/exec/create/input/delete routes. */
 export function terminalPeerGuard(req: Request, res: Response, next: NextFunction): void {
     if (!isTerminalSocketAllowed(req.socket)) {
         res.status(403).json({ error: TERMINAL_SANDBOX_ERROR });

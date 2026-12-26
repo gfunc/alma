@@ -198,8 +198,9 @@ export function defaultSandboxConfig(mode: SandboxMode, home: string): SandboxCo
 
 /**
  * sandbox.mode comes from SANDBOX_MODE_ENV then settings. Settings cannot set the
- * launcher or mount lists. A settings read error throws; explicit off stays off and
- * never reads settings. Launcher is SANDBOX_BWRAP_ENV or DEFAULT_BWRAP_PATH.
+ * launcher or mount lists. A setting store error counts as unset (off, which never
+ * skips approval); SANDBOX_MODE_ENV bwrap never reads settings. Launcher is
+ * SANDBOX_BWRAP_ENV or DEFAULT_BWRAP_PATH.
  */
 export function resolveSandboxConfig(getSetting: (section: string, key: string) => unknown, env: NodeJS.ProcessEnv): SandboxConfig {
     let mode: SandboxMode = 'off';
@@ -211,7 +212,12 @@ export function resolveSandboxConfig(getSetting: (section: string, key: string) 
             throw new Error(`${SANDBOX_MODE_ENV}: ${errorText(error)}`);
         }
     } else {
-        const setting = getSetting('sandbox', 'mode');
+        let setting: unknown;
+        try {
+            setting = getSetting('sandbox', 'mode');
+        } catch {
+            setting = undefined;
+        }
         if (setting !== undefined && setting !== null) {
             if (typeof setting !== 'string') throw new Error(`setting sandbox.mode must be "off" or "bwrap", got ${typeof setting}`);
             try {

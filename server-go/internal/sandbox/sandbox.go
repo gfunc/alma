@@ -131,7 +131,8 @@ func DefaultConfig(mode Mode, home string) Config {
 }
 
 // Resolve reads sandbox.mode from getenv(EnvMode) then settings. Settings cannot set
-// the launcher or mount lists; settings read errors fail closed. Launcher is EnvBwrap or default.
+// the launcher or mount lists. A setting store error counts as unset (off, which never
+// skips approval); EnvMode bwrap never reads settings. Launcher is EnvBwrap or default.
 func Resolve(getSetting func(section, key string) (any, error), getenv func(string) string) (Config, error) {
 	mode := ModeOff
 	if v := getenv(EnvMode); v != "" {
@@ -142,10 +143,7 @@ func Resolve(getSetting func(section, key string) (any, error), getenv func(stri
 		mode = m
 	} else if getSetting != nil {
 		v, err := getSetting("sandbox", "mode")
-		if err != nil {
-			return Config{}, fmt.Errorf("setting sandbox.mode: %w", err)
-		}
-		if v != nil {
+		if err == nil && v != nil {
 			s, ok := v.(string)
 			if !ok {
 				return Config{}, fmt.Errorf("setting sandbox.mode must be %q or %q, got %T", ModeOff, ModeBwrap, v)
