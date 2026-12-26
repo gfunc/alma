@@ -11,7 +11,8 @@ import { buildRemoteShellArgs } from '../remote/remoteHostService';
 import { notifyBackgroundTaskComplete } from '../services/backgroundTaskResume';
 import { secretsService } from '../services/secretsService';
 import { bindRunningCli, runningCliWrappers } from './runningCli';
-import { resolveSandboxConfig, wrapShellWithSandbox, type SandboxConfig } from './sandboxWrap';
+import { resolveSandboxConfig, outerSandboxEnv, wrapShellWithSandbox, type SandboxConfig } from './sandboxWrap';
+import { additionalPathsForWorkspacePath } from '../projectFolders';
 import { databaseService } from '../database-sqlite';
 import { registerForegroundPromoter } from './foregroundTaskPromotion';
 
@@ -260,11 +261,37 @@ export function _resetLoginProfileHung(): void {
 export function probeLoginProfile(timeoutMs = 8_000): Promise<boolean> {
     const shellInfo = getShellInfo();
     if (loginProfileHung || getWorkspaceHostId() || !shellInfo.args.includes('-l')) return Promise.resolve(false);
+    let probeFile = shellInfo.path;
+    let probeArgs = ['-l', '-c', 'exit 0'];
+    let probeCwd = '';
+    let probeEnv: NodeJS.ProcessEnv;
+    try {
+        const cfg = shellSandboxConfig();
+        if (cfg.mode === 'bwrap') {
+            const wsRoot = getWorkspaceRoot();
+            const cwd = fs.existsSync(wsRoot) ? wsRoot : undefined;
+            const wrapped = wrapShellWithSandbox(cfg, {
+                shell: shellInfo.path,
+                shellArgs: probeArgs,
+                cwd,
+                env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: process.env.HOME || '' },
+            });
+            probeFile = wrapped.file;
+            probeArgs = wrapped.args;
+            probeCwd = cwd ?? process.cwd();
+            probeEnv = outerSandboxEnv();
+        } else {
+            probeCwd = resolveSpawnCwd();
+            probeEnv = { ...getEnhancedEnv(), CI: '1', DEBIAN_FRONTEND: 'noninteractive' };
+        }
+    } catch {
+        return Promise.resolve(false);
+    }
     return new Promise(resolve => {
         let done = false;
-        const child = spawn(shellInfo.path, ['-l', '-c', 'exit 0'], {
-            cwd: resolveSpawnCwd(),
-            env: { ...getEnhancedEnv(), CI: '1', DEBIAN_FRONTEND: 'noninteractive' },
+        const child = spawn(probeFile, probeArgs, {
+            cwd: probeCwd,
+            env: probeEnv,
             stdio: 'ignore',
             windowsHide: true,
             detached: SPAWN_DETACHED,
@@ -299,80 +326,113 @@ export interface ShellSpawnPlan {
     cwd: string;
     env: NodeJS.ProcessEnv;
     label: string;
-    /** Set by buildShellSpawn alone, when it wrapped this plan in the sandbox. */
+    /** Set when this plan runs the shell inside bwrap. */
     sandboxed?: boolean;
 }
 
-/** One setting of the settings JSON; unset when the store cannot give it. */
-function sandboxSetting(section: string, key: string): unknown {
-    try {
-        const data = databaseService.getSettings()?.settingsData;
-        return data ? JSON.parse(data)?.[section]?.[key] : undefined;
-    } catch {
-        return undefined;
-    }
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
 }
 
-/** The sandbox for local tool shells: the settings under `sandbox` and the ALMA_SANDBOX_* variables. Throws when it is on and cannot be read. */
+function sandboxSetting(section: string, key: string): unknown {
+    const data = databaseService.getSettings()?.settingsData;
+    if (!data) return undefined;
+    const parsed: unknown = JSON.parse(data);
+    if (!isRecord(parsed)) return undefined;
+    const sec = parsed[section];
+    if (!isRecord(sec)) return undefined;
+    return sec[key];
+}
+
 function shellSandboxConfig(): SandboxConfig {
     return resolveSandboxConfig(sandboxSetting, process.env);
 }
 
-/**
- * Runs the plan's shell inside the sandbox when the sandbox is on (spec
- * 4.10). Off, the plan is returned as it is. On and unable to wrap, this
- * throws: the caller gets no bare shell to run.
- */
-function wrapShellInSandbox(plan: ShellSpawnPlan): ShellSpawnPlan {
-    const cfg = shellSandboxConfig();
-    if (cfg.mode !== 'bwrap') return plan;
-    const wrapped = wrapShellWithSandbox(cfg, { shell: plan.file, shellArgs: plan.args, cwd: plan.cwd, scratchDir: almaScratchDir() });
-    return { ...plan, file: wrapped.file, args: wrapped.args, sandboxed: true };
+export interface PreparedBashPlan {
+    readonly sandboxed: boolean;
+    planFor(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan;
 }
 
-/**
- * Whether buildShellSpawn runs this command in the sandbox. It is the wrap
- * the spawn itself makes, so a command is excused from the approval gate
- * only when it will really run wrapped, never because of a variable or an
- * input the command or its caller could set. Throws as the spawn would when
- * the sandbox is on and cannot wrap. A remote workspace's command runs on
- * its host: false.
- */
-export function bashCommandIsSandboxed(command: string): boolean {
-    return buildShellSpawn(command).sandboxed === true;
-}
-
-function buildShellSpawn(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan {
-    const hostId = getWorkspaceHostId();
-    if (hostId) {
-        const remote = buildRemoteShellArgs(hostId, getWorkspaceRoot(), command);
-        // ALMA_* env extras are deliberately NOT forwarded: they exist to let the
-        // alma CLI call back into the app, and that CLI does not exist on the host.
-        return { file: remote.file, args: remote.args, cwd: almaScratchDir(), env: process.env, label: `ssh (remote workspace)` };
-    }
+function buildLocalShellSpawn(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan {
     const shellInfo = getShellInfo();
-    // A login profile that hangs wedges every command, /bin/echo included;
-    // once probeLoginProfile has seen that, run without it (PATH comes from
-    // getEnhancedEnv either way).
     const shellArgs = loginProfileHung ? shellInfo.args.filter(a => a !== '-l') : shellInfo.args;
-    return wrapShellInSandbox({
+    return {
         file: shellInfo.path,
         args: [...shellArgs, bindRunningCli(command, getRunningCliDirectory(), shellInfo.type)],
         cwd: resolveSpawnCwd(),
         env: {
-            // User-stored secrets, decrypted here in the main process only.
-            // LOCAL shells only — the remote branch above deliberately
-            // forwards nothing. Output is redacted before the model sees it
-            // (see redactChunk), so injection, not retrieval, is the one way
-            // agents consume secrets.
             ...secretsService.getEnvSecrets(),
             ...getEnhancedEnv(extraEnv),
-            // Signal non-interactive mode to well-behaved CLIs
             CI: '1',
             DEBIAN_FRONTEND: 'noninteractive',
         },
         label: `${shellInfo.path} (type: ${shellInfo.type})`,
+    };
+}
+
+function buildRemoteShellSpawn(hostId: string, command: string): ShellSpawnPlan {
+    const remote = buildRemoteShellArgs(hostId, getWorkspaceRoot(), command);
+    return { file: remote.file, args: remote.args, cwd: almaScratchDir(), env: process.env, label: `ssh (remote workspace)` };
+}
+
+/** One policy resolution per Bash call; off and remote defer all host setup until planFor after approval. */
+export function prepareBashCommand(): PreparedBashPlan {
+    const hostId = getWorkspaceHostId();
+    if (hostId) {
+        return { sandboxed: false, planFor: (command: string) => buildRemoteShellSpawn(hostId, command) };
+    }
+    const cfg = shellSandboxConfig();
+    if (cfg.mode !== 'bwrap') {
+        return { sandboxed: false, planFor: (command: string, extraEnv?: Record<string, string>) => buildLocalShellSpawn(command, extraEnv) };
+    }
+    const shellInfo = getShellInfo();
+    const shellArgs = loginProfileHung ? shellInfo.args.filter(a => a !== '-l') : shellInfo.args;
+    const wsRoot = getWorkspaceRoot();
+    const extraRW = additionalPathsForWorkspacePath(wsRoot);
+    wrapShellWithSandbox(cfg, {
+        shell: shellInfo.path,
+        shellArgs: [...shellArgs, ''],
+        cwd: fs.existsSync(wsRoot) ? wsRoot : undefined,
+        extraRW,
     });
+    return {
+        sandboxed: true,
+        planFor(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan {
+            const innerEnv: Record<string, string | undefined> = {
+                ...secretsService.getEnvSecrets(),
+                ...getEnhancedEnv(extraEnv),
+                CI: '1',
+                DEBIAN_FRONTEND: 'noninteractive',
+            };
+            const cwd = resolveSpawnCwd();
+            const scratchDir = almaScratchDir();
+            const wrapped = wrapShellWithSandbox(cfg, {
+                shell: shellInfo.path,
+                shellArgs: [...shellArgs, bindRunningCli(command, getRunningCliDirectory(), shellInfo.type)],
+                cwd,
+                scratchDir,
+                extraRW,
+                env: innerEnv,
+            });
+            return {
+                file: wrapped.file,
+                args: wrapped.args,
+                cwd,
+                env: outerSandboxEnv(),
+                label: `${shellInfo.path} (type: ${shellInfo.type})`,
+                sandboxed: true,
+            };
+        },
+    };
+}
+
+/** True only when the local plan wraps in bwrap and wrap precheck succeeded; off or remote returns false without host side effects. */
+export function bashCommandIsSandboxed(_command: string): boolean {
+    return prepareBashCommand().sandboxed;
+}
+
+function buildShellSpawn(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan {
+    return prepareBashCommand().planFor(command, extraEnv);
 }
 
 /**
@@ -658,6 +718,8 @@ export interface RunCommandOptions {
      * the guard must not undercut it.
      */
     disableStallGuard?: boolean;
+    /** Exact prebuilt plan for this invocation; skips rebuilding settings, env and wrap. */
+    plan?: ShellSpawnPlan;
 }
 
 /**
@@ -802,7 +864,7 @@ export async function runForegroundCommand(
 ): Promise<RunResult | PromotedResult> {
     const start = performance.now();
     const startWallTime = Date.now();
-    const spawnPlan = buildShellSpawn(command, options?.env);
+    const spawnPlan = options?.plan ?? buildShellSpawn(command, options?.env);
 
     const child = spawn(spawnPlan.file, spawnPlan.args, {
         cwd: spawnPlan.cwd,
@@ -1010,9 +1072,10 @@ export async function startBackgroundCommand(
     description?: string,
     timeoutMs?: number,
     originThreadId?: string,
-    extraEnv?: Record<string, string>
+    extraEnv?: Record<string, string>,
+    plan?: ShellSpawnPlan
 ): Promise<BackgroundShellSnapshot> {
-    const spawnPlan = buildShellSpawn(command, extraEnv);
+    const spawnPlan = plan ?? buildShellSpawn(command, extraEnv);
 
     const child = spawn(spawnPlan.file, spawnPlan.args, {
         cwd: spawnPlan.cwd,

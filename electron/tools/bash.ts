@@ -1,6 +1,6 @@
 import { tool, zodSchema } from 'ai';
 import { z } from 'zod';
-import { bashCommandIsSandboxed, runForegroundCommand, startBackgroundCommand, type StreamCallback } from './shellManager';
+import { prepareBashCommand, runForegroundCommand, startBackgroundCommand, type StreamCallback } from './shellManager';
 import { clipOutputForModel } from './outputBudget';
 import { getWorkspaceRoot, getWorkspaceHostId, coercedBoolean } from './utils';
 import { bashCallEnv } from './bashCallEnv';
@@ -312,16 +312,23 @@ export const bashTool = tagNativeTool(
                 if (leadDenial) throw new ToolPermissionDeniedError(leadDenial);
             }
 
-            // A command the shell manager runs in the sandbox cannot touch
-            // anything outside it, so it needs no approval.
-            if (!bashCommandIsSandboxed(command)) await bashApprovalGate(command, cwd, toolCallId, abortSignal);
+            const prepared = prepareBashCommand();
+            if (!prepared.sandboxed) await bashApprovalGate(command, cwd, toolCallId, abortSignal);
 
             // Only top-level (non-subagent) shells resume their thread on completion; a
             // subagent's background shell is transient and surfaced via TaskOutput instead.
             const resumeThreadId = isSubagentExecution ? undefined : context?.threadId;
 
             if (run_in_background) {
-                const snapshot = await startBackgroundCommand(command, description, explicitTimeout, resumeThreadId, bashCallEnv());
+                const callEnv = bashCallEnv();
+                const snapshot = await startBackgroundCommand(
+                    command,
+                    description,
+                    explicitTimeout,
+                    resumeThreadId,
+                    callEnv,
+                    prepared.planFor(command, callEnv)
+                );
                 return {
                     bash_id: snapshot.id,
                     command: snapshot.command,
@@ -399,6 +406,7 @@ export const bashTool = tagNativeTool(
                 console.log(`[Bash] Starting foreground command: toolCallId=${toolCallId}, hasOnStream=${!!onStream}, timeout=${foregroundTimeout}`);
                 const result = await runForegroundCommand(effectiveCommand, foregroundTimeout, onStream, {
                     env: envExtra,
+                    plan: prepared.planFor(effectiveCommand, envExtra),
                     // Only rescue commands nobody bounded; an explicit timeout is a
                     // deadline the caller chose and gets honoured in the foreground.
                     autoPromoteMs: explicitTimeout === undefined ? AUTO_PROMOTE_MS : undefined,

@@ -18,16 +18,12 @@ import { SANDBOX_MODE_ENV } from './sandboxWrap';
 import { bashCommandIsSandboxed, runForegroundCommand } from './shellManager';
 import { runWithWorkspace } from './utils';
 
-// A remote workspace's command runs through ssh on the host: the sandbox
-// wraps nothing there, and such a command still owes the approval gate.
-
 const saved = process.env[SANDBOX_MODE_ENV];
 afterEach(() => {
     if (saved === undefined) delete process.env[SANDBOX_MODE_ENV];
     else process.env[SANDBOX_MODE_ENV] = saved;
     mocks.spawn.mockReset();
     mocks.remoteArgs.mockClear();
-    // resolveSpawnCwd makes the workspace when the spawn is planned.
     fs.rmSync('/tmp/u2-vitest-remote-ws', { recursive: true, force: true });
 });
 
@@ -54,7 +50,7 @@ describe('a remote workspace command', () => {
         expect(run.stdout).toBe('remote-ran\n');
         expect(mocks.remoteArgs).toHaveBeenCalledWith('fake-host', ws, 'touch x');
         expect(mocks.spawn).toHaveBeenCalledTimes(1);
-        const [file, args] = mocks.spawn.mock.calls[0] as unknown as [string, string[]];
+        const [file, args] = mocks.spawn.mock.calls[0] as [string, string[]];
         expect(file).toBe('/usr/bin/ssh');
         expect(args).toEqual(['fake-host', 'sh -c true']);
         expect(file).not.toContain('bwrap');
