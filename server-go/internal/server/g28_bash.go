@@ -33,7 +33,9 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/secrets"
+	"github.com/yetone/alma/server-go/internal/toolmodel"
 )
 
 // bashBlockInGo: the idle driver's turns get Go's Bash block.
@@ -106,6 +108,14 @@ func (s *Server) goBashBlockFor(ctx context.Context, db *sql.DB, threadID string
 	}
 	scratch := bashScratchDir(e, home)
 	cliDir := s.bashCliDir(paths.ResourcesPath, paths.Dirname, scratch)
+	sb, err := sandbox.Resolve(func(section, key string) (any, error) { return toolmodel.Setting(db, section, key) }, os.Getenv)
+	if err != nil {
+		return nil, "sandbox: " + err.Error()
+	}
+	var box *sandbox.Config
+	if sb.Mode != sandbox.ModeOff {
+		box = &sb
+	}
 	b := &nodebridge.TurnNativeBash{
 		Shell:      posixShell(e),
 		ShellArgs:  []string{"-l", "-c"},
@@ -114,6 +124,7 @@ func (s *Server) goBashBlockFor(ctx context.Context, db *sql.DB, threadID string
 		ScratchDir: scratch,
 		Rtk:        bashRtk(ctx, db, e, home, paths.ResourcesPath, paths.Dirname),
 		ChatID:     bashChatID(ctx, db, threadID),
+		Sandbox:    box,
 	}
 	return b, ""
 }

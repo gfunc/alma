@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -39,6 +40,8 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsurl"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/sandbox"
+	"github.com/yetone/alma/server-go/internal/toolmodel"
 )
 
 // BashBridge is the Node side of native Bash (*nodebridge.Client).
@@ -531,6 +534,74 @@ func newBashSpawn(cfg *nodebridge.TurnNativeBash, root, command string, extra ma
 		sp.redact = func(text string) string { return redactStoredSecrets(vals, text) }
 	}
 	return sp
+}
+
+// bashSandbox wraps one call's local spawns in the sandbox (spec 4.10). One
+// value serves the call's gate and its spawn, so the two cannot disagree:
+// when it exists, sandbox.Wrap accepted this command's shell, the gate is
+// not asked, and every spawn goes through wrap. nil means the command runs
+// bare and the gate decides.
+type bashSandbox struct {
+	cfg   sandbox.Config
+	input sandbox.WrapInput
+}
+
+// newBashSandbox is the sandbox of a local command. The block's config is
+// the Go server's (g28_bash.go). A block Node sent carries none, because the
+// field is not serialized, so the config is resolved here from the settings
+// and the environment. Mode off gives nil. A sandbox that cannot wrap the
+// shell is an error, and the caller runs nothing.
+func newBashSandbox(cfg *nodebridge.TurnNativeBash, root string, extraRW []string, getSetting func(string, string) (any, error)) (*bashSandbox, error) {
+	sc := cfg.Sandbox
+	if sc == nil {
+		c, err := sandbox.Resolve(getSetting, os.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		sc = &c
+	}
+	if sc.Mode != sandbox.ModeBwrap {
+		return nil, nil
+	}
+	s := &bashSandbox{cfg: *sc, input: sandbox.WrapInput{
+		Shell: cfg.Shell, CWD: resolveBashCwd(root, cfg.ScratchDir), ScratchDir: cfg.ScratchDir, ExtraRW: extraRW,
+	}}
+	if _, _, ok, err := sandbox.Wrap(s.cfg, s.input); !ok {
+		if err == nil {
+			err = errors.New("the shell was not wrapped")
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *bashSandbox) wrap(file string, args []string) (string, []string, error) {
+	in := s.input
+	in.Shell, in.ShellArgs = file, args
+	wrapped, wrappedArgs, ok, err := sandbox.Wrap(s.cfg, in)
+	if err != nil {
+		return "", nil, err
+	}
+	if !ok {
+		return "", nil, errors.New("the shell was not wrapped")
+	}
+	return wrapped, wrappedArgs, nil
+}
+
+func (t *turn) bashSandboxSetting(section, key string) (any, error) {
+	var db *sql.DB
+	if t.r != nil && t.r.DB != nil {
+		db = t.r.DB()
+	}
+	if db == nil {
+		return nil, nil
+	}
+	return toolmodel.Setting(db, section, key)
+}
+
+// sandboxFailure is the model's error for a sandbox that cannot wrap.
+func sandboxFailure(err error) error {
+	return &nativeToolError{Msg: "The sandbox is on, so this command does not run outside it, and it could not be wrapped: " + err.Error()}
 }
 
 // resolveBashCwd is resolveSpawnCwd.
@@ -1420,12 +1491,28 @@ func (t *turn) messageStorageID() string {
 // (native_remote_bash.go): it builds the ssh spawn, and cfg is nil.
 func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.TurnNativeBash, root string, in *jsjson.Object, toolCallID string,
 	remote func(command string) bashSpawn) (any, error) {
-	spawn := func(command string, extra map[string]string) bashSpawn {
-		return newBashSpawn(cfg, root, command, extra)
+	var box *bashSandbox
+	spawn := func(command string, extra map[string]string) (bashSpawn, error) {
+		sp := newBashSpawn(cfg, root, command, extra)
+		if box == nil {
+			return sp, nil
+		}
+		file, args, err := box.wrap(sp.file, sp.args)
+		if err != nil {
+			return bashSpawn{}, sandboxFailure(err)
+		}
+		sp.file, sp.args = file, args
+		return sp, nil
 	}
 	if remote != nil {
-		// buildShellSpawn's remote branch forwards no ALMA_* extras.
-		spawn = func(command string, _ map[string]string) bashSpawn { return remote(command) }
+		// buildShellSpawn's remote branch forwards no ALMA_* extras, and the
+		// command runs on the host: no sandbox here.
+		spawn = func(command string, _ map[string]string) (bashSpawn, error) { return remote(command), nil }
+	} else {
+		var err error
+		if box, err = newBashSandbox(cfg, root, t.bashExtraRoots(ctx, root), t.bashSandboxSetting); err != nil {
+			return nil, sandboxFailure(err)
+		}
 	}
 	command := in.GetString("command")
 	description := in.GetString("description")
@@ -1450,8 +1537,11 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 		// (G28b, Runner.BgShells).
 		return nil, fallbackBecause("background shell")
 	}
-	if err := t.bashGate(ctx, b, command, root, toolCallID); err != nil {
-		return nil, err
+	// No approval for a command that cannot touch anything outside the sandbox.
+	if box == nil {
+		if err := t.bashGate(ctx, b, command, root, toolCallID); err != nil {
+			return nil, err
+		}
 	}
 	// threadID resumes the thread when a shell finishes (a subagent's shells
 	// do not: bash.ts resumeThreadId); envThread and envMessage are the tool
@@ -1462,7 +1552,11 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 	}
 
 	if bg == true {
-		s, err := startBashBackground(spawn(command, nil), command, description, threadID, b, time.Duration(explicit)*time.Millisecond)
+		bgSpawn, err := spawn(command, nil)
+		if err != nil {
+			return nil, err
+		}
+		s, err := startBashBackground(bgSpawn, command, description, threadID, b, time.Duration(explicit)*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -1509,7 +1603,11 @@ func (t *turn) nativeBash(ctx context.Context, b BashBridge, cfg *nodebridge.Tur
 			fgSteered = func() bool { return !t.isAborted() && sp() }
 		}
 	}
-	res, err := runBashForeground(ctx, spawn(effective, extra), bashFgOpts{
+	fgSpawn, err := spawn(effective, extra)
+	if err != nil {
+		return nil, err
+	}
+	res, err := runBashForeground(ctx, fgSpawn, bashFgOpts{
 		timeout: time.Duration(timeout) * time.Millisecond, explicit: explicit > 0, command: effective, threadID: threadID, notify: b,
 		onStream: streamer.push, steered: fgSteered,
 	})
