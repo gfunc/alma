@@ -39,6 +39,21 @@ func formatOpenVikingRecallBlock(lines []string) string {
 		"\n\nThese are a small relevant slice of memory, not everything stored. For more run `alma memory search \"<query>\"`; to remember something run `alma memory add \"<fact>\"`."
 }
 
+func ovEntryBotID(tags []string) string {
+	b := ovTagValue(tags, "bot")
+	if b == "alma" {
+		return ""
+	}
+	return b
+}
+
+func ovEntryMatchesBot(tags []string, botID string, botScoped bool) bool {
+	if !botScoped {
+		return true
+	}
+	return ovEntryBotID(tags) == botID
+}
+
 func (s *Service) retrieveOpenViking(ctx context.Context, db *sql.DB, req retrieveRequest, progress func(stage, message string, used []Memory, note ...any)) (retrieval, error) {
 	none := retrieval{used: []Memory{}}
 	ovCfg := OpenVikingSettingsFromDB(db)
@@ -61,8 +76,12 @@ func (s *Service) retrieveOpenViking(ctx context.Context, db *sql.DB, req retrie
 		limit = 5
 	}
 	botID := ""
-	if s.ThreadBot != nil && req.ThreadID != "" {
-		botID, _ = s.ThreadBot(ctx, req.ThreadID)
+	botScoped := s.ThreadBot != nil
+	if botScoped && req.ThreadID != "" {
+		botID, _ = s.ThreadBot(tctx, req.ThreadID)
+	}
+	if botID == "alma" {
+		botID = ""
 	}
 	progress("retrieving", "Retrieving memories...", nil)
 	res, err := b.client.Search(tctx, openviking.SearchContextRequest{
@@ -105,6 +124,9 @@ func (s *Service) retrieveOpenViking(ctx context.Context, db *sql.DB, req retrie
 	used := make([]Memory, 0, len(keptFiles))
 	lines := make([]string, 0, len(keptFiles))
 	for _, e := range keptFiles {
+		if len(used) >= limit {
+			break
+		}
 		tags := e.Tags
 		if len(tags) == 0 {
 			if tagErr != nil {
@@ -116,15 +138,13 @@ func (s *Service) retrieveOpenViking(ctx context.Context, db *sql.DB, req retrie
 			}
 			tags = gotTags
 		}
-		if isExpiredTemporaryEntry(tags, now) {
+		if isExpiredTemporaryEntry(tags, now) || !ovEntryMatchesBot(tags, botID, botScoped) {
 			continue
 		}
 		txt := strings.TrimSpace(e.Text)
 		lines = append(lines, strconv.Itoa(len(lines)+1)+". "+txt)
 		used = append(used, Memory{ID: memscope.EncodeMemoryID(e.URI), Content: txt})
 	}
-
-	s.maybeSweepOVTemporary()
 
 	if len(used) == 0 {
 		progress("ready", "No memories found", []Memory{})

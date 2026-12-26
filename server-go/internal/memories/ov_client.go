@@ -15,13 +15,21 @@ import (
 	"github.com/yetone/alma/server-go/internal/openviking"
 )
 
+const ovMaxCachedClients = 256
+
 type ovCacheKey struct {
 	baseURL, apiKey, account, user string
 }
 
 type ovBackend struct {
-	client *openviking.Client
-	paths  memscope.Paths
+	client   *openviking.Client
+	paths    memscope.Paths
+	scopeKey string
+}
+
+type ovRefLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func ovMemorySource(db *sql.DB) bool {
@@ -51,7 +59,8 @@ func (s *Service) ovBackendFor(ctx context.Context, db *sql.DB) (*ovBackend, err
 	if strings.TrimSpace(cfg.BaseURL) == "" || cfg.APIKey == "" {
 		return nil, errors.New("openviking memory: memory.openviking baseUrl and apiKey must be configured")
 	}
-	key := ovCacheKey{baseURL: cfg.BaseURL, apiKey: cfg.APIKey, account: cfg.Account, user: cfg.User}
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	key := ovCacheKey{baseURL: baseURL, apiKey: cfg.APIKey, account: cfg.Account, user: cfg.User}
 	s.ovMu.Lock()
 	if s.ovClients != nil {
 		if b := s.ovClients[key]; b != nil {
@@ -74,33 +83,72 @@ func (s *Service) ovBackendFor(ctx context.Context, db *sql.DB) (*ovBackend, err
 	if err != nil {
 		return nil, fmt.Errorf("openviking identity: %w", err)
 	}
-	b := &ovBackend{client: c, paths: memscope.Paths{UserID: id.UserID}}
+	b := &ovBackend{
+		client:   c,
+		paths:    memscope.Paths{UserID: id.UserID},
+		scopeKey: baseURL + "\n" + id.AccountID + "\n" + id.UserID,
+	}
 
 	s.ovMu.Lock()
-	defer s.ovMu.Unlock()
-	if s.ovClients == nil {
-		s.ovClients = make(map[ovCacheKey]*ovBackend)
-	}
 	if existing := s.ovClients[key]; existing != nil {
+		s.ovMu.Unlock()
 		return existing, nil
 	}
-	s.ovClients[key] = b
+	s.ovClients = ovPutClientCache(s.ovClients, key, b)
+	s.ovMu.Unlock()
+
+	s.ensureOVSweepScheduler()
 	return b, nil
 }
 
-func (s *Service) lockOVSession(sessionID string) func() {
-	s.ovSessMu.Lock()
-	if s.ovSessLocks == nil {
-		s.ovSessLocks = make(map[string]*sync.Mutex)
+func ovPutClientCache(m map[ovCacheKey]*ovBackend, key ovCacheKey, b *ovBackend) map[ovCacheKey]*ovBackend {
+	if m == nil {
+		m = make(map[ovCacheKey]*ovBackend)
 	}
-	mu := s.ovSessLocks[sessionID]
-	if mu == nil {
-		mu = new(sync.Mutex)
-		s.ovSessLocks[sessionID] = mu
+	if m[key] != nil {
+		return m
 	}
-	s.ovSessMu.Unlock()
+	if len(m) >= ovMaxCachedClients {
+		for k := range m {
+			delete(m, k)
+			break
+		}
+	}
+	m[key] = b
+	return m
+}
+
+func lockInRefMap(mu *sync.Mutex, m *map[string]*ovRefLock, key string) func() {
 	mu.Lock()
-	return mu.Unlock
+	if *m == nil {
+		*m = make(map[string]*ovRefLock)
+	}
+	l := (*m)[key]
+	if l == nil {
+		l = &ovRefLock{}
+		(*m)[key] = l
+	}
+	l.refs++
+	mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(*m, key)
+		}
+		mu.Unlock()
+	}
+}
+
+func (s *Service) lockOVSession(sessionLockKey string) func() {
+	return lockInRefMap(&s.ovSessMu, &s.ovSessLocks, sessionLockKey)
+}
+
+func (s *Service) lockOVURI(uriLockKey string) func() {
+	return lockInRefMap(&s.ovURIMu, &s.ovURILocks, uriLockKey)
 }
 
 func ovRandomHex(n int) string {

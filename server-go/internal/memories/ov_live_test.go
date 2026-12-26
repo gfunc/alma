@@ -92,7 +92,6 @@ func TestOVLiveHTTPAndCLIEndToEnd(t *testing.T) {
 	}
 	cl.trackFile(cliURI)
 
-	// Independent direct OV content/read via Python process.
 	pyVerifyRead := `
 import json, os, sys, urllib.request, urllib.parse, urllib.error
 base = os.environ["OV_BASE"]

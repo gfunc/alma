@@ -121,7 +121,7 @@ func TestOVAfterTurnAppendsPlainTextExactlyOnceAndSkipsLocalWork(t *testing.T) {
 		}
 	}
 	var rc int
-	if err := db.QueryRow(`SELECT count(*) FROM openviking_appended_messages WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != 2 {
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_receipts WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != 2 {
 		t.Fatalf("receipt count after turn 1 = %d (err=%v), want 2", rc, err)
 	}
 	var localMem int
@@ -142,7 +142,6 @@ func TestOVAfterTurnAppendsPlainTextExactlyOnceAndSkipsLocalWork(t *testing.T) {
 		t.Fatalf("repeat AfterTurn issued new batch appends: %d -> %d", batchPostsAfter1, proxy.countBatchPosts())
 	}
 
-	// Turn 2 appends only the new pair and never re-PATCHes session policy.
 	msgs = append(msgs,
 		ovTurnMsg("u-t2", "user", ovTextPart("second turn user text")),
 		ovTurnMsg("a-t2", "assistant", ovTextPart("second turn assistant text")),
@@ -158,7 +157,6 @@ func TestOVAfterTurnAppendsPlainTextExactlyOnceAndSkipsLocalWork(t *testing.T) {
 		t.Fatalf("turn 2 changed session policy calls: before=%d after=%d (must NOT call EnsureSessionPolicy per turn)", policyWritesAfter1, got)
 	}
 
-	// Policy change triggers exactly one EnsureSessionPolicy update.
 	stRaw, rawPolicy, _ := ovRawHTTP(ctx, http.MethodGet, rawURL, key, "/api/v1/sessions/"+sid, nil, nil)
 	if stRaw != http.StatusOK {
 		t.Fatalf("GET session raw status %d", stRaw)
@@ -315,7 +313,7 @@ func TestOVAfterTurnFaultProxyPartialBatch502(t *testing.T) {
 		defer hookMu.Unlock()
 		batchSeen++
 		if batchSeen == 2 {
-			return "block-502" // server stores only first 100 of 105
+			return "block-502"
 		}
 		return ""
 	})
@@ -347,7 +345,7 @@ func TestOVAfterTurnFaultProxyPartialBatch502(t *testing.T) {
 		}
 	}
 	var rc int
-	if err := db.QueryRow(`SELECT count(*) FROM openviking_appended_messages WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != 105 {
+	if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_receipts WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != 105 {
 		t.Fatalf("persisted receipts count = %d (err=%v), want 105", rc, err)
 	}
 }
@@ -383,7 +381,7 @@ func TestOVAfterTurnFaultProxyUncertainTailNoDuplicate(t *testing.T) {
 				defer hookMu.Unlock()
 				batchSeen++
 				if batchSeen == 1 {
-					return mode // real OV stores all N first
+					return mode
 				}
 				return ""
 			})
@@ -410,7 +408,7 @@ func TestOVAfterTurnFaultProxyUncertainTailNoDuplicate(t *testing.T) {
 				}
 			}
 			var rc int
-			if err := db.QueryRow(`SELECT count(*) FROM openviking_appended_messages WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != N {
+			if err := db.QueryRow(`SELECT count(*) FROM openviking_v2_receipts WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != N {
 				t.Fatalf("receipts count = %d (err=%v), want %d", rc, err, N)
 			}
 		})
@@ -429,17 +427,22 @@ func TestOVAfterTurnReconcileFailureSurvivesRestartWithoutDuplicate(t *testing.T
 	sid := "fault-rec-" + ovRandHex(6)
 	cl.trackSession(sid)
 
-	var phaseMu sync.Mutex
-	phase := 0 // 0: drop next batch response after forwarding; 1: fail next SessionInfo GET once; 2: healthy
+	const (
+		stepDropBatch     = "drop-batch"
+		stepFailPreflight = "fail-preflight"
+		stepHealthy       = "healthy"
+	)
+	var stepMu sync.Mutex
+	step := stepDropBatch
 	fp.setHook(func(_ int, method, path string, _ []byte) string {
-		phaseMu.Lock()
-		defer phaseMu.Unlock()
-		if phase == 0 && method == http.MethodPost && strings.HasSuffix(path, "/messages/batch") {
-			phase = 1
+		stepMu.Lock()
+		defer stepMu.Unlock()
+		if step == stepDropBatch && method == http.MethodPost && strings.HasSuffix(path, "/messages/batch") {
+			step = stepFailPreflight
 			return "drop-after-forward"
 		}
-		if phase == 1 && method == http.MethodGet && path == "/api/v1/sessions/"+sid {
-			phase = 2
+		if step == stepFailPreflight && method == http.MethodGet && strings.HasSuffix(path, "/context") {
+			step = stepHealthy
 			return "block-502"
 		}
 		return ""
@@ -469,8 +472,8 @@ func TestOVAfterTurnReconcileFailureSurvivesRestartWithoutDuplicate(t *testing.T
 	if tot, _ := ovSessionTotal(t, c, sid); tot != N {
 		t.Fatalf("real OV already stored %d messages, want %d", tot, N)
 	}
-	_ = db1.Close() // simulate process crash/restart before local receipts were written
 
+	_ = db1.Close()
 	db2 := ovOpenTestDB(t, dbPath)
 	defer db2.Close()
 	s2, err := buildOVService(db2, fp.srv.URL, key, nil, &atomic.Int32{}, &atomic.Int32{}, ovServiceOpts{})
@@ -488,17 +491,15 @@ func TestOVAfterTurnReconcileFailureSurvivesRestartWithoutDuplicate(t *testing.T
 		t.Fatalf("OV total after restart recovery = %d, want %d (no duplicates)", tot, N)
 	}
 	var rc int
-	if err := db2.QueryRow(`SELECT count(*) FROM openviking_appended_messages WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != N {
+	if err := db2.QueryRow(`SELECT count(*) FROM openviking_v2_receipts WHERE session_id = ?`, sid).Scan(&rc); err != nil || rc != N {
 		t.Fatalf("receipts after restart reconciliation = %d (err=%v), want %d", rc, err, N)
 	}
 
-	// Cross-restart receipt dedup through public AfterTurn.
 	botID := "bot-restart"
 	threadID := "thr-restart-" + ovRandHex(3)
 	sid2 := paths.SessionID(botID, threadID)
 	cl.trackSession(sid2)
 
-	// Fresh db file for clean last_message_id check on second service pair.
 	db3Path := t.TempDir() + "/ov-restart2.db"
 	dbA := ovOpenTestDB(t, db3Path)
 	sA, err := buildOVService(dbA, rawURL, key, nil, &atomic.Int32{}, &atomic.Int32{}, ovServiceOpts{})
@@ -593,7 +594,6 @@ func TestOVAfterTurnHealthAndStatsExtractionField(t *testing.T) {
 		t.Fatalf("stats.extraction.model empty: %s", raw)
 	}
 
-	// Restore healthy OV settings: next successful append clears extraction health and notifies Failing(nil).
 	settings := ovBaseSettings(rawURL, key)
 	if err := ovWriteSettings(db, settings); err != nil {
 		t.Fatal(err)

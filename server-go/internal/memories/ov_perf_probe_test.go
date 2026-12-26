@@ -2,9 +2,12 @@ package memories
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,7 +39,6 @@ func TestPerfOVRecallProbe(t *testing.T) {
 	s, _, _, embedCalls, _ := ovNewTestService(t, rawURL, key, nil, ovServiceOpts{})
 	noopProgress := func(string, string, []Memory, ...any) {}
 
-	// Warmup: 5 calls, client Identity cached on first call.
 	for i := 0; i < 5; i++ {
 		res, err := s.retrieve(ctx, retrieveRequest{Message: "espresso alpine hiking " + tok, ThreadID: "perf-thread"}, noopProgress)
 		if err != nil || len(res.used) == 0 {
@@ -67,9 +69,69 @@ func TestPerfOVRecallProbe(t *testing.T) {
 	p95 := sorted[int(math.Ceil(0.95*N))-1]
 	minV, maxV := sorted[0], sorted[N-1]
 
-	t.Logf("OV recall perf summary: N=%d warmup=5 errors=%d median_ms=%.3f p95_ms=%.3f min_ms=%.3f max_ms=%.3f threshold_median_ms<=300 embed_calls=%d",
+	t.Logf("OV recall perf summary: N=%d warmup=5 errors=%d median_ms=%.3f p95_ms=%.3f min_ms=%.3f max_ms=%.3f threshold_median_ms<=300 recall_timeout_ms=3000 embed_calls=%d",
 		N, errorsCount, median, p95, minV, maxV, embedCalls.Load())
 	if median > 300 {
 		t.Fatalf("OV recall median %.3f ms exceeds 300 ms budget", median)
+	}
+	if maxV > 3000 {
+		t.Fatalf("OV recall max %.3f ms exceeds recallTimeoutMs budget 3000 ms", maxV)
+	}
+}
+
+func TestPerfU1HungSweepProbe(t *testing.T) {
+	if os.Getenv("OV_PERF_PROBE") != "1" {
+		t.Skip("set OV_PERF_PROBE=1 to run hung-sweep recall probe")
+	}
+	c, rawURL, key, paths := liveOVTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	tok := "hungsweepperf" + ovRandHex(4)
+	uri := paths.ExplicitDirURI() + "hung-sweep-" + ovRandHex(4) + ".md"
+	if _, err := c.WriteFile(ctx, uri, "Hung sweep recall budget proof "+tok+" hungSweepMarkerOK\n", "replace", []string{"source=alma"}, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.DeleteFile(context.Background(), uri, false) })
+
+	proxy := newOVForwardProxy(t, rawURL, func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/search/search" {
+			var m map[string]any
+			_ = json.Unmarshal(body, &m)
+			if m["mode"] == "list" {
+				targets, _ := m["target_uri"].([]any)
+				if len(targets) == 0 {
+					time.Sleep(1500 * time.Millisecond)
+					ovWriteBlock502(w, "HUNG_SWEEP_PROBE")
+					return true
+				}
+				isRoot := false
+				for _, tu := range targets {
+					if s, ok := tu.(string); ok && s == paths.MemoriesRootURI() {
+						isRoot = true
+					}
+				}
+				if isRoot {
+					time.Sleep(1500 * time.Millisecond)
+					ovWriteBlock502(w, "HUNG_SWEEP_PROBE")
+					return true
+				}
+			}
+		}
+		return false
+	})
+	s, _, _, _, _ := ovNewTestService(t, proxy.srv.URL, key, func(m map[string]any) {
+		m["openviking"].(map[string]any)["recallTimeoutMs"] = float64(400)
+	}, ovServiceOpts{})
+
+	start := time.Now()
+	res, err := s.retrieve(ctx, retrieveRequest{Message: "hung sweep recall " + tok, ThreadID: "perf-hung-sweep"}, func(string, string, []Memory, ...any) {})
+	elapsed := float64(time.Since(start).Nanoseconds()) / 1e6
+	if err != nil || !strings.Contains(res.context, "hungSweepMarkerOK") {
+		t.Fatalf("recall under hung sweep failed to return private memory: err=%v context=%q", err, res.context)
+	}
+	t.Logf("hung sweep recall probe: recallTimeoutMs=400 elapsed_ms=%.3f threshold_ms<1000 memory_returned=true", elapsed)
+	if elapsed >= 1000 {
+		t.Fatalf("recall took %.3f ms under hung sweep with recallTimeoutMs=400, want <1000 ms", elapsed)
 	}
 }

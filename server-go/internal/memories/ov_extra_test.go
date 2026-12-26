@@ -108,7 +108,6 @@ func TestOVAfterTurnThroughAfterturnServiceNeverWakesNode(t *testing.T) {
 		t.Fatalf("OV session total via afterturn = %d, want 2", tot)
 	}
 
-	// Failing OV append returns nil patch and nil error: afterturn must neither write nor wake Node.
 	closedURL := ovClosedLocalURL(t)
 	sFail, _, _, _, _ := ovNewTestService(t, closedURL, key, nil, ovServiceOpts{})
 	wroteBefore := writeCount.Load()
@@ -128,8 +127,18 @@ func TestOVAfterTurnThroughAfterturnServiceNeverWakesNode(t *testing.T) {
 			})
 		},
 	}
+	doneFail := make(chan struct{})
+	origMemFail := atsFail.Memory
+	atsFail.Memory = func(ctx context.Context, tid string, at *nodebridge.TurnAfterTurn) (*jsonx.Object, error) {
+		defer close(doneFail)
+		return origMemFail(ctx, tid, at)
+	}
 	atsFail.Run("thr-fail-at", at, []string{afterturn.StepMemory})
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-doneFail:
+	case <-time.After(15 * time.Second):
+		t.Fatal("afterturn failing OV memory step did not return in time")
+	}
 	if writeCount.Load() != wroteBefore {
 		t.Fatalf("failed OV append caused afterturn to write metadata patch (%d -> %d)", wroteBefore, writeCount.Load())
 	}
@@ -160,7 +169,6 @@ func TestOVUpdateVersionConflictRetryAndReadbackRecovery(t *testing.T) {
 	}
 	cl.trackFile(uri)
 
-	// Only the first write gets the injected 409.
 	once := false
 	fp.setHook(func(_ int, method, path string, _ []byte) string {
 		if method == http.MethodPost && path == "/api/v1/content/write" && !once {

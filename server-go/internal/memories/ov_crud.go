@@ -2,6 +2,7 @@ package memories
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net/http"
@@ -17,7 +18,10 @@ import (
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
-const ovClearRefusedMsg = "Clearing memories is disabled when memory.source is openviking"
+const (
+	ovClearRefusedMsg   = "Clearing memories is disabled when memory.source is openviking"
+	ovRestoreRefusedMsg = "Archive restore is disabled when memory.source is openviking"
+)
 
 func (s *Service) listDispatch(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	if s.ovActive() {
@@ -33,17 +37,32 @@ func (s *Service) statsDispatch(w http.ResponseWriter, r *http.Request, body []b
 	return s.stats(w, r, body, over)
 }
 
+func (s *Service) getDispatch(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+	if s.ovActive() {
+		return s.ovGet(w, r, body, over)
+	}
+	return s.get(w, r, body, over)
+}
+
+func ovSourceFromTags(tags []string) string {
+	switch ovTagValue(tags, "source") {
+	case "alma", "manual":
+		return "manual"
+	case "auto":
+		return "auto"
+	case "chat":
+		return "chat"
+	default:
+		return "unknown"
+	}
+}
+
 func ovMemoryRow(uri, content string, tags []string, ts int64, score *float64) *jsonx.Object {
 	row := jsonx.NewObject()
 	row.Set("id", memscope.EncodeMemoryID(uri))
 	row.Set("content", content)
 	meta := jsonx.NewObject()
-	src := "manual"
-	switch s := ovTagValue(tags, "source"); s {
-	case "auto", "chat", "manual":
-		src = s
-	}
-	meta.Set("source", src)
+	meta.Set("source", ovSourceFromTags(tags))
 	tagAny := make([]any, 0, len(tags))
 	for _, t := range tags {
 		tagAny = append(tagAny, t)
@@ -153,6 +172,24 @@ func (s *Service) ovList(w http.ResponseWriter, r *http.Request, _ []byte, _ boo
 	return nil
 }
 
+func ovResolveProjectTagValue(db *sql.DB, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || db == nil {
+		return ""
+	}
+	if wp, err := workspaceProject(db, raw); err == nil && wp.id != "" {
+		return wp.id
+	}
+	var idStr string
+	if err := db.QueryRow(`SELECT id FROM workspaces WHERE LOWER(name) = LOWER(?) LIMIT 1`, raw).Scan(&idStr); err == nil && idStr != "" {
+		if wp, err := workspaceProject(db, idStr); err == nil && wp.id != "" {
+			return wp.id
+		}
+		return idStr
+	}
+	return raw
+}
+
 func (s *Service) ovSearch(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 	defer cancel()
@@ -170,7 +207,7 @@ func (s *Service) ovSearch(w http.ResponseWriter, r *http.Request, body []byte, 
 	if n, ok := numericInt(in.Val("limit")); ok && n > 0 {
 		limit = n
 	}
-	fetchLimit := max(limit*2, 50)
+	fetchLimit := max(limit*4, 100)
 	var tags []string
 	if arr, ok := in.Val("tags").([]any); ok {
 		for _, v := range arr {
@@ -178,6 +215,19 @@ func (s *Service) ovSearch(w http.ResponseWriter, r *http.Request, body []byte, 
 				tags = append(tags, s)
 			}
 		}
+	}
+	botScoped := false
+	botID := ""
+	if bVal, isStr := in.Val("botId").(string); isStr && strings.TrimSpace(bVal) != "" {
+		botScoped = true
+		botID = strings.TrimSpace(bVal)
+		if botID == "alma" {
+			botID = ""
+		}
+	}
+	projectTag := ""
+	if pVal, isStr := in.Val("projectId").(string); isStr && strings.TrimSpace(pVal) != "" {
+		projectTag = ovResolveProjectTagValue(s.ovRawDB(), pVal)
 	}
 
 	b, err := s.ovBackendFor(ctx, s.ovRawDB())
@@ -208,7 +258,13 @@ func (s *Service) ovSearch(w http.ResponseWriter, r *http.Request, body []byte, 
 		if len(rows) >= limit {
 			break
 		}
-		if !strings.HasPrefix(e.URI, rootPrefix) || isExpiredTemporaryEntry(e.Tags, now) {
+		if !strings.HasPrefix(e.URI, rootPrefix) || !strings.HasSuffix(e.URI, ".md") || isExpiredTemporaryEntry(e.Tags, now) {
+			continue
+		}
+		if !ovEntryMatchesBot(e.Tags, botID, botScoped) {
+			continue
+		}
+		if projectTag != "" && ovTagValue(e.Tags, "project") != projectTag {
 			continue
 		}
 		score := e.Score
@@ -243,7 +299,8 @@ func (s *Service) ovCreate(w http.ResponseWriter, r *http.Request, body []byte, 
 		return nil
 	}
 
-	b, err := s.ovBackendFor(ctx, s.ovRawDB())
+	db := s.ovRawDB()
+	b, err := s.ovBackendFor(ctx, db)
 	if err != nil {
 		log.Printf("[Memory] OpenViking create unavailable: %v", err)
 		httpx.Error(w, r, 502, "OpenViking memory backend unavailable")
@@ -262,6 +319,15 @@ func (s *Service) ovCreate(w http.ResponseWriter, r *http.Request, body []byte, 
 	}
 	if botID != "" && botID != "alma" {
 		tags = append(tags, "bot="+botID)
+	}
+	projectID := ""
+	if threadID != "" {
+		if p, perr := threadProject(db, threadID); perr == nil {
+			projectID = p.id
+		}
+	}
+	if projectID != "" {
+		tags = append(tags, "project="+projectID)
 	}
 	dur := ""
 	if meta != nil {
@@ -300,6 +366,53 @@ func (s *Service) ovCreate(w http.ResponseWriter, r *http.Request, body []byte, 
 	return nil
 }
 
+func (s *Service) ovGet(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	idParam := router.Param(r, "id")
+	if strings.EqualFold(idParam, "status") || strings.EqualFold(idParam, "rebuild-progress") {
+		return httpx.ErrDefer
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+	defer cancel()
+	b, err := s.ovBackendFor(ctx, s.ovRawDB())
+	if err != nil {
+		httpx.Error(w, r, 502, "OpenViking memory backend unavailable")
+		return nil
+	}
+	uri, err := b.paths.DecodeAllowedMemoryID(idParam)
+	if err != nil {
+		httpx.Error(w, r, 404, "Memory not found")
+		return nil
+	}
+	st, found, err := b.client.StatFile(ctx, uri)
+	if err != nil {
+		httpx.Error(w, r, 500, "Failed to stat memory")
+		return nil
+	}
+	if !found || st.IsDir {
+		httpx.Error(w, r, 404, "Memory not found")
+		return nil
+	}
+	fc, found, rerr := b.client.ReadFile(ctx, uri)
+	if rerr != nil {
+		httpx.Error(w, r, 500, "Failed to read memory")
+		return nil
+	}
+	if !found {
+		httpx.Error(w, r, 404, "Memory not found")
+		return nil
+	}
+	tags, tagErr := ovFetchSingleFileTags(ctx, b.client, uri)
+	if tagErr != nil {
+		log.Printf("[Memory] OpenViking get tag lookup failed: %v", tagErr)
+	}
+	if isExpiredTemporaryEntry(tags, time.Now()) {
+		httpx.Error(w, r, 404, "Memory not found")
+		return nil
+	}
+	httpx.JSON(w, r, 200, ovMemoryRow(uri, fc.Content, tags, fc.TimestampVersion, nil))
+	return nil
+}
+
 func (s *Service) ovUpdate(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 25*time.Second)
 	defer cancel()
@@ -314,6 +427,9 @@ func (s *Service) ovUpdate(w http.ResponseWriter, r *http.Request, body []byte, 
 		httpx.Error(w, r, 400, "Invalid memory id")
 		return nil
 	}
+	unlockURI := s.lockOVURI(b.scopeKey + "\n" + uri)
+	defer unlockURI()
+
 	st, found, err := b.client.StatFile(ctx, uri)
 	if err != nil {
 		httpx.Error(w, r, 500, "Failed to stat memory")
@@ -369,6 +485,7 @@ func (s *Service) ovUpdate(w http.ResponseWriter, r *http.Request, body []byte, 
 	if c, ok := cv.(string); ok && jsonx.TrimJS(c) != "" {
 		newContent := jsonx.TrimJS(c)
 		done := false
+		writeAcked := false
 		for attempt := 0; attempt < 3 && !done; attempt++ {
 			fresh, okFresh, err := b.client.ReadFile(ctx, uri)
 			if err != nil || !okFresh {
@@ -382,10 +499,8 @@ func (s *Service) ovUpdate(w http.ResponseWriter, r *http.Request, body []byte, 
 			}
 			var rbErr *openviking.WriteReadbackError
 			if errors.As(werr, &rbErr) {
-				if rfc, okRB, rerr2 := b.client.ReadFile(ctx, uri); rerr2 == nil && okRB {
-					curContent, curTS, done = rfc.Content, rfc.TimestampVersion, true
-				}
-				continue
+				writeAcked = true
+				break
 			}
 			var vcErr *openviking.VersionConflictError
 			if errors.As(werr, &vcErr) {
@@ -395,7 +510,14 @@ func (s *Service) ovUpdate(w http.ResponseWriter, r *http.Request, body []byte, 
 			httpx.Error(w, r, 500, "Failed to update memory")
 			return nil
 		}
-		if !done {
+		if writeAcked {
+			if rfc, okRB, rerr := b.client.ReadFile(ctx, uri); rerr == nil && okRB {
+				curContent, curTS = rfc.Content, rfc.TimestampVersion
+			} else {
+				httpx.Error(w, r, 503, "Memory write acknowledged but readback failed")
+				return nil
+			}
+		} else if !done {
 			httpx.Error(w, r, 409, "Memory update conflicted, please retry")
 			return nil
 		}
@@ -483,7 +605,6 @@ func (s *Service) ovClear(w http.ResponseWriter, r *http.Request, _ []byte, _ bo
 func (s *Service) ovStats(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 	defer cancel()
-	s.maybeSweepOVTemporary()
 
 	var total int
 	bySource := jsonx.NewObject()
@@ -497,11 +618,7 @@ func (s *Service) ovStats(w http.ResponseWriter, r *http.Request, _ []byte, _ bo
 		entries = ovUnexpiredEntries(entries, time.Now())
 		total = len(entries)
 		for _, e := range entries {
-			src := "manual"
-			switch s := ovTagValue(e.Tags, "source"); s {
-			case "auto", "chat", "manual":
-				src = s
-			}
+			src := ovSourceFromTags(e.Tags)
 			n, _ := bySource.Val(src).(float64)
 			bySource.Set(src, n+1)
 		}

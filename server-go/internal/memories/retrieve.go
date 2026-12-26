@@ -151,6 +151,25 @@ func memSetting(db *sql.DB, key string, def any) any {
 // retrieve runs retrieveMemoriesForContext; errDefer leaves it to Node.
 func (s *Service) retrieve(ctx context.Context, req retrieveRequest, progress func(stage, message string, used []Memory, note ...any)) (retrieval, error) {
 	none := retrieval{used: []Memory{}}
+	if s.ovActive() {
+		db := s.ovRawDB()
+		if db == nil {
+			return none, nil
+		}
+		var inc any
+		err := db.QueryRowContext(ctx, `SELECT is_incognito FROM chat_threads WHERE id=?`, req.ThreadID).Scan(&inc)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return none, nil
+		}
+		if n, ok := inc.(int64); ok && n != 0 {
+			log.Printf("[Memory] Skipping memory retrieval - thread %s is in incognito mode", req.ThreadID)
+			return none, nil
+		}
+		if !jsonx.Truthy(memSetting(db, "enabled", true)) || !jsonx.Truthy(memSetting(db, "autoRetrieve", true)) {
+			return none, nil
+		}
+		return s.retrieveOpenViking(ctx, db, req, progress)
+	}
 	if s.Rewrite == nil {
 		return none, errDefer
 	}

@@ -63,7 +63,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 	tok := "ovcrud" + ovRandHex(5)
 	fact := "User keeps a vintage Leica M6 camera tagged " + tok
 
-	// Create.
 	st, raw, created := ovDoHTTP(t, srv, http.MethodPost, "/api/memories", map[string]any{
 		"content":  fact,
 		"threadId": "thread-crud-bot",
@@ -104,7 +103,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		}
 	}
 
-	// Immediate semantic search via vectors_only.
 	st, raw, sr := ovDoHTTP(t, srv, http.MethodPost, "/api/memories/search", map[string]any{"query": tok + " Leica camera", "limit": 10})
 	if st != http.StatusOK || sr == nil {
 		t.Fatalf("POST /api/memories/search status = %d, want 200 body=%s", st, raw)
@@ -130,7 +128,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("OV create/search invoked local Embed %d times", embedCalls.Load())
 	}
 
-	// List shapes and filters.
 	st, raw, _ = ovDoHTTP(t, srv, http.MethodGet, "/api/memories", nil)
 	if st != http.StatusOK {
 		t.Fatalf("GET /api/memories status = %d body=%s", st, raw)
@@ -162,7 +159,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("from=chat list missing created memory: %s", raw)
 	}
 
-	// 14 fillers plus the initial memory give 15 non-expired items from this test.
 	for i := 0; i < 14; i++ {
 		st, raw, _ = ovDoHTTP(t, srv, http.MethodPost, "/api/memories", map[string]any{
 			"content":  "Pagination filler note " + tok + " index " + strings.Repeat("x", i%3) + " num " + itoa(i),
@@ -215,7 +211,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("paginated total = %v, want %d (non-expired OV count)", totalObj.Total, len(allPageIDs))
 	}
 
-	// Update content and durability, tags preserved on content-only PUT.
 	st, _, _ = ovDoHTTP(t, srv, http.MethodPut, "/api/memories/"+url.PathEscape(id), map[string]any{"metadata": map[string]any{"durability": "temporary"}})
 	if st != http.StatusOK {
 		t.Fatalf("PUT durability temporary status = %d", st)
@@ -253,7 +248,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("PUT invoked local Embed %d times", embedCalls.Load())
 	}
 
-	// Security: forged IDs outside memories/, non-ov IDs, missing files, directories.
 	resourceCanaryDir := cl.trackFile("viking://user/" + paths.UserID + "/resources/alma-u1-canary-" + ovRandHex(3))
 	resourceCanary := cl.trackFile(resourceCanaryDir + "/keep.md")
 	if _, err := c.WriteFile(ctx, resourceCanary, "canary resource must never be deleted", "replace", nil, true, nil); err != nil {
@@ -308,7 +302,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatal("child file deleted via directory ID")
 	}
 
-	// Clear routes must refuse with HTTP 400 and never touch OV or local rows.
 	for _, clearReq := range [][2]any{
 		{http.MethodDelete, "/api/memories"},
 		{http.MethodDelete, "/api/memories?threadId=thread-crud-bot"},
@@ -328,7 +321,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("local sqlite rows touched by OV clear/list: count=%d err=%v", localRows, err)
 	}
 
-	// Stats shape.
 	st, raw, stats := ovDoHTTP(t, srv, http.MethodGet, "/api/memories/stats", nil)
 	if st != http.StatusOK || stats == nil {
 		t.Fatalf("stats status = %d body=%s", st, raw)
@@ -347,7 +339,6 @@ func TestOVCRUDRoutesRealOV(t *testing.T) {
 		t.Fatalf("stats.byThread missing or not object: %s", raw)
 	}
 
-	// Delete valid ID and verify OV vector/file deletion and 404 on repeat.
 	st, raw, _ = ovDoHTTP(t, srv, http.MethodDelete, "/api/memories/"+url.PathEscape(id), nil)
 	if st != http.StatusNoContent || len(raw) != 0 {
 		t.Fatalf("DELETE valid id status = %d body=%s, want 204 empty", st, raw)

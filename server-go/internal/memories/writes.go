@@ -57,9 +57,6 @@ func (s *Service) registerWrites(r *router.Registry) {
 	r.Handle(http.MethodDelete, "/api/memories/:id", Group, false, s.deleteOne)
 	r.Handle(http.MethodDelete, "/api/memories", Group, false, s.clear)
 	r.Handle(http.MethodPost, "/api/memories/clear", Group, true, s.clearFrom)
-	// Literal route re-registration overwrites the entries set by Register above.
-	r.Handle(http.MethodGet, "/api/memories", Group, false, s.listDispatch)
-	r.Handle(http.MethodGet, "/api/memories/stats", Group, false, s.statsDispatch)
 }
 
 // writeDB is db() plus the embedder; without it every write is Node's.
@@ -555,6 +552,10 @@ const restoreNoProviderMsg = "No embedding provider configured. Restore needs to
 // restore ports restoreMemoryArchiveEntry (and restoreFromArchive). With no
 // embedding model an entry that is there comes back without a vector.
 func (s *Service) restore(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		httpx.Error(w, r, 400, ovRestoreRefusedMsg)
+		return nil
+	}
 	ctx := context.WithoutCancel(r.Context())
 	id := router.Param(r, "id")
 	db, err := s.writeDB(ctx)

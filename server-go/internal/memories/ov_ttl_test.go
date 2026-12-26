@@ -98,8 +98,6 @@ func TestOVTemporaryTTLFilterAndSweepRealOV(t *testing.T) {
 		t.Fatalf("TTL recall called local Embed %d times", embedCalls.Load())
 	}
 
-	// Write a fresh expired file after recall (which may itself trigger the hourly sweep)
-	// so the direct sweep assertion is independent of hourly sweep timing.
 	expSweepURI := cl.trackFile(paths.ExplicitDirURI() + "ttl-exp-direct-" + ovRandHex(4) + ".md")
 	if _, err := c.WriteFile(ctx, expSweepURI, "Direct sweep expired temp note "+tok+" directMarker", "replace", []string{"durability=temporary", "expires_at=" + past}, true, nil); err != nil {
 		t.Fatalf("write direct sweep expired file: %v", err)
