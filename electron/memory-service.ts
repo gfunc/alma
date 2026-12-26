@@ -414,6 +414,9 @@ export class MemoryService {
 
     // Rebuild all embeddings with a new model (parallel processing)
     async rebuildEmbeddings(provider: EmbeddingProvider, onProgress?: (progress: RebuildProgress) => void): Promise<{ success: boolean; error?: string }> {
+        if (this.openVikingSourceActive()) {
+            return { success: false, error: 'Embedding rebuild is not supported when memory.source is openviking' };
+        }
         if (!this.db || !this.sqlite) {
             return { success: false, error: 'MemoryService not initialized' };
         }
@@ -1158,6 +1161,9 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
     // Restore an archived memory back to the live store. Caller must supply
     // a freshly generated embedding because we don't archive the vector blob.
     async restoreFromArchive(archiveId: string, embedding: number[]): Promise<Memory | undefined> {
+        if (this.openVikingSourceActive()) {
+            throw new Error('Archive restore is disabled when memory.source is openviking');
+        }
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
