@@ -11,6 +11,8 @@ import { buildRemoteShellArgs } from '../remote/remoteHostService';
 import { notifyBackgroundTaskComplete } from '../services/backgroundTaskResume';
 import { secretsService } from '../services/secretsService';
 import { bindRunningCli, runningCliWrappers } from './runningCli';
+import { resolveSandboxConfig, wrapShellWithSandbox, type SandboxConfig } from './sandboxWrap';
+import { databaseService } from '../database-sqlite';
 import { registerForegroundPromoter } from './foregroundTaskPromotion';
 
 let runningCliDirectory: string | null | undefined;
@@ -291,10 +293,56 @@ export function probeLoginProfile(timeoutMs = 8_000): Promise<boolean> {
  * is still a LOCAL process, so every downstream mechanism (streaming, kill
  * trees, timeouts, background promotion) works identically for both.
  */
-function buildShellSpawn(
-    command: string,
-    extraEnv?: Record<string, string>
-): { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; label: string } {
+export interface ShellSpawnPlan {
+    file: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    label: string;
+    /** Set by buildShellSpawn alone, when it wrapped this plan in the sandbox. */
+    sandboxed?: boolean;
+}
+
+/** One setting of the settings JSON; unset when the store cannot give it. */
+function sandboxSetting(section: string, key: string): unknown {
+    try {
+        const data = databaseService.getSettings()?.settingsData;
+        return data ? JSON.parse(data)?.[section]?.[key] : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** The sandbox for local tool shells: the settings under `sandbox` and the ALMA_SANDBOX_* variables. Throws when it is on and cannot be read. */
+function shellSandboxConfig(): SandboxConfig {
+    return resolveSandboxConfig(sandboxSetting, process.env);
+}
+
+/**
+ * Runs the plan's shell inside the sandbox when the sandbox is on (spec
+ * 4.10). Off, the plan is returned as it is. On and unable to wrap, this
+ * throws: the caller gets no bare shell to run.
+ */
+function wrapShellInSandbox(plan: ShellSpawnPlan): ShellSpawnPlan {
+    const cfg = shellSandboxConfig();
+    if (cfg.mode !== 'bwrap') return plan;
+    const wrapped = wrapShellWithSandbox(cfg, { shell: plan.file, shellArgs: plan.args, cwd: plan.cwd, scratchDir: almaScratchDir() });
+    return { ...plan, file: wrapped.file, args: wrapped.args, sandboxed: true };
+}
+
+/**
+ * Whether buildShellSpawn runs this command in the sandbox. It is the wrap
+ * the spawn itself makes, so a command is excused from the approval gate
+ * only when it will really run wrapped, never because of a variable or an
+ * input the command or its caller could set. Throws as the spawn would when
+ * the sandbox is on and cannot wrap. A remote workspace's command runs on
+ * its host: false.
+ */
+export function bashCommandIsSandboxed(command: string): boolean {
+    return buildShellSpawn(command).sandboxed === true;
+}
+
+function buildShellSpawn(command: string, extraEnv?: Record<string, string>): ShellSpawnPlan {
     const hostId = getWorkspaceHostId();
     if (hostId) {
         const remote = buildRemoteShellArgs(hostId, getWorkspaceRoot(), command);
@@ -307,7 +355,7 @@ function buildShellSpawn(
     // once probeLoginProfile has seen that, run without it (PATH comes from
     // getEnhancedEnv either way).
     const shellArgs = loginProfileHung ? shellInfo.args.filter(a => a !== '-l') : shellInfo.args;
-    return {
+    return wrapShellInSandbox({
         file: shellInfo.path,
         args: [...shellArgs, bindRunningCli(command, getRunningCliDirectory(), shellInfo.type)],
         cwd: resolveSpawnCwd(),
@@ -324,7 +372,7 @@ function buildShellSpawn(
             DEBIAN_FRONTEND: 'noninteractive',
         },
         label: `${shellInfo.path} (type: ${shellInfo.type})`,
-    };
+    });
 }
 
 /**
@@ -424,7 +472,11 @@ async function goShellCall<T>(body: Record<string, unknown>, timeoutMs: number, 
 /** waitForShellSnapshot for a shell Go started; undefined when Go has none by that id. */
 export async function readGoShell(id: string, timeoutMs: number, abortSignal?: AbortSignal): Promise<BackgroundShellSnapshot | undefined> {
     abortSignal?.throwIfAborted();
-    const res = await goShellCall<{ found?: boolean; shell?: BackgroundShellSnapshot }>({ op: 'output', id, waitMs: timeoutMs }, timeoutMs + 10_000, abortSignal);
+    const res = await goShellCall<{ found?: boolean; shell?: BackgroundShellSnapshot }>(
+        { op: 'output', id, waitMs: timeoutMs },
+        timeoutMs + 10_000,
+        abortSignal
+    );
     return res?.found && res.shell ? res.shell : undefined;
 }
 
