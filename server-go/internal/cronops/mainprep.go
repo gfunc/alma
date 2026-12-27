@@ -151,7 +151,7 @@ func deliveryPlatform(payload *jsonx.Object) (string, bool) {
 	if !has || p == "telegram" {
 		return "telegram", true
 	}
-	if p == "discord" || p == "weixin" || p == "dingtalk" || p == "wecom" { // dingtalk and wecom: Go's alone
+	if p == "discord" || p == "weixin" || p == "dingtalk" || p == "wecom" {
 		return p.(string), true
 	}
 	return "", false

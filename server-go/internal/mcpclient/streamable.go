@@ -132,8 +132,9 @@ func (t *streamableTransport) send(ctx context.Context, msg *jsonx.Object) error
 			t.mu.Unlock()
 			return t.send(ctx, msg)
 		}
-		body := readText(resp)
-		return &streamableError{msg: "Error POSTing to endpoint: " + body, rpc: rpcErrorIn(body)}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		body := strings.ToValidUTF8(string(b), "�")
+		return &streamableError{msg: non2xxPostError("Error POSTing to endpoint", resp.StatusCode, body, t.headers0(), t.name), rpc: rpcErrorIn(body)}
 	}
 	t.mu.Lock()
 	t.completedAuth = false

@@ -420,14 +420,25 @@ func (b *Bot) profileDB() *sql.DB {
 	return nil
 }
 
-func tgProfileScope(chatID string) memscope.Scope {
+func tgScopeBotID(chatID string) string {
 	if PeopleScopeBotIDForChat != nil && chatID != "" {
 		bid := strings.TrimSpace(PeopleScopeBotIDForChat("telegram", chatID))
 		if bid != "" && bid != "alma" {
-			return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
+			return bid
 		}
 	}
+	return ""
+}
+
+func tgProfileScope(chatID string) memscope.Scope {
+	if bid := tgScopeBotID(chatID); bid != "" {
+		return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
+	}
 	return memscope.Scope{Kind: memscope.ScopeDefault}
+}
+
+func tgPeopleDirForChat(home, chatID string) string {
+	return persona.PeopleMirrorDir(home, tgScopeBotID(chatID))
 }
 
 func (b *Bot) tgProfileOVStore(ctx context.Context, db *sql.DB) (*persona.ArchiveStore, string, error) {
@@ -449,13 +460,18 @@ func (b *Bot) ensureUserProfile(userID int64, displayName, username string) {
 
 func (b *Bot) ensureUserProfileForChat(chatID string, userID int64, displayName, username string) {
 	dir := peopleDir()
+	db := b.profileDB()
+	ovActive := persona.MemorySourceFromDB(db) == "openviking"
+	if ovActive {
+		home, _ := os.UserHomeDir()
+		dir = tgPeopleDirForChat(home, chatID)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
 	slug := profileSlug(or2(username, displayName))
 	p := findProfile(dir, slug, slug+".md", jsLower(displayName)+".md")
-	db := b.profileDB()
-	if persona.MemorySourceFromDB(db) == "openviking" {
+	if ovActive {
 		b.ensureUserProfileOV(db, chatID, dir, slug, p, userID, displayName, username)
 		return
 	}
@@ -534,13 +550,6 @@ func tgProfileMerge(cur string, found bool, dir, slug string, userID int64, disp
 }
 
 func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userID int64, displayName, username string) {
-	// Read-only local mirror fast path skips no-op writes when mirror already complete.
-	if existing, err := os.ReadFile(p); err == nil {
-		s := string(existing)
-		if strings.Contains(s, "telegram_id:") && (username == "" || strings.Contains(s, "username:")) {
-			return
-		}
-	}
 	baseCtx := b.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -558,7 +567,6 @@ func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userI
 		return tgProfileMerge(cur, found, dir, slug, userID, displayName, username)
 	})
 	if err != nil {
-		// Log only: OV failure never blocks reply and never writes local .md bypass.
 		b.logf("OV profile write skipped for %s: %v", slug, err)
 		return
 	}

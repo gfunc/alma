@@ -166,6 +166,65 @@ func readText(resp *http.Response) string {
 	return strings.ToValidUTF8(strings.TrimPrefix(string(b), "\uFEFF"), "�")
 }
 
+func mcpRedirectHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	cp := *base
+	prev := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if prev != nil {
+			if err := prev(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		from := via[0].URL
+		cross := false
+		for _, r := range append(via[1:], req) {
+			if from.Scheme != r.URL.Scheme || !strings.EqualFold(from.Host, r.URL.Host) {
+				cross = true
+			}
+			from = r.URL
+		}
+		if cross {
+			req.Header.Del("X-API-Key")
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &cp
+}
+
+func non2xxPostError(prefix string, statusCode int, body string, headers *jsonx.Object, serverName string) string {
+	base := prefix + " (HTTP " + strconv.Itoa(statusCode) + ")"
+	if serverName == "openviking" {
+		return base
+	}
+	s := body
+	if headers != nil {
+		for _, k := range headers.Keys() {
+			v := strings.TrimSpace(jsonx.ToString(headers.Val(k)))
+			if len(v) >= 3 {
+				s = strings.ReplaceAll(s, v, "[redacted]")
+				if tok := strings.TrimSpace(strings.TrimPrefix(v, "Bearer ")); tok != v && len(tok) >= 3 {
+					s = strings.ReplaceAll(s, tok, "[redacted]")
+				}
+			}
+		}
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > 200 {
+		s = string(r[:200])
+	}
+	if s == "" {
+		return base
+	}
+	return base + ": " + s
+}
+
 var (
 	wwwResourceMetadata = lazyre.New(`resource_metadata=(?:"([^"]+)"|([^\s,]+))`)
 	wwwScope            = lazyre.New(`scope=(?:"([^"]+)"|([^\s,]+))`)

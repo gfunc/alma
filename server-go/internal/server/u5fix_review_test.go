@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,6 +241,9 @@ func TestU5FixMCPMergeExplicitURLAndCleanRemoteEntry(t *testing.T) {
 
 func TestU5FixWecomTranscribeEmptyChildErrors(t *testing.T) {
 	s := u5NewBareServer(t, t.TempDir(), t.TempDir())
+	if s.MCP != nil {
+		s.MCP.Publish = nil
+	}
 	s.Child = nodechild.New(nodechild.Config{Lazy: true})
 	audio := filepath.Join(t.TempDir(), "voice.ogg")
 	if err := os.WriteFile(audio, []byte("fake-ogg-bytes"), 0o600); err != nil {
@@ -249,5 +254,78 @@ func TestU5FixWecomTranscribeEmptyChildErrors(t *testing.T) {
 	txt, err := s.wecomTranscribe(ctx, audio)
 	if err == nil || txt != "" {
 		t.Fatalf("empty child address with unreachable wake must return error not silent empty transcript, got text=%q err=%v", txt, err)
+	}
+}
+
+func TestU5FixWecomTranscribeDecodeSkipCloudAndWakeSeams(t *testing.T) {
+	s := u5NewBareServer(t, t.TempDir(), t.TempDir())
+	if s.MCP != nil {
+		s.MCP.Publish = nil
+	}
+
+	var bodies []map[string]any
+	responses := []struct {
+		status int
+		body   string
+	}{
+		{200, "not json at all"},
+		{200, `{"text":"  ok words  "}`},
+		{502, `{"error":"whisper local down"}`},
+	}
+	idx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		bodies = append(bodies, m)
+		if idx >= len(responses) {
+			w.WriteHeader(500)
+			return
+		}
+		r0 := responses[idx]
+		idx++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(r0.status)
+		_, _ = io.WriteString(w, r0.body)
+	}))
+	defer srv.Close()
+	stubAddr := strings.TrimPrefix(srv.URL, "http://")
+
+	audio := filepath.Join(t.TempDir(), "v.ogg")
+	if err := os.WriteFile(audio, []byte("ogg"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := ""
+	s.wecomTranscribeAddr = func() string { return addr }
+	wakeCalls := 0
+	s.wecomTranscribeNeed = func(ctx context.Context) error {
+		wakeCalls++
+		addr = stubAddr
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	txt, err := s.wecomTranscribe(ctx, audio)
+	if err == nil || txt != "" {
+		t.Fatalf("HTTP 200 non-JSON body must return decode error, got text=%q err=%v", txt, err)
+	}
+	if wakeCalls != 1 || len(bodies) != 1 || bodies[0]["skipCloud"] != true || bodies[0]["path"] != audio {
+		t.Fatalf("wake/skipCloud contract failed: wakeCalls=%d bodies=%v", wakeCalls, bodies)
+	}
+
+	txt, err = s.wecomTranscribe(ctx, audio)
+	if err != nil || txt != "ok words" {
+		t.Fatalf("valid JSON 200 = (%q, %v), want (ok words, nil)", txt, err)
+	}
+	if wakeCalls != 1 {
+		t.Errorf("wake called %d times when child already reachable, want still 1", wakeCalls)
+	}
+
+	_, err = s.wecomTranscribe(ctx, audio)
+	if err == nil || !strings.Contains(err.Error(), "whisper local down") {
+		t.Fatalf("HTTP 502 error = %v, want upstream error message", err)
 	}
 }

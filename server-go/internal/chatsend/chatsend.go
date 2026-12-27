@@ -170,8 +170,8 @@ func body(r *http.Request, raw []byte, over bool) (*jsonx.Object, bool) {
 const platformSQL = `SELECT platform FROM channel_mappings WHERE external_chat_id = ? AND is_active = 1 LIMIT 1`
 
 // Platform is detectPlatformForChatId: the active mapping's platform when
-// it is discord, feishu, lark, weixin or dingtalk; else weixin for a WeChat
-// user id (…@im.wechat), dingtalk for a DingTalk group (cid…), else
+// it is discord, feishu, lark, weixin, dingtalk or wecom; else weixin for a
+// WeChat user id (…@im.wechat), dingtalk for a DingTalk group (cid…), else
 // telegram (a lookup error included, as Node swallows it).
 func Platform(ctx context.Context, db *sql.DB, chatID string) string {
 	var v any
@@ -286,6 +286,11 @@ func (s *Service) audio(w http.ResponseWriter, r *http.Request, raw []byte, over
 	in, ok := body(r, raw, over)
 	if !ok {
 		return httpx.ErrDefer
+	}
+	explicit, _ := in.Val("platform").(string)
+	if strings.ToLower(strings.TrimSpace(explicit)) == "wecom" {
+		httpx.Error(w, r, http.StatusBadRequest, "wecom audio send is not supported via send audio; use alma send file --platform wecom")
+		return nil
 	}
 	n, ok, deferIt := telegramChat(router.Param(r, "chatId"))
 	if deferIt {

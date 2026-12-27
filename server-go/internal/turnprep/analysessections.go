@@ -23,9 +23,6 @@ type AnalysisMCPTool struct {
 	ID, Name, Description, ServerName string
 }
 
-// wecomMemoryUserIDFromRow prefers this turn's last user row metadata
-// externalUserId over the shared group channel_mappings.external_user_id,
-// which a later speaker may already have overwritten.
 func wecomMemoryUserIDFromRow(fallback string, last *jsonx.Object) string {
 	if last != nil {
 		if meta, ok := jsonx.AsObject(last.Val("metadata")); ok && meta != nil {
@@ -37,7 +34,8 @@ func wecomMemoryUserIDFromRow(fallback string, last *jsonx.Object) string {
 			}
 		}
 	}
-	return "wecom:" + strings.TrimPrefix(strings.TrimPrefix(fallback, "wecom:"), "wecom:")
+	fb := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fallback), "wecom:"))
+	return "wecom:" + fb
 }
 
 // ChannelMapping is the thread's active channel_mappings row.
@@ -71,8 +69,9 @@ type AnalysesInputs struct {
 	ToolModel, ToolModelWhy             string
 	MemoryToolModel, MemoryToolModelWhy string
 	// Mapping is the channel_mappings row (nil: none).
-	Mapping        *ChannelMapping
-	RelayConnected bool
+	Mapping            *ChannelMapping
+	TurnExternalUserID string
+	RelayConnected     bool
 }
 
 var idTag = lazyre.New(`\[id:([0-9]+)\]`)
@@ -243,7 +242,11 @@ func AnalysesSections(in AnalysesInputs) (*jsonx.Object, string) {
 			userID = memplatform.ForID(platform, m[1]) + ":" + m[1]
 		}
 		if platform == "wecom" {
-			userID = wecomMemoryUserIDFromRow(userID, last)
+			if ext := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.TurnExternalUserID), "wecom:")); ext != "" {
+				userID = "wecom:" + ext
+			} else {
+				userID = wecomMemoryUserIDFromRow(userID, last)
+			}
 		}
 		s := jsonx.NewObject()
 		s.Set("message", text)

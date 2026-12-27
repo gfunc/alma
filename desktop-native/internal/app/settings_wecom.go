@@ -11,15 +11,11 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
-// Settings -> Channels -> WeCom: Go's wecom.Service long-connection AI Bot.
-// Safe product defaults: enabled=false, allowlistOnly=true, mentionOnly=true,
-// ownerId="", allowedUserIds=[], allowedChatIds=[]. A206... personal seeding
-// belongs to local deployment, never upstream defaults.
-
 type chWecomState struct {
 	status       *api.WecomStatus
 	poll         chPoll
 	reconnecting bool
+	actionErr    string
 	sending      bool
 	testOK       bool
 	testMsg      string
@@ -65,14 +61,23 @@ func (a *App) chWecomReconnect(wc *chWecomState) {
 		return
 	}
 	wc.reconnecting = true
+	wc.actionErr = ""
 	go func() {
-		_ = client.WecomReconnect(a.ctx)
-		r, err := client.WecomStatusGet(a.ctx)
+		rerr := client.WecomReconnect(a.ctx)
+		r, serr := client.WecomStatusGet(a.ctx)
 		a.update(func() {
 			wc.reconnecting = false
 			wc.poll.busy, wc.poll.at = false, time.Now()
-			if err == nil && r != nil {
+			if r != nil {
 				wc.status = r
+			}
+			switch {
+			case rerr != nil:
+				wc.actionErr = rerr.Error()
+			case serr != nil:
+				wc.actionErr = serr.Error()
+			default:
+				wc.actionErr = ""
 			}
 		})
 	}()
@@ -202,6 +207,9 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 			})
 			if wc.status != nil && wc.status.LastError != "" {
 				ui.Text(c, wc.status.LastError).FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive)
+			}
+			if wc.actionErr != "" {
+				ui.Text(c, wc.actionErr).FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive)
 			}
 			sDesc(c, p, q("reconnectHint", "A replaced bot stops auto-reconnecting so two instances do not kick each other. Use Reconnect to take over manually."), 0)
 		})

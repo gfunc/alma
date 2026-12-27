@@ -121,6 +121,42 @@ func chStrList(v any) []string {
 	return out
 }
 
+func wecomIDStrList(v any) []string {
+	switch x := v.(type) {
+	case []any, []string:
+		return chStrList(x)
+	case string:
+		t := strings.TrimSpace(x)
+		if t == "" {
+			return []string{}
+		}
+		if strings.HasPrefix(t, "[") {
+			var arr []any
+			if json.Unmarshal([]byte(t), &arr) == nil {
+				return chStrList(arr)
+			}
+		}
+		parts := strings.FieldsFunc(t, func(r rune) bool {
+			return r == ',' || r == '，' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+		})
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return chStrList(v)
+}
+
+func chSectionIDList(section string, v any) []string {
+	if section == "wecom" {
+		return wecomIDStrList(v)
+	}
+	return chStrList(v)
+}
+
 func chAnyList(l []string) []any {
 	out := make([]any, len(l))
 	for i, s := range l {
@@ -156,8 +192,8 @@ func chUpdate(s *settingsWindow, section, key string, v any) {
 		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
 		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
 	case "wecom":
-		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
-		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
+		m["allowedUserIds"] = chAnyList(wecomIDStrList(m["allowedUserIds"]))
+		m["allowedChatIds"] = chAnyList(wecomIDStrList(m["allowedChatIds"]))
 	}
 	m[key] = v
 	s.set(section, m)
@@ -387,7 +423,7 @@ func (a *App) chIDList(c *ui.Context, p *theme.Palette, st *chState, section, ke
 	if st.idInput == nil {
 		st.idInput = map[string]string{}
 	}
-	ids := chStrList(s.get(section + "." + key))
+	ids := chSectionIDList(section, s.get(section+"."+key))
 	in := section + "." + key // each list's draft is its own
 	add := func() {
 		id := strings.TrimSpace(st.idInput[in])

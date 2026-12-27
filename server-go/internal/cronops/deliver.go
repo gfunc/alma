@@ -172,9 +172,6 @@ func (o *Ops) deliverDingtalk(b *jsonx.Object) (*jsonx.Object, error) {
 	return jsonx.NewObject(), nil
 }
 
-// deliverWecom sends a routine's text to a WeCom chat id or raw userid. Quiet
-// "(no output)" replies send zero messages here too, before any nil-bot check,
-// because Handle("deliver") and failure notices call it directly as well.
 func (o *Ops) deliverWecom(b *jsonx.Object) (*jsonx.Object, error) {
 	target, ok := b.Val("target").(string)
 	text, ok2 := b.Val("text").(string)

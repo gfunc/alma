@@ -217,6 +217,13 @@ func PathWithinRoot(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func PeopleMirrorDir(home, botID string) string {
+	if botID != "" && botID != "alma" {
+		return filepath.Join(home, ".config", "alma", "bots", botID, "people")
+	}
+	return filepath.Join(home, ".config", "alma", "people")
+}
+
 func archiveMirrorPath(home string, scope memscope.Scope, rel string) (string, bool) {
 	if home == "" || !ValidateArchiveRel(rel) {
 		return "", false
@@ -247,13 +254,13 @@ func archiveMirrorPath(home string, scope memscope.Scope, rel string) (string, b
 		}
 		switch scope.Kind {
 		case memscope.ScopeDefault:
-			root = filepath.Join(home, ".config", "alma", "people")
+			root = PeopleMirrorDir(home, "")
 			target = filepath.Join(root, name+".md")
 		case memscope.ScopeBot:
 			if scope.BotID == "" || scope.BotID == "alma" || !turnauth.ValidateBotID(scope.BotID) {
 				return "", false
 			}
-			root = filepath.Join(home, ".config", "alma", "bots", scope.BotID, "people")
+			root = PeopleMirrorDir(home, scope.BotID)
 			target = filepath.Join(root, name+".md")
 		default:
 			return "", false
@@ -786,6 +793,10 @@ func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel str
 		next, ferr := fn(base, mergeFound)
 		if ferr != nil {
 			return ArchiveWriteResult{}, &ArchiveBadRequestError{Msg: ferr.Error()}
+		}
+		if found && next == base {
+			perr := s.persistConfirmedRetry(scope, rel, base, cur.TimestampVersion, uri)
+			return archiveWriteResultFrom(rel, uri, base, cur.TimestampVersion, perr), nil
 		}
 		var wfc openviking.FileContent
 		var werr error

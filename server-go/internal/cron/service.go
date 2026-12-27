@@ -93,6 +93,7 @@ type Service struct {
 
 	activeJobs map[string]stopper
 	active     map[string]*activeGen
+	starting   map[string]bool
 	consumed   map[string]bool
 	retry      map[string]*jsTimer
 	pending    map[string]*pendingDispatch
@@ -429,6 +430,7 @@ func (s *Service) start(dir, tz string) {
 		s.dir, s.tz = dir, tz
 		s.activeJobs = map[string]stopper{}
 		s.active = map[string]*activeGen{}
+		s.starting = map[string]bool{}
 		s.consumed = map[string]bool{}
 		s.retry = map[string]*jsTimer{}
 		s.pending = map[string]*pendingDispatch{}
@@ -568,6 +570,7 @@ func (s *Service) Stop() {
 			s.recordRun(t, s.active[k].jobID, nil, "Service stopped before completion was verified", "")
 		}
 		s.active = map[string]*activeGen{}
+		s.starting = map[string]bool{}
 		if s.ws != nil {
 			s.ws.close()
 			s.ws = nil

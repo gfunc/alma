@@ -38,7 +38,6 @@ func TestU5DeliverWecomCronSendCallbackAndQuietSkip(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Quiet sentinel sends zero messages even with CronSend configured and via direct Handle.
 	for _, q := range []string{"(no output)", "(no output)\n", "（无输出）"} {
 		out, handled, err := deliver("A205820", q)
 		if !handled || err != nil || out == nil {
@@ -51,12 +50,10 @@ func TestU5DeliverWecomCronSendCallbackAndQuietSkip(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Invalid non-string target never defers to Telegram/Node and never sends.
 	if _, handled, err := deliver(12345.0, "text"); err == nil || !handled {
 		t.Errorf("non-string target: handled=%v err=%v, want handled=true err!=nil", handled, err)
 	}
 
-	// Nil CronSend returns clear error, never errDefer.
 	oNil := &Ops{}
 	b := jsonx.NewObject()
 	b.Set("platform", "wecom")
@@ -67,7 +64,6 @@ func TestU5DeliverWecomCronSendCallbackAndQuietSkip(t *testing.T) {
 		t.Errorf("nil WeCom callback: handled=%v err=%v, want non-defer WeCom bot not active error", handled, err)
 	}
 
-	// Failing CronSend propagates error once without looping (failure push best-effort).
 	failCalls := 0
 	oFail := &Ops{
 		Wecom: func(context.Context, string, string) error {

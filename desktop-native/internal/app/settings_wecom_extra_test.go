@@ -46,7 +46,6 @@ func TestU5WecomSecretMaskedByDefaultAndRevealToggleAndCommaListNormalize(t *tes
 	if tt.HasText("u5-secret-value") {
 		t.Errorf("secret value must be masked (not shown as plain text) by default")
 	}
-	// Eye toggle reveals via showToken and turns masked input off when toggled.
 	st := pageState[chState](&a.sw, "channels")
 	if st.showToken["wecom"] {
 		t.Fatal("secret visibility must start false")
@@ -65,7 +64,6 @@ func TestU5WecomSecretMaskedByDefaultAndRevealToggleAndCommaListNormalize(t *tes
 		t.Error("second eye click did not re-mask secret")
 	}
 
-	// chUpdate normalizes allowedUserIds and allowedChatIds to string arrays.
 	a.sw.set("wecom", map[string]any{
 		"enabled": false, "botId": "b", "secret": "s", "allowlistOnly": true, "mentionOnly": true,
 		"allowedUserIds": []any{"A205820"}, "allowedChatIds": []any{"wr1"}, "ownerId": "A205820",

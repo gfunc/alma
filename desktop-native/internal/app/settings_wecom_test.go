@@ -65,7 +65,7 @@ func (f *u5WecomFakeState) snapshot() (int, []string, []string, []string) {
 func u5OpenWecomTab(t *testing.T, a *App, tt *ui.Tester, ch chan func()) {
 	t.Helper()
 	pumpSettingsFrames(t, tt, ch, 3*time.Second, func() bool { return a.sw.local != nil })
-	for i := 0; i < 15; i++ {
+	for i := 0; i < 100 && !tt.HasText("WeCom"); i++ {
 		tt.Advance(30 * time.Millisecond)
 		tt.Frame()
 	}
@@ -97,7 +97,6 @@ func TestU5WecomTabFieldsDefaultsHelpAndStatusReconnect(t *testing.T) {
 		t.Errorf("allowlist help text must state empty allowlist rejects senders; texts=%v", tt.Texts())
 	}
 
-	// Status card reads GET /api/wecom/status and shows replaced state.
 	pumpSettingsFrames(t, tt, ch, 5*time.Second, func() bool { return tt.HasText("replaced") })
 	if !tt.HasText("replaced") {
 		t.Fatalf("status state 'replaced' not rendered from /api/wecom/status; texts=%v", tt.Texts())
@@ -115,7 +114,6 @@ func TestU5WecomTabFieldsDefaultsHelpAndStatusReconnect(t *testing.T) {
 		t.Errorf("POST /api/wecom/reconnect called %d times, want 1", n)
 	}
 
-	// Changing a wecom setting emits PUT /api/settings carrying wecom section.
 	clickLastLabelRect(tt, "Enable WeCom Bot")
 	pumpSettingsFrames(t, tt, ch, 5*time.Second, func() bool {
 		_, _, _, puts := f.snapshot()

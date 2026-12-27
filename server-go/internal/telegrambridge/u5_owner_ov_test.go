@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/persona"
@@ -24,32 +26,85 @@ var u5PkgOVOnce_u5tg sync.Once
 var u5PkgOVURL_u5tg, u5PkgOVKey_u5tg string
 var u5PkgOVErr_u5tg error
 
+func u5PkgOVInst_u5tg() string {
+	return "u5tg" + fmt.Sprintf("%05d", os.Getpid()%100000)
+}
+
+func u5ValidOVInstName_u5tg(name string) bool {
+	if len(name) < 1 || len(name) > 40 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func u5PkgOVScript_u5tg() string {
+	if s := strings.TrimSpace(os.Getenv("ALMA_OV_TEST_SCRIPT")); s != "" && filepath.IsAbs(s) {
+		return s
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		abs, err := filepath.Abs(filepath.Join(filepath.Dir(file), "..", "..", "..", "scripts", "ov-test-docker.sh"))
+		if err == nil {
+			return abs
+		}
+	}
+	abs, _ := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+	return abs
+}
+
+func u5CleanPkgOV_u5tg() {
+	inst := u5PkgOVInst_u5tg()
+	script := u5PkgOVScript_u5tg()
+	if !u5ValidOVInstName_u5tg(inst) || script == "" {
+		return
+	}
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", script, "clean", inst)
+	_ = cmd.Run()
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	u5CleanPkgOV_u5tg()
+	os.Exit(code)
+}
+
 func u5TgOVEnv(t *testing.T) (string, string) {
 	t.Helper()
 	u5PkgOVOnce_u5tg.Do(func() {
-		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
-		if script == "" {
-			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
-			if err != nil {
-				u5PkgOVErr_u5tg = err
-				return
-			}
-			script = abs
+		script := u5PkgOVScript_u5tg()
+		inst := u5PkgOVInst_u5tg()
+		if !u5ValidOVInstName_u5tg(inst) {
+			u5PkgOVErr_u5tg = fmt.Errorf("invalid OV instance name %q", inst)
+			return
+		}
+		if _, err := os.Stat(script); err != nil {
+			u5PkgOVErr_u5tg = fmt.Errorf("ov test script missing %s: %w", script, err)
+			return
 		}
 		startOne := func() (string, error) {
-			cmd := exec.Command("/bin/bash", script, "start", "u5tg")
-			cmd.Env = append(os.Environ(), "OV_PORT=19451")
+			cmd := exec.Command("/bin/bash", script, "start", inst)
+			cmd.Env = os.Environ()
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		}
 		out, err := startOne()
 		if err != nil {
-			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5tg")
-			_ = cleanCmd.Run()
+			_ = exec.Command("/bin/bash", script, "clean", inst).Run()
 			out, err = startOne()
 		}
 		if err != nil {
-			u5PkgOVErr_u5tg = fmt.Errorf("start u5tg: %v (%s)", err, strings.TrimSpace(out))
+			u5PkgOVErr_u5tg = fmt.Errorf("start %s: %v (%s)", inst, err, strings.TrimSpace(out))
 			return
 		}
 		kv := map[string]string{}
@@ -120,7 +175,6 @@ func TestU5TelegramOwnerGatesRequireSyncedMirrorInOV(t *testing.T) {
 		t.Fatal(err)
 	}
 	userMD := "---\nname: \"George\"\ntelegram_id: \"12345\"\n---\n# George\n"
-	// Unsynced local edit written directly, bypassing OV.
 	if err := os.WriteFile(filepath.Join(cfgDir, "USER.md"), []byte(userMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -149,13 +203,11 @@ func TestU5TelegramOwnerGatesRequireSyncedMirrorInOV(t *testing.T) {
 		t.Errorf("after sync readOwnerInfo telegramID = %q, want 12345", info.telegramID)
 	}
 
-	// Changing OV config identity fails closed because sidecar cfgHash no longer matches.
 	u5SetTGSettings(t, db, map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": ovURL, "apiKey": ovKey + "-changed"}})
 	if isOwnerChat(12345) || readOwnerInfo(home).telegramID != "" {
 		t.Error("owner gate still trusted mirror after OV config identity changed")
 	}
 
-	// Switching back to builtin restores legacy local mirror trust.
 	u5SetTGSettings(t, db, map[string]any{"source": "builtin", "openviking": map[string]any{"baseUrl": ovURL, "apiKey": ovKey}})
 	if !isOwnerChat(12345) || readOwnerInfo(home).telegramID != "12345" {
 		t.Error("builtin mode owner check regressed")
@@ -198,7 +250,6 @@ func TestU5TelegramEnsureUserProfileWritesOVArchiveNotLocalBypass(t *testing.T) 
 		t.Errorf("local confirmed mirror missing or mismatched after OV profile write: err=%v", rerr)
 	}
 
-	// OV failure must never overwrite or create local .md bypass and must return cleanly.
 	ov500Calls := 0
 	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ov500Calls++

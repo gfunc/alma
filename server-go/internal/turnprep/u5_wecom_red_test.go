@@ -37,7 +37,6 @@ func u5MemoryUserID(t *testing.T, in AnalysesInputs) string {
 }
 
 func TestU5TurnprepWecomUsesThisTurnUserRowExternalUserID(t *testing.T) {
-	// Speaker B (u2) has already overwritten channel_mappings.external_user_id on the group thread.
 	in := AnalysesInputs{
 		ThreadID: "grp-thread",
 		Mapping:  &ChannelMapping{Platform: "wecom", ExternalUserID: "u2"},
@@ -47,7 +46,6 @@ func TestU5TurnprepWecomUsesThisTurnUserRowExternalUserID(t *testing.T) {
 		t.Errorf("turn A retrieval userId = %q, want wecom:u1 from this turn's user row metadata (overlap with u2 in mapping)", got)
 	}
 
-	// Speaker B's own turn row resolves to u2, never wecom:wecom:.
 	inB := AnalysesInputs{
 		ThreadID: "grp-thread",
 		Mapping:  &ChannelMapping{Platform: "wecom", ExternalUserID: "u2"},
@@ -57,7 +55,6 @@ func TestU5TurnprepWecomUsesThisTurnUserRowExternalUserID(t *testing.T) {
 		t.Errorf("turn B retrieval userId = %q, want wecom:u2", got)
 	}
 
-	// Fallback when row metadata absent: raw external_user_id from mapping, single prefix.
 	inFallback := AnalysesInputs{
 		ThreadID: "grp-thread",
 		Mapping:  &ChannelMapping{Platform: "wecom", ExternalUserID: "u3"},
@@ -67,7 +64,6 @@ func TestU5TurnprepWecomUsesThisTurnUserRowExternalUserID(t *testing.T) {
 		t.Errorf("wecom fallback userId = %q, want wecom:u3", got)
 	}
 
-	// Non-wecom behavior unchanged.
 	inTg := AnalysesInputs{
 		ThreadID: "tg-thread",
 		Mapping:  &ChannelMapping{Platform: "telegram", ExternalUserID: "12345"},

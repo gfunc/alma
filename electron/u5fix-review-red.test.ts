@@ -3,12 +3,12 @@ import { createHash } from 'node:crypto';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { WebSocket } from 'ws';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const cronMocks = vi.hoisted(() => ({
-    createThread: vi.fn(() => ({ id: `iso-${++cronMocks.nextThread}` })),
+    createThread: vi.fn((..._args: unknown[]) => ({ id: `iso-${++cronMocks.nextThread}` })),
     nextThread: 0,
     settings: '{"chat":{"defaultModel":"test:model"}}',
 }));
@@ -170,17 +170,14 @@ describe('U5 fix consolidated review regressions (TS)', () => {
             payload: { agentTurn: 'hello' },
         });
 
-        let firstDone = false;
         let secondDone = false;
-        const p1 = svc.runJobNow(job.id).then(() => {
-            firstDone = true;
-        });
+        const p1 = svc.runJobNow(job.id);
         const p2 = svc.runJobNow(job.id).then(() => {
             secondDone = true;
         });
 
-        await waitCond(() => secondDone || firstDone, 500);
-        const settledBeforeOpen = firstDone && secondDone;
+        await waitCond(() => secondDone, 500);
+        const settledBeforeOpen = secondDone;
 
         for (const sock of sockets) {
             const key = keys[0] ?? '';
@@ -206,6 +203,5 @@ describe('U5 fix consolidated review regressions (TS)', () => {
         }
         for (const s of sockets) s.destroy();
         await new Promise<void>(resolve => srv.close(() => resolve()));
-        rmSync(tmpHome, { recursive: true, force: true });
     });
 });

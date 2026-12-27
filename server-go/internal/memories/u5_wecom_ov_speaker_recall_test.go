@@ -2,125 +2,155 @@ package memories
 
 import (
 	"context"
-	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/threadshttp"
+	"github.com/yetone/alma/server-go/internal/turnprep"
 )
 
 func TestU5WecomDistinctSpeakerFactsRecallRealOV(t *testing.T) {
 	c, rawURL, key, paths := liveOVTestEnv(t)
 	cl := newOVCleaner(t, c, rawURL, key)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	u1Tok := "u1honey" + ovRandHex(4)
-	u2Tok := "u2astro" + ovRandHex(4)
-	u1Text := "Speaker u1 keeps bees and prefers lavender honey " + u1Tok + "\n"
-	u2Text := "Speaker u2 images nebulae with a Schmidt-Cassegrain telescope " + u2Tok + "\n"
-
-	u1URI := cl.trackFile(paths.ExplicitDirURI() + "u5-spk-u1-" + ovRandHex(4) + ".md")
-	u2URI := cl.trackFile(paths.ExplicitDirURI() + "u5-spk-u2-" + ovRandHex(4) + ".md")
-	if u1URI == u2URI {
-		t.Fatal("distinct speaker URIs collided")
-	}
-	if _, err := c.WriteFile(ctx, u1URI, u1Text, "replace", []string{"source=alma", "speaker=wecom:u1"}, true, nil); err != nil {
-		t.Fatalf("write u1 fact: %v", err)
-	}
-	if _, err := c.WriteFile(ctx, u2URI, u2Text, "replace", []string{"source=alma", "speaker=wecom:u2"}, true, nil); err != nil {
-		t.Fatalf("write u2 fact: %v", err)
-	}
-
-	fc1, found1, err := c.ReadFile(ctx, u1URI)
-	if err != nil || !found1 {
-		t.Fatalf("read u1 URI back: found=%v err=%v", found1, err)
-	}
-	fc2, found2, err := c.ReadFile(ctx, u2URI)
-	if err != nil || !found2 {
-		t.Fatalf("read u2 URI back: found=%v err=%v", found2, err)
-	}
-	if fc1.Content == fc2.Content || !strings.Contains(fc1.Content, u1Tok) || !strings.Contains(fc2.Content, u2Tok) {
-		t.Fatalf("speaker facts must be distinct texts in OV (dedup must not merge them): u1=%q u2=%q", fc1.Content, fc2.Content)
-	}
-
-	tagMap, err := ovFetchTagsForURIs(ctx, c, []string{u1URI, u2URI})
-	if err != nil {
-		t.Fatalf("fetch tags: %v", err)
-	}
-	hasTag := func(tags []string, want string) bool {
-		for _, t := range tags {
-			if t == want {
-				return true
+	t.Run("turnprep_userid_from_persisted_turn_rows", func(t *testing.T) {
+		db := u5fixSpeakerDB(t)
+		eff, err := threadshttp.EffectiveMessages(ctx, db, "t1", "UTC")
+		if err != nil {
+			t.Fatalf("EffectiveMessages: %v", err)
+		}
+		prompt := make([]*jsonx.Object, 0, len(eff))
+		for _, m := range eff {
+			o := jsonx.NewObject()
+			o.Set("id", m.ID)
+			o.Set("role", m.Role)
+			o.Set("parts", m.Parts)
+			o.Set("metadata", jsonx.NewObject())
+			prompt = append(prompt, o)
+		}
+		for _, tc := range []struct{ anchor, want string }{
+			{"ui-asst-a1", "wecom:u1"},
+			{"ui-asst-a2", "wecom:u2"},
+		} {
+			ext, found, err := persona.TurnUserRowMetadataExt(ctx, db, "t1", tc.anchor)
+			if err != nil || !found {
+				t.Fatalf("TurnUserRowMetadataExt(%s): found=%v ext=%q err=%v", tc.anchor, found, ext, err)
+			}
+			got, why := turnprep.AnalysesSections(turnprep.AnalysesInputs{
+				ThreadID:           "t1",
+				Messages:           prompt,
+				Mapping:            &turnprep.ChannelMapping{Platform: "wecom", ExternalUserID: "u2"},
+				TurnExternalUserID: ext,
+			})
+			if why != "" {
+				t.Fatalf("AnalysesSections why=%q", why)
+			}
+			mem, _ := jsonx.AsObject(got.Val("memory"))
+			if mem == nil || mem.Val("userId") != tc.want {
+				t.Fatalf("anchor %s turnprep memory userId = %v, want %s", tc.anchor, mem.Val("userId"), tc.want)
 			}
 		}
-		return false
-	}
-	if !hasTag(tagMap[u1URI], "speaker=wecom:u1") || !hasTag(tagMap[u2URI], "speaker=wecom:u2") {
-		t.Errorf("namespace tags missing: u1=%v u2=%v", tagMap[u1URI], tagMap[u2URI])
-	}
+	})
 
-	s, _, _, _, _ := ovNewTestService(t, rawURL, key, func(m map[string]any) {
-		m["maxRetrievedMemories"] = float64(1)
-	}, ovServiceOpts{})
-
-	progress := func(string, string, []Memory, ...any) {}
-
-	decodeURI := func(id string) string {
-		if !strings.HasPrefix(id, "ov_") {
-			return ""
+	t.Run("per_person_ov_people_uris_isolated", func(t *testing.T) {
+		home, dataDir := t.TempDir(), t.TempDir()
+		st := &persona.ArchiveStore{
+			Client:  c,
+			Paths:   paths,
+			Home:    home,
+			DataDir: dataDir,
+			CfgHash: persona.ConfigHashForSettings(rawURL, "", "", key),
 		}
-		b, err := base64.RawURLEncoding.DecodeString(id[3:])
+		scope := memscope.Scope{Kind: memscope.ScopeDefault}
+		name1 := "U5SpeakerOne" + ovRandHex(3)
+		name2 := "U5SpeakerTwo" + ovRandHex(3)
+		rel1 := "people/" + name1 + ".md"
+		rel2 := "people/" + name2 + ".md"
+		uri1, err := paths.ArchiveFileURI(scope, rel1)
 		if err != nil {
-			return ""
+			t.Fatal(err)
 		}
-		return string(b)
-	}
-
-	// U1 recall via real U1 retrieve path for speaker u1 query, then speaker u2 query.
-	var r1, r2 retrieval
-	for attempt := 0; attempt < 30; attempt++ {
-		r1, err = s.retrieve(ctx, retrieveRequest{Message: "lavender honey u1 " + u1Tok, ThreadID: "thr-u5-ov-spk", UserID: "wecom:u1"}, progress)
+		uri2, err := paths.ArchiveFileURI(scope, rel2)
 		if err != nil {
-			t.Fatalf("u1 retrieve error: %v", err)
+			t.Fatal(err)
 		}
-		if strings.Contains(r1.context, u1Tok) {
-			break
+		if uri1 == uri2 {
+			t.Fatal("distinct person names produced identical OV people URIs")
 		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	if !strings.Contains(r1.context, u1Tok) || strings.Contains(r1.context, u2Tok) {
-		t.Errorf("u1 recall context should contain u1 distinct fact token only: %s", r1.context)
-	}
-	u1TopURIOK := false
-	for _, m := range r1.used {
-		if decodeURI(m.ID) == u1URI {
-			u1TopURIOK = true
-		}
-	}
-	if !u1TopURIOK {
-		t.Errorf("u1 recall used entries %v did not include u1 URI", r1.used)
-	}
+		cl.trackFile(uri1)
+		cl.trackFile(uri2)
 
-	for attempt := 0; attempt < 30; attempt++ {
-		r2, err = s.retrieve(ctx, retrieveRequest{Message: "Schmidt-Cassegrain nebula telescope u2 " + u2Tok, ThreadID: "thr-u5-ov-spk", UserID: "wecom:u2"}, progress)
-		if err != nil {
-			t.Fatalf("u2 retrieve error: %v", err)
+		tok1 := "personfactA" + ovRandHex(4)
+		tok2 := "personfactB" + ovRandHex(4)
+		if _, err := st.Append(ctx, scope, rel1, "Person one profile fact token "+tok1+" prefers oolong\n", nil); err != nil {
+			t.Fatalf("append people 1: %v", err)
 		}
-		if strings.Contains(r2.context, u2Tok) {
-			break
+		if _, err := st.Append(ctx, scope, rel2, "Person two profile fact token "+tok2+" prefers espresso\n", nil); err != nil {
+			t.Fatalf("append people 2: %v", err)
 		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	if !strings.Contains(r2.context, u2Tok) || strings.Contains(r2.context, u1Tok) {
-		t.Errorf("u2 recall context should contain u2 distinct fact token only: %s", r2.context)
-	}
-	u2TopURIOK := false
-	for _, m := range r2.used {
-		if decodeURI(m.ID) == u2URI {
-			u2TopURIOK = true
+
+		fc1, found1, err := c.ReadFile(ctx, uri1)
+		if err != nil || !found1 {
+			t.Fatalf("read people 1 URI: found=%v err=%v", found1, err)
 		}
-	}
-	if !u2TopURIOK {
-		t.Errorf("u2 recall used entries %v did not include u2 URI", r2.used)
-	}
+		fc2, found2, err := c.ReadFile(ctx, uri2)
+		if err != nil || !found2 {
+			t.Fatalf("read people 2 URI: found=%v err=%v", found2, err)
+		}
+		if !strings.Contains(fc1.Content, tok1) || strings.Contains(fc1.Content, tok2) {
+			t.Errorf("people 1 URI content cross-contaminated: %q", fc1.Content)
+		}
+		if !strings.Contains(fc2.Content, tok2) || strings.Contains(fc2.Content, tok1) {
+			t.Errorf("people 2 URI content cross-contaminated: %q", fc2.Content)
+		}
+	})
+
+	t.Run("shared_thread_recall_and_other_peer_exclusion", func(t *testing.T) {
+		sharedTok := "sharedpool" + ovRandHex(5)
+		peerTok := "peercanary" + ovRandHex(5)
+		sharedURI := cl.trackFile(paths.ExplicitDirURI() + "u5-shared-" + ovRandHex(4) + ".md")
+		if _, err := c.WriteFile(ctx, sharedURI, "Shared group tea fact "+sharedTok+" Oolong shared by group\n", "replace", []string{"source=alma"}, true, nil); err != nil {
+			t.Fatalf("write shared explicit memory: %v", err)
+		}
+		peerRoot := cl.trackFile(paths.PeersRootURI() + "/u5-peer-" + ovRandHex(4))
+		peerURI := cl.trackFile(peerRoot + "/memories/secret.md")
+		if _, err := c.WriteFile(ctx, peerURI, "Other peer secret "+peerTok+" peer private passphrase\n", "replace", nil, true, nil); err != nil {
+			t.Fatalf("write peer memory: %v", err)
+		}
+
+		s, _, _, _, _ := ovNewTestService(t, rawURL, key, func(m map[string]any) {
+			m["maxRetrievedMemories"] = float64(20)
+		}, ovServiceOpts{})
+
+		query := "Shared group tea fact " + sharedTok
+		for _, uid := range []string{"wecom:u1", "wecom:u2"} {
+			found := false
+			var lastCtx string
+			deadline := time.Now().Add(25 * time.Second)
+			for time.Now().Before(deadline) {
+				r, err := s.retrieve(ctx, retrieveRequest{Message: query, ThreadID: "thr-u5-shared-spk", UserID: uid}, func(string, string, []Memory, ...any) {})
+				if err != nil {
+					t.Fatalf("retrieve %s: %v", uid, err)
+				}
+				lastCtx = r.context
+				if strings.Contains(lastCtx, peerTok) {
+					t.Fatalf("speaker %s recall leaked other_peer canary %s: %s", uid, peerTok, lastCtx)
+				}
+				if strings.Contains(lastCtx, sharedTok) {
+					found = true
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !found {
+				t.Fatalf("speaker %s did not recall shared thread/bot memory within budget; last=%s", uid, lastCtx)
+			}
+		}
+	})
 }

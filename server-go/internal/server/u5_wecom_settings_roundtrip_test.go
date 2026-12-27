@@ -9,7 +9,6 @@ import (
 )
 
 func TestU5WecomSettingsReadSettingsRoundtripMyGoPayload(t *testing.T) {
-	// Exact JSON shape MyGo PUTs for settings.wecom section (string arrays).
 	payload := map[string]any{
 		"wecom": map[string]any{
 			"enabled": true, "botId": "mygo-bot-1", "secret": "mygo-secret-1", "defaultModel": "prov:model",
@@ -40,7 +39,6 @@ func TestU5WecomSettingsReadSettingsRoundtripMyGoPayload(t *testing.T) {
 		t.Errorf("AllowedChatIDs = %v, want [wrGroup9]", got.AllowedChatIDs)
 	}
 
-	// Package safety defaults when wecom section absent or lists omitted.
 	def := wecom.ReadSettings(jsonx.NewObject())
 	if def.Enabled || !def.AllowlistOnly || !def.MentionOnly || len(def.AllowedUserIDs) != 0 {
 		t.Errorf("package defaults unsafe: %+v", def)

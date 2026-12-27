@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,7 +102,10 @@ func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
 // whose content names the sender's telegram_id, else one named after the
 // sender; only a profile under 500 UTF-16 units is injected.
 func senderProfile(home string, userID int64, text, username string) string {
-	dir := filepath.Join(home, ".config", "alma", "people")
+	return senderProfileInDir(filepath.Join(home, ".config", "alma", "people"), userID, text, username)
+}
+
+func senderProfileInDir(dir string, userID int64, text, username string) string {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return ""
@@ -302,9 +306,13 @@ func (b *Bot) turnInputLocal(chatID, userID int64, text, username string, imageP
 		}
 		rules = groupRulesContext(home, chatID)
 	}
+	speakerDir := filepath.Join(home, ".config", "alma", "people")
+	if b.profileDB() != nil && persona.MemorySourceFromDB(b.profileDB()) == "openviking" {
+		speakerDir = tgPeopleDirForChat(home, strconv.FormatInt(chatID, 10))
+	}
 	ephemeral := platformHintText(user, groupName, osName, ownerHint, jsonx.ToString(gossip), tail)
 	ephemeral += history + rules
-	ephemeral += senderProfile(home, userID, text, username)
+	ephemeral += senderProfileInDir(speakerDir, userID, text, username)
 	if spoken != "" { // G43: the voice language routing hint
 		name := languageName(spoken)
 		ephemeral += "\n\nVOICE LANGUAGE ROUTING (CRITICAL): The user sent a voice message. The STT engine detected the spoken language as " + name + " (" + spoken + "). You MUST reply in " + name + " regardless of what language the transcript text appears to be in. The transcript may have been translated or mis-recognized into a different language — trust the detected spoken language, not the transcript language."

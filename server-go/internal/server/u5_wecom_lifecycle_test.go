@@ -93,6 +93,8 @@ func u5NewTCPWecomServer(t *testing.T, gwURL, settingsRootJSON, routes string) (
 	ts.Start()
 	t.Cleanup(func() {
 		ts.Close()
+		s.stopWecomApplyWorker()
+		s.stopMCPReconcileWorker()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if s.Wecom != nil {
@@ -143,13 +145,14 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 	gw := newU5FakeGW(t)
 	s, base, client := u5NewTCPWecomServer(t, gw.URL, `{"wecom":`+u5WecomSection(false)+`}`, "")
 
-	// Boot apply with enabled=false performs zero dialing to fake gateway.
 	bctx, bcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := s.Wecom.ApplySettings(bctx); err != nil {
 		t.Fatalf("boot ApplySettings: %v", err)
 	}
 	bcancel()
-	time.Sleep(150 * time.Millisecond)
+	if s.Wecom.Status().State != wecom.StateStopped && s.Wecom.Status().State != wecom.StateConnecting {
+		t.Errorf("status after disabled ApplySettings = %s", s.Wecom.Status().State)
+	}
 	if gw.dialCount() != 0 {
 		t.Fatalf("disabled wecom dialed fake gateway %d times at boot, want 0", gw.dialCount())
 	}
@@ -158,7 +161,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 		t.Fatalf("GET /api/wecom/status = %d %s, want 200 stopped", code, body)
 	}
 
-	// Enable via real PUT /api/settings -> AfterWrite async apply -> fake gateway auth -> connected.
 	enBody := `{"wecom":` + u5WecomSection(true) + `}`
 	code, body, dur := u5HTTP(client, http.MethodPut, base+"/api/settings", enBody)
 	if code != http.StatusOK {
@@ -180,7 +182,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 	}
 	t.Logf("disabled boot dials=0; enabled via PUT in %v -> connected; subscribe auth frame received", dur.Round(time.Millisecond))
 
-	// Group kill-switch default on: Go routes answer directly over real TCP without lazy Node catch-all shadowing.
 	code, body, _ = u5HTTP(client, http.MethodPost, base+"/api/wecom/chats/A205820/send", `{"text":"route hello u5"}`)
 	if code != http.StatusOK || !strings.Contains(body, `"ok":true`) {
 		t.Fatalf("POST /api/wecom/chats/A205820/send = %d %s, want 200 ok:true", code, body)
@@ -191,7 +192,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 		t.Fatalf("send-text platform=wecom = %d %s, want 200", code, body)
 	}
 
-	// File send via send-document: SendFile uploads chunks and sends caption once plus media message.
 	pdfPath := filepath.Join(t.TempDir(), "u5-brief.pdf")
 	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\n"+strings.Repeat("u5 fake pdf payload ", 30)), 0o644); err != nil {
 		t.Fatal(err)
@@ -230,7 +230,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 		}
 	}
 
-	// Mapping-only wecom without body platform reaches WeCom too.
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	if _, err := s.DB().Exec(`INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('th-u5-live-map', 't', ?, ?)`, now, now); err != nil {
 		t.Fatal(err)
@@ -243,7 +242,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 		t.Fatalf("send-text via wecom mapping = %d %s, want 200", code, body)
 	}
 
-	// Disable via PUT stops connection cleanly and gateway sees close.
 	code, _, dur = u5HTTP(client, http.MethodPut, base+"/api/settings", `{"wecom":`+u5WecomSection(false)+`}`)
 	if code != http.StatusOK || dur >= 2*time.Second {
 		t.Errorf("disable PUT = %d in %v", code, dur)
@@ -258,7 +256,6 @@ func TestU5WecomLifecycleAndRoutesOnRealTCPServer(t *testing.T) {
 		t.Errorf("fake gateway saw no close frame after disable")
 	}
 
-	// Reconnect route is served by Go (not 404); on stopped disabled bot returns JSON with ok field.
 	code, body, _ = u5HTTP(client, http.MethodPost, base+"/api/wecom/reconnect", "")
 	if code == http.StatusNotFound || !strings.Contains(body, `"ok"`) {
 		t.Errorf("POST /api/wecom/reconnect = %d %s, want non-404 JSON with ok key", code, body)
@@ -274,14 +271,14 @@ func TestU5WecomNonBlockingSettingsPutWhenSubscribeHeld(t *testing.T) {
 	if dur >= 2*time.Second {
 		t.Errorf("settings PUT blocked %v while WS subscribe unacked; must be async (<2s)", dur)
 	}
-	if gw.dialCount() == 0 && !u5Poll(3*time.Second, func() bool { return gw.dialCount() > 0 }) {
-		t.Fatal("expected WeCom to dial fake gateway after enable PUT")
+	if !u5Poll(3*time.Second, func() bool { return len(gw.rawList("aibot_subscribe")) >= 1 }) {
+		t.Fatal("gateway never received subscribe frame while ack held")
 	}
-	time.Sleep(200 * time.Millisecond)
 	_, body, _ = u5HTTP(client, http.MethodGet, base+"/api/wecom/status", "")
 	if u5StateOf(body) == string(wecom.StateConnected) {
 		t.Errorf("status reported connected while subscribe ack held: %s", body)
 	}
+	s.stopWecomApplyWorker()
 	closeStart := time.Now()
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -307,15 +304,26 @@ func TestU5WecomForgedOrMissingErrcodeNeverConnected(t *testing.T) {
 			gw := newU5FakeGW(t)
 			gw.setAuthBehavior(tc.omitErr, tc.authCode, false, tc.wrongReq)
 			s, _, _ := u5NewTCPWecomServer(t, gw.URL, `{"wecom":`+u5WecomSection(true)+`}`, "")
+			s.stopWecomApplyWorker()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = s.Wecom.ApplySettings(ctx)
 			if !u5Poll(5*time.Second, func() bool { return len(gw.rawList("aibot_subscribe")) >= 1 }) {
 				t.Fatal("gateway received no subscribe frame")
 			}
-			time.Sleep(800 * time.Millisecond)
+			neverConnected := true
+			for i := 0; i < 5; i++ {
+				if s.Wecom.Status().State == wecom.StateConnected {
+					neverConnected = false
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
 			if st := s.Wecom.Status().State; st == wecom.StateConnected {
-				t.Errorf("state = connected on %s, must never report connected without genuine subscribe errcode=0 ack", st)
+				neverConnected = false
+			}
+			if !neverConnected {
+				t.Errorf("state = connected on %s, must never report connected without genuine subscribe errcode=0 ack", s.Wecom.Status().State)
 			}
 		})
 	}

@@ -92,7 +92,6 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(se
 	if strings.Join(got, ",") != strings.Join(want9, ",") {
 		t.Fatalf("real OV /mcp discovered tools after filter = %v, want exactly %v (write/remember/meta tools excluded)", got, want9)
 	}
-	// Explicit tool keys derived from discovery cannot name excluded write/meta tools either.
 	toolIDs := map[string]bool{}
 	for _, n := range got {
 		toolIDs[mcpclient.ToolID("openviking", n)] = true
@@ -124,7 +123,6 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(se
 		t.Error("API key leaked into mcp.json on disk")
 	}
 
-	// Reconnect keeps default entry and discovery filter.
 	if ok, msg := s.MCP.Reconnect(ctx, "openviking"); !ok {
 		t.Fatalf("Reconnect openviking failed: %s", msg)
 	}
@@ -146,7 +144,6 @@ func TestU5MergeOpenVikingMCPNonDestructiveAndFilterHelper(t *testing.T) {
 	servers.Set("other-srv", other)
 	servers.Set("openviking", prevOV)
 
-	// Seed settings with explicit apiKey so entry is merged in memory.
 	b, _ := json.Marshal(map[string]any{"memory": map[string]any{"openviking": map[string]any{"baseUrl": ovURL + "/", "apiKey": ovKey}}})
 	if _, err := s.DB().Exec(`INSERT INTO app_settings (id, settings_data, created_at, updated_at) VALUES ('default', ?, 'c', 'u')
 ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(b)); err != nil {
@@ -161,15 +158,14 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(b)
 		t.Error("mergeOpenVikingMCPServer mutated caller's original openviking entry")
 	}
 	gotOV, _ := jsonx.AsObject(merged.Val("openviking"))
-	if gotOV == nil || gotOV.Val("url") != ovURL+"/mcp" || gotOV.Val("startupTimeoutSec") != 33.0 {
-		t.Fatalf("merged openviking entry = %s, want url %s/mcp and preserved startupTimeoutSec 33", jsonx.MarshalString(merged.Val("openviking")), ovURL)
+	if gotOV == nil || gotOV.Val("url") != ovURL+"/mcp" || gotOV.Has("command") || gotOV.Has("args") || gotOV.Has("startupTimeoutSec") {
+		t.Fatalf("merged openviking entry = %s, want clean remote url %s/mcp without command/args or stale keys", jsonx.MarshalString(merged.Val("openviking")), ovURL)
 	}
 	h, _ := jsonx.AsObject(gotOV.Val("headers"))
 	if h == nil || h.Val("X-API-Key") != ovKey {
 		t.Errorf("merged X-API-Key header not set from settings")
 	}
 
-	// Missing apiKey: no default openviking entry injected (never points to default 1933).
 	b2, _ := json.Marshal(map[string]any{"memory": map[string]any{"openviking": map[string]any{"baseUrl": ovURL, "apiKey": ""}}})
 	if _, err := s.DB().Exec(`UPDATE app_settings SET settings_data = ? WHERE id = 'default'`, string(b2)); err != nil {
 		t.Fatal(err)
@@ -179,7 +175,6 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(b)
 		t.Errorf("missing apiKey must not inject openviking MCP entry: %s", jsonx.MarshalString(out))
 	}
 
-	// Pure filter closure semantics.
 	var objs []*jsonx.Object
 	for _, n := range []string{"read", "remember", "write", "invoke_mcp_tool", "search", "ls", "session_history"} {
 		o := jsonx.NewObject()

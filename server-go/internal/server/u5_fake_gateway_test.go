@@ -14,8 +14,6 @@ import (
 	"github.com/coder/websocket"
 )
 
-// u5FakeGW is an in-process loopback fake WeCom AI Bot WS gateway for server
-// unit tests. Never dials any external host; client always connects to 127.0.0.1.
 type u5FakeGW struct {
 	URL string
 	srv *httptest.Server
@@ -201,7 +199,6 @@ func (g *u5FakeGW) setAuthBehavior(omitErr bool, authCode int, holdSub, wrongReq
 	g.mu.Unlock()
 }
 
-// u5ThreadsWSRecorder accepts /ws/threads bridge sockets and records raw frames sent by the bridge.
 type u5ThreadsWSRecorder struct {
 	URL string
 	srv *httptest.Server

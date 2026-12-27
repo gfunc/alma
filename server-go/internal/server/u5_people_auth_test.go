@@ -46,16 +46,13 @@ func TestU5PlainChatToolTokenlessPeopleAppendAndSpoofGuards(t *testing.T) {
 	toolHdr := map[string]string{
 		"X-Alma-Tool-Call-Id": "call-u5-people-1",
 		"X-Alma-Thread-Id":    "th-u5-plain",
-		// no X-Alma-Turn-Token: simulates Node-run Bash without ALMA_TURN_TOKEN
 	}
 
-	// 1. builtin mode plain chat tokenless tool append succeeds.
 	code, body := u5DoWithHeaders(client, http.MethodPut, base+"/api/people/u5plainbuiltin", `{"append":"likes jasmine tea u5"}`, toolHdr)
 	if code != 200 || !strings.Contains(body, "likes jasmine tea u5") {
 		t.Fatalf("builtin plain tokenless people append = %d %s, want 200 containing appended fact", code, body)
 	}
 
-	// 2. Switch to OV mode directly in DB (skip first-switch migration for this auth test) -> OV ArchiveStore append works for plain chat tool.
 	if _, err := s.DB().Exec(`UPDATE app_settings SET settings_data = ? WHERE id = 'default'`, strings.Replace(settings, `"source":"builtin"`, `"source":"openviking"`, 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +71,11 @@ func TestU5PlainChatToolTokenlessPeopleAppendAndSpoofGuards(t *testing.T) {
 		t.Errorf("plain chat tool people append not in OV archive: found=%v err=%v content=%q", found, err, fc.Content)
 	}
 
-	// 3. Explicit botId override on tokenless tool call is rejected (cross-bot spoofing blocked).
 	code, body = u5DoWithHeaders(client, http.MethodPut, base+"/api/people/u5spoof", `{"append":"spoof fact","botId":"other-bot-x"}`, toolHdr)
 	if code != http.StatusForbidden {
 		t.Errorf("tokenless tool call with explicit botId = %d %s, want 403 cross-bot block", code, body)
 	}
 
-	// 4. Tokenless tool call naming non-existent thread is rejected 401.
 	badHdr := map[string]string{"X-Alma-Tool-Call-Id": "call-u5-people-2", "X-Alma-Thread-Id": "th-does-not-exist-u5"}
 	code, _ = u5DoWithHeaders(client, http.MethodPut, base+"/api/people/u5spoof2", `{"append":"x"}`, badHdr)
 	if code != http.StatusUnauthorized {

@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -240,7 +242,8 @@ func (t *sseTransport) post(ctx context.Context, msg *jsonx.Object, authed bool)
 			}
 			return t.post(ctx, msg, true)
 		}
-		return fmt.Errorf("Error POSTing to endpoint (HTTP %d): %s", resp.StatusCode, readText(resp))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return errors.New(non2xxPostError("Error POSTing to endpoint", resp.StatusCode, strings.ToValidUTF8(string(b), "�"), t.remote.headers, t.name))
 	}
 	return nil
 }

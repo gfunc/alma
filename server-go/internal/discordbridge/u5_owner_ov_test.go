@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/openviking"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/schema"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -24,32 +28,85 @@ var u5PkgOVOnce_u5dc sync.Once
 var u5PkgOVURL_u5dc, u5PkgOVKey_u5dc string
 var u5PkgOVErr_u5dc error
 
+func u5PkgOVInst_u5dc() string {
+	return "u5dc" + fmt.Sprintf("%05d", os.Getpid()%100000)
+}
+
+func u5ValidOVInstName_u5dc(name string) bool {
+	if len(name) < 1 || len(name) > 40 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func u5PkgOVScript_u5dc() string {
+	if s := strings.TrimSpace(os.Getenv("ALMA_OV_TEST_SCRIPT")); s != "" && filepath.IsAbs(s) {
+		return s
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		abs, err := filepath.Abs(filepath.Join(filepath.Dir(file), "..", "..", "..", "scripts", "ov-test-docker.sh"))
+		if err == nil {
+			return abs
+		}
+	}
+	abs, _ := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+	return abs
+}
+
+func u5CleanPkgOV_u5dc() {
+	inst := u5PkgOVInst_u5dc()
+	script := u5PkgOVScript_u5dc()
+	if !u5ValidOVInstName_u5dc(inst) || script == "" {
+		return
+	}
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", script, "clean", inst)
+	_ = cmd.Run()
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	u5CleanPkgOV_u5dc()
+	os.Exit(code)
+}
+
 func u5DcOVEnv(t *testing.T) (string, string) {
 	t.Helper()
 	u5PkgOVOnce_u5dc.Do(func() {
-		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
-		if script == "" {
-			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
-			if err != nil {
-				u5PkgOVErr_u5dc = err
-				return
-			}
-			script = abs
+		script := u5PkgOVScript_u5dc()
+		inst := u5PkgOVInst_u5dc()
+		if !u5ValidOVInstName_u5dc(inst) {
+			u5PkgOVErr_u5dc = fmt.Errorf("invalid OV instance name %q", inst)
+			return
+		}
+		if _, err := os.Stat(script); err != nil {
+			u5PkgOVErr_u5dc = fmt.Errorf("ov test script missing %s: %w", script, err)
+			return
 		}
 		startOne := func() (string, error) {
-			cmd := exec.Command("/bin/bash", script, "start", "u5dc")
-			cmd.Env = append(os.Environ(), "OV_PORT=19452")
+			cmd := exec.Command("/bin/bash", script, "start", inst)
+			cmd.Env = os.Environ()
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		}
 		out, err := startOne()
 		if err != nil {
-			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5dc")
-			_ = cleanCmd.Run()
+			_ = exec.Command("/bin/bash", script, "clean", inst).Run()
 			out, err = startOne()
 		}
 		if err != nil {
-			u5PkgOVErr_u5dc = fmt.Errorf("start u5dc: %v (%s)", err, strings.TrimSpace(out))
+			u5PkgOVErr_u5dc = fmt.Errorf("start %s: %v (%s)", inst, err, strings.TrimSpace(out))
 			return
 		}
 		kv := map[string]string{}
@@ -170,27 +227,39 @@ func TestU5DiscordEnsureProfileWritesOVArchiveNotLocalBypass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc, found, err := client.ReadFile(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
+	var fc openviking.FileContent
+	found := false
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		fc, found, err = client.ReadFile(ctx, uri)
+		if err == nil && found && strings.Contains(fc.Content, `discord_id: "55001"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if !found || !strings.Contains(fc.Content, `discord_id: "55001"`) {
-		t.Fatalf("discord ensureProfile did not write profile to OV archive: found=%v content=%q uri=%s", found, fc.Content, uri)
+		t.Fatalf("discord async ensureProfile did not write profile to OV archive: found=%v content=%q uri=%s", found, fc.Content, uri)
 	}
 
-	// OV 500: local .md must not be written as fallback.
-	ov500Calls := 0
+	ov500Calls := &atomic.Int32{}
 	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ov500Calls++
+		ov500Calls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv500.Close()
 	u5SetDcSettings(t, db, map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": srv500.URL, "apiKey": ovKey}})
 	b.ensureProfile(home, "55002", "dcfail", "dcfailu5", "")
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if ov500Calls.Load() > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if _, err := os.Stat(filepath.Join(home, ".config", "alma", "people", "dcfailu5.md")); !os.IsNotExist(err) {
 		t.Errorf("OV 500 left local fallback .md file created (err=%v), must never fall back to local write in OV mode", err)
 	}
-	if ov500Calls == 0 {
+	if ov500Calls.Load() == 0 {
 		t.Error("OV 500 branch never attempted OV write")
 	}
 }

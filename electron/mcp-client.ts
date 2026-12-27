@@ -16,7 +16,7 @@ import { isMCPStdioConfig, isMCPRemoteConfig, type MCPServerConfigData, type MCP
 import { mcpOAuthManager } from './mcp-oauth-service';
 import { withAgentPluginServers } from './agentPlugins';
 import { currentLlmSession } from './llm-session';
-import { filterOpenVikingMCPTools } from './openviking-mcp-tools';
+import { filterOpenVikingMCPTools, isOpenVikingMCPServer, isOpenVikingReadOnlyTool } from './openviking-mcp-tools';
 import { healToolInput } from './tools/toolCallRepair';
 import {
     extractToolResultSafetyDirective,
@@ -307,7 +307,10 @@ export function mcpProxyEnv(proxy: unknown): Record<string, string> {
     const port = Number(p.port);
     if (!p.enabled || p.type === 'system' || !host || !Number.isInteger(port) || port < 1 || port > 65535) return {};
     const scheme = p.type === 'https' || p.type === 'socks5' ? p.type : 'http';
-    const auth = typeof p.username === 'string' && p.username ? `${encodeURIComponent(p.username)}:${encodeURIComponent(typeof p.password === 'string' ? p.password : '')}@` : '';
+    const auth =
+        typeof p.username === 'string' && p.username
+            ? `${encodeURIComponent(p.username)}:${encodeURIComponent(typeof p.password === 'string' ? p.password : '')}@`
+            : '';
     const url = `${scheme}://${auth}${host.includes(':') ? `[${host}]` : host}:${port}`;
     const env: Record<string, string> = { HTTP_PROXY: url, HTTPS_PROXY: url, http_proxy: url, https_proxy: url };
     if (scheme === 'socks5') env.ALL_PROXY = env.all_proxy = url;
@@ -822,6 +825,9 @@ class MCPClientManager extends EventEmitter {
     }
 
     async callTool(serverName: string, toolName: string, args: any): Promise<any> {
+        if (isOpenVikingMCPServer(serverName) && !isOpenVikingReadOnlyTool(toolName)) {
+            throw new Error(`openviking server is read-only; tool ${toolName} is not allowed`);
+        }
         // go-bridge(mcp): the arguments are healed here, the call runs in Go.
         if (this.goMCP) {
             const schema = this.servers.get(serverName)?.tools.find(t => t.name === toolName)?.inputSchema;

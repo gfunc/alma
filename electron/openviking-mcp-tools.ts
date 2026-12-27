@@ -9,6 +9,10 @@ export function isOpenVikingMCPServer(serverName: string): boolean {
     return serverName === OPENVIKING_SERVER_NAME;
 }
 
+export function isOpenVikingReadOnlyTool(toolName: string): boolean {
+    return ALLOWED.has(toolName);
+}
+
 /**
  * Discovery-time allowlist applied only to the OpenViking MCP server. Other
  * MCP servers' tool arrays pass through untouched by reference.

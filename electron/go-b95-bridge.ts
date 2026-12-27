@@ -72,7 +72,7 @@ function bridgeState(d: B95Deps, brand: FeishuBrandName) {
     return { bot: true, profileArgs: bot.getProfileArgs() };
 }
 
-function done(d: B95Deps, b: Record<string, any>) {
+function done(d: B95Deps, b: Record<string, unknown>) {
     const bot = d.feishuBridge(brandOf(b.brand))?.getBotForGo();
     if (!bot) return {};
     for (const r of Array.isArray(b.records) ? b.records : []) {
@@ -89,7 +89,7 @@ function done(d: B95Deps, b: Record<string, any>) {
 export function registerB95GoBridge(app: express.Express, authorized: (req: express.Request) => boolean, deps: B95Deps): void {
     app.post('/__alma_go/feishu', async (req, res) => {
         if (!authorized(req)) return res.status(403).end();
-        const b = (req.body ?? {}) as Record<string, any>;
+        const b = (req.body ?? {}) as Record<string, unknown>;
         try {
             switch (b.op) {
                 case 'env':
@@ -110,8 +110,14 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
                     const { runWecomTranscribe } = await import('./wecom-transcribe');
                     const { transcribeFeishuAudioCloud, transcribeFeishuAudioLocal } = await import('./channels/feishu-bot');
                     const { databaseService } = await import('./database-sqlite');
+                    const ac = new AbortController();
+                    res.on('close', () => {
+                        if (!res.writableEnded) ac.abort();
+                    });
                     const text = await runWecomTranscribe(audioPath, {
-                        cloud: p => (b.skipCloud === true ? Promise.resolve(null) : transcribeFeishuAudioCloud(p)),
+                        skipCloud: b.skipCloud === true,
+                        signal: ac.signal,
+                        cloud: p => transcribeFeishuAudioCloud(p),
                         local: (p, model, language) => transcribeFeishuAudioLocal(p, model, language),
                         whisper: () => {
                             const row = databaseService.getSettings();
@@ -130,7 +136,7 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
 
     app.post('/__alma_go/weixin', async (req, res) => {
         if (!authorized(req)) return res.status(403).end();
-        const b = (req.body ?? {}) as Record<string, any>;
+        const b = (req.body ?? {}) as Record<string, unknown>;
         try {
             switch (b.op) {
                 case 'prepare': {

@@ -40,6 +40,8 @@ func u5NewBareServer(t *testing.T, home, dataDir string) *Server {
 		Child:      nodechild.Config{Lazy: true},
 	})
 	t.Cleanup(func() {
+		s.stopWecomApplyWorker()
+		s.stopMCPReconcileWorker()
 		if s.MCP != nil {
 			s.MCP.StopAll()
 		}
@@ -97,7 +99,6 @@ func TestU5WecomGoRoutesAndChatsendOnRealServer(t *testing.T) {
 		}
 	}
 
-	// Mapping platform=wecom without explicit body platform also reaches WeCom branch.
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	if _, err := s.DB().Exec(`INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('th-u5-map', 't', ?, ?)`, now, now); err != nil {
 		t.Fatal(err)

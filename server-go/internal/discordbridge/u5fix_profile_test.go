@@ -3,6 +3,8 @@ package discordbridge
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -38,13 +40,72 @@ func TestU5FixCreateProfileOVPreservesPlainMarkdown(t *testing.T) {
 	t.Cleanup(func() { _ = client.DeleteFile(context.Background(), uri, true) })
 
 	b := &Bot{s: &Service{cfg: Config{DB: func() *sql.DB { return db }, DataDir: dataDir, Logf: func(string, ...any) {}}}, ctx: ctx}
-	b.ensureProfile(home, "990011", "plainuser", safeName, "")
+	b.createProfileOV(db, home, "", safeName, "990011", "plainuser")
 
 	fc, found, err := client.ReadFile(ctx, uri)
 	if err != nil || !found {
-		t.Fatalf("read profile after ensureProfile: found=%v err=%v", found, err)
+		t.Fatalf("read profile after createProfileOV: found=%v err=%v", found, err)
 	}
 	if fc.Content != plain {
 		t.Fatalf("createProfileOV overwrote pre-existing plain Markdown profile:\ngot  %q\nwant %q", fc.Content, plain)
 	}
+
+	const frontmatterOther = "---\ndiscord_id: \"11111\"\nextra: keep-me\n---\nCurated body\n"
+	safeName2 := "u5fixfrontmatter"
+	uri2, err := paths.ArchiveFileURI(memscope.Scope{Kind: memscope.ScopeDefault}, "people/"+safeName2+".md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.WriteFile(ctx, uri2, frontmatterOther, "replace", nil, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.DeleteFile(context.Background(), uri2, true) })
+	b.createProfileOV(db, home, "", safeName2, "990011", "plainuser")
+	fc2, found2, err := client.ReadFile(ctx, uri2)
+	if err != nil || !found2 || fc2.Content != frontmatterOther {
+		t.Fatalf("createProfileOV altered existing frontmatter profile: found=%v err=%v content=%q", found2, err, fc2.Content)
+	}
+}
+
+func TestU5FixDiscordOVProfileOffReplyPath(t *testing.T) {
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hanging.Close)
+
+	home, dataDir := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ALMA_DATA_DIR", dataDir)
+	t.Setenv("XDG_CONFIG_HOME", home+"/.config")
+	db := u5DcDB(t, dataDir)
+	u5SetDcSettings(t, db, map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": hanging.URL, "apiKey": "u5fix-offpath-key"}})
+
+	prev := PeopleScopeBotIDForChat
+	PeopleScopeBotIDForChat = nil
+	t.Cleanup(func() { PeopleScopeBotIDForChat = prev })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &Bot{s: &Service{cfg: Config{DB: func() *sql.DB { return db }, DataDir: dataDir, Logf: func(string, ...any) {}}}, ctx: ctx}
+
+	start := time.Now()
+	b.ensureProfileForChat("chan-offpath", home, "77123", "offpathuser", "u5fixoffpath", "")
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		cancel()
+		t.Fatalf("Discord ensureProfileForChat blocked turn path for %v while OV hangs", elapsed)
+	}
+	if _, ok := dcOVProfileInflight.Load("chan-offpath|u5fixoffpath"); !ok {
+		cancel()
+		t.Fatal("expected async OV profile job registered before off-path completion")
+	}
+	cancel()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := dcOVProfileInflight.Load("chan-offpath|u5fixoffpath"); !ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("async Discord profile creation did not exit after context cancel")
 }

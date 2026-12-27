@@ -394,6 +394,9 @@ func (m *Manager) Reconnect(ctx context.Context, name string) (bool, string) {
 	servers := m.withPlugins(cfg)
 	c, ok := servers.Get(name)
 	if !ok || !jsonx.Truthy(c) {
+		if m.get(name) != nil {
+			m.stopServer(name)
+		}
 		return false, `Server "` + name + `" not found in config`
 	}
 	m.stopServer(name)
@@ -775,7 +778,7 @@ func (m *Manager) connectRemote(name string, cfg *jsonx.Object, secs float64) (*
 		client = m.Poppy.MCPClient(ctx, name, u.String(), domain, client)
 		cancel()
 	}
-	base := remote{name: name, url: u.String(), headers: headers, oauth: m.OAuth, client: client}
+	base := remote{name: name, url: u.String(), headers: headers, oauth: m.OAuth, client: mcpRedirectHTTPClient(client)}
 	if !jsonx.Truthy(cfg.Val("transport")) || cfg.Val("transport") != "sse" {
 		conn := newRPC()
 		r := base
@@ -869,9 +872,19 @@ func (m *Manager) ready(name string) (*server, error) {
 	return sv, nil
 }
 
+var openVikingReadOnlyTools = map[string]bool{
+	"read": true, "find": true, "search": true, "grep": true, "list": true,
+	"tree": true, "glob": true, "download": true, "session_history": true,
+}
+
+func OpenVikingReadOnlyToolAllowed(toolName string) bool { return openVikingReadOnlyTools[toolName] }
+
 // CallTool is callTool(server, tool, args) with args already normalized
 // (Node does that against the tool's inputSchema before calling).
 func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, args any, hasArgs bool) (any, error) {
+	if serverName == "openviking" && !openVikingReadOnlyTools[toolName] {
+		return nil, fmt.Errorf("openviking server is read-only; tool %s is not allowed", toolName)
+	}
 	sv, err := m.ready(serverName)
 	if err != nil {
 		return nil, err

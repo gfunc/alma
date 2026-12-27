@@ -40,6 +40,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/memplatform"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/toolgen"
 	"github.com/yetone/alma/server-go/internal/toolmodel"
@@ -312,20 +313,15 @@ func (s *Service) summarizeAndStore(ctx context.Context, in TurnMemory) (created
 			run.userID = memplatform.ForID(memPlatform, m[1]) + ":" + m[1]
 		}
 		if memPlatform == "wecom" {
-			// Prefer this turn's own user row metadata over the group mapping's
-			// external_user_id, which an interleaved later speaker overwrites.
-			ext := ""
-			if idStr, ok := messages[i].ID.(string); ok && idStr != "" {
-				var raw sql.NullString
-				if err := db.QueryRowContext(ctx, `SELECT json_extract("metadata", '$.externalUserId') FROM "chat_messages" WHERE "id" = ? LIMIT 1`, idStr).Scan(&raw); err == nil && raw.Valid {
-					ext = strings.TrimSpace(raw.String)
-				}
+			ext, found, err := persona.TurnUserRowMetadataExt(ctx, db, in.ThreadID, in.MessageID)
+			if err != nil {
+				log.Printf("[Memory] wecom speaker metadata lookup failed for anchor %s: %v", in.MessageID, err)
+				return nil, nil, toNode("wecom speaker metadata lookup")
 			}
-			ext = strings.TrimSpace(strings.TrimPrefix(ext, "wecom:"))
-			if ext != "" {
-				run.userID = "wecom:" + ext
+			if found && ext != "" {
+				run.userID = "wecom:" + strings.TrimPrefix(strings.TrimSpace(ext), "wecom:")
 			} else {
-				run.userID = "wecom:" + strings.TrimSpace(strings.TrimPrefix(extUser.String, "wecom:"))
+				run.userID = "wecom:" + strings.TrimPrefix(strings.TrimSpace(extUser.String), "wecom:")
 			}
 		}
 		break

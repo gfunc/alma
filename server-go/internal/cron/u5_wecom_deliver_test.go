@@ -22,16 +22,18 @@ func TestU5CronDeliverAndFailureNoticeEmitWecomOps(t *testing.T) {
 		t.Fatalf("deliver ops = %s, want one deliver op platform=wecom target=A205820", jsonx.MarshalString(ops))
 	}
 
+	deliverCh := make(chan struct{}, 4)
+	h.handle("deliver", func(b *jsonx.Object) (any, error) {
+		deliverCh <- struct{}{}
+		return jsonx.NewObject(), nil
+	})
 	h.do(func(tk *task) {
 		h.s.failRun(tk, job.Val("id"), "LLM gateway timeout", "run-u5-wc-fail-1", "")
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ops = h.opsOf("deliver")
-		if len(ops) >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-deliverCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected failure notice deliver op within bounded channel wait")
 	}
 	ops = h.opsOf("deliver")
 	if len(ops) != 2 {

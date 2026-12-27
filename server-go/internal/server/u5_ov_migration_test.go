@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/ovmigrate"
 	"github.com/yetone/alma/server-go/internal/persona"
 )
 
@@ -20,32 +23,85 @@ var u5PkgOVOnce_u5mig sync.Once
 var u5PkgOVURL_u5mig, u5PkgOVKey_u5mig string
 var u5PkgOVErr_u5mig error
 
+func u5PkgOVInst_u5mig() string {
+	return "u5mig" + fmt.Sprintf("%05d", os.Getpid()%100000)
+}
+
+func u5ValidOVInstName_u5mig(name string) bool {
+	if len(name) < 1 || len(name) > 40 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func u5PkgOVScript_u5mig() string {
+	if s := strings.TrimSpace(os.Getenv("ALMA_OV_TEST_SCRIPT")); s != "" && filepath.IsAbs(s) {
+		return s
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		abs, err := filepath.Abs(filepath.Join(filepath.Dir(file), "..", "..", "..", "scripts", "ov-test-docker.sh"))
+		if err == nil {
+			return abs
+		}
+	}
+	abs, _ := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+	return abs
+}
+
+func u5CleanPkgOV_u5mig() {
+	inst := u5PkgOVInst_u5mig()
+	script := u5PkgOVScript_u5mig()
+	if !u5ValidOVInstName_u5mig(inst) || script == "" {
+		return
+	}
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", script, "clean", inst)
+	_ = cmd.Run()
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	u5CleanPkgOV_u5mig()
+	os.Exit(code)
+}
+
 func u5MigrationOVEnv(t *testing.T) (string, string) {
 	t.Helper()
 	u5PkgOVOnce_u5mig.Do(func() {
-		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
-		if script == "" {
-			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
-			if err != nil {
-				u5PkgOVErr_u5mig = err
-				return
-			}
-			script = abs
+		script := u5PkgOVScript_u5mig()
+		inst := u5PkgOVInst_u5mig()
+		if !u5ValidOVInstName_u5mig(inst) {
+			u5PkgOVErr_u5mig = fmt.Errorf("invalid OV instance name %q", inst)
+			return
+		}
+		if _, err := os.Stat(script); err != nil {
+			u5PkgOVErr_u5mig = fmt.Errorf("ov test script missing %s: %w", script, err)
+			return
 		}
 		startOne := func() (string, error) {
-			cmd := exec.Command("/bin/bash", script, "start", "u5mig")
-			cmd.Env = append(os.Environ(), "OV_PORT=19455")
+			cmd := exec.Command("/bin/bash", script, "start", inst)
+			cmd.Env = os.Environ()
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		}
 		out, err := startOne()
 		if err != nil {
-			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5mig")
-			_ = cleanCmd.Run()
+			_ = exec.Command("/bin/bash", script, "clean", inst).Run()
 			out, err = startOne()
 		}
 		if err != nil {
-			u5PkgOVErr_u5mig = fmt.Errorf("start u5mig: %v (%s)", err, strings.TrimSpace(out))
+			u5PkgOVErr_u5mig = fmt.Errorf("start %s: %v (%s)", inst, err, strings.TrimSpace(out))
 			return
 		}
 		kv := map[string]string{}
@@ -79,9 +135,6 @@ func u5MigrationOVEnv(t *testing.T) (string, string) {
 
 func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T) {
 	ovURL, ovKey := u5MigrationOVEnv(t)
-	// Seed home ~/.config/alma files BEFORE server starts. Build server manually via helper by
-	// pre-seeding settings, then place files in the home dir u5NewTCPWecomServer uses:
-	// u5NewTCPWecomServer creates its own home via t.Setenv, so we seed files after it returns but before PUT.
 	initialMem := map[string]any{
 		"enabled": true, "autoRetrieve": true, "autoSummarize": false,
 		"source": "builtin",
@@ -115,24 +168,27 @@ func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Case A: switching to openviking with apiKey missing must NOT start migration.
 	noKeyMem := map[string]any{
 		"enabled": true, "autoRetrieve": true, "autoSummarize": false,
 		"source":     "openviking",
 		"openviking": map[string]any{"baseUrl": ovURL, "apiKey": ""},
 	}
 	bodyNoKey, _ := json.Marshal(map[string]any{"memory": noKeyMem})
+	beforeSpawns := s.firstSwitchSpawned.Load()
 	code, body, _ := u5HTTP(client, "PUT", base+"/api/settings", string(bodyNoKey))
 	if code != 200 {
 		t.Fatalf("PUT missing-key memory settings = %d %s", code, body)
 	}
-	time.Sleep(500 * time.Millisecond)
+	curNoKey, _ := jsonx.Parse(bodyNoKey)
+	s.maybeTriggerFirstSwitchOVMigration(curNoKey.(*jsonx.Object))
 	_, stBody, _ := u5HTTP(client, "GET", base+"/api/memories/ov-migrate/status", "")
 	if strings.Contains(stBody, `"done":true`) || strings.Contains(stBody, `"running":true`) {
 		t.Fatalf("missing apiKey must not run migration, got status %s", stBody)
 	}
+	if got := s.firstSwitchSpawned.Load(); got != beforeSpawns {
+		t.Fatalf("missing apiKey spawned %d migration workers, want 0", got-beforeSpawns)
+	}
 
-	// Case B: real switch/late-key fill into openviking with baseUrl+apiKey -> async migration, PUT fast.
 	okMem := map[string]any{
 		"enabled": true, "autoRetrieve": true, "autoSummarize": false,
 		"source":     "openviking",
@@ -166,7 +222,6 @@ func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T)
 	migDur := time.Since(pollStart).Round(time.Millisecond)
 	t.Logf("PUT settings returned in %v; migration reached done:true in %v (status %s)", dur.Round(time.Millisecond), migDur, lastStatus)
 
-	// Independent OV verification via openviking.Client ReadFile.
 	ctx := context.Background()
 	ovClient, paths, _, err := persona.ResolveOVClient(ctx, s.DB())
 	if err != nil {
@@ -185,7 +240,6 @@ func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T)
 	}
 	v1, content1 := fc.TimestampVersion, fc.Content
 
-	// Switch back to builtin then again to openviking; also repeat PUT while already openviking.
 	builtinMem := map[string]any{"enabled": true, "source": "builtin", "openviking": map[string]any{"baseUrl": ovURL, "apiKey": ovKey}}
 	bb, _ := json.Marshal(map[string]any{"memory": builtinMem})
 	if c, b, _ := u5HTTP(client, "PUT", base+"/api/settings", string(bb)); c != 200 {
@@ -194,9 +248,16 @@ func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T)
 	if c, b, d := u5HTTP(client, "PUT", base+"/api/settings", string(okBody)); c != 200 || d >= 2*time.Second {
 		t.Fatalf("second switch PUT = %d dur=%v body=%s", c, d, b)
 	}
-	// Repeated save while already openviking (idempotent no-op).
 	_, _, _ = u5HTTP(client, "PUT", base+"/api/settings", string(okBody))
-	time.Sleep(1200 * time.Millisecond)
+	secondRes, secondErr := ovmigrate.Migrate(ctx, ovmigrate.Options{
+		Store: ovClient, Paths: paths, Scope: memscope.Scope{Kind: memscope.ScopeDefault},
+		LocalDir: filepath.Join(os.Getenv("HOME"), ".config", "alma"),
+		DataDir:  persona.ResolveDataDir(), DestinationKey: persona.ConfigHashForDB(s.DB()),
+		BaseURL: ovURL, APIKey: ovKey, DB: s.DB(),
+	})
+	if secondErr != nil || !secondRes.Skipped || secondRes.UploadedFiles != 0 {
+		t.Fatalf("direct repeat Migrate = skipped=%v uploaded=%d err=%v, want skipped idempotent 0 uploads", secondRes.Skipped, secondRes.UploadedFiles, secondErr)
+	}
 
 	fc2, found2, err := ovClient.ReadFile(ctx, uri)
 	if err != nil || !found2 {

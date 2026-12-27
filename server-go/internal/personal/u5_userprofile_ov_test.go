@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/persona"
@@ -21,32 +23,85 @@ var u5PkgOVOnce_u5ps sync.Once
 var u5PkgOVURL_u5ps, u5PkgOVKey_u5ps string
 var u5PkgOVErr_u5ps error
 
+func u5PkgOVInst_u5ps() string {
+	return "u5ps" + fmt.Sprintf("%05d", os.Getpid()%100000)
+}
+
+func u5ValidOVInstName_u5ps(name string) bool {
+	if len(name) < 1 || len(name) > 40 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func u5PkgOVScript_u5ps() string {
+	if s := strings.TrimSpace(os.Getenv("ALMA_OV_TEST_SCRIPT")); s != "" && filepath.IsAbs(s) {
+		return s
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		abs, err := filepath.Abs(filepath.Join(filepath.Dir(file), "..", "..", "..", "scripts", "ov-test-docker.sh"))
+		if err == nil {
+			return abs
+		}
+	}
+	abs, _ := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+	return abs
+}
+
+func u5CleanPkgOV_u5ps() {
+	inst := u5PkgOVInst_u5ps()
+	script := u5PkgOVScript_u5ps()
+	if !u5ValidOVInstName_u5ps(inst) || script == "" {
+		return
+	}
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", script, "clean", inst)
+	_ = cmd.Run()
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	u5CleanPkgOV_u5ps()
+	os.Exit(code)
+}
+
 func u5PersonalOVEnv(t *testing.T) (string, string) {
 	t.Helper()
 	u5PkgOVOnce_u5ps.Do(func() {
-		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
-		if script == "" {
-			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
-			if err != nil {
-				u5PkgOVErr_u5ps = err
-				return
-			}
-			script = abs
+		script := u5PkgOVScript_u5ps()
+		inst := u5PkgOVInst_u5ps()
+		if !u5ValidOVInstName_u5ps(inst) {
+			u5PkgOVErr_u5ps = fmt.Errorf("invalid OV instance name %q", inst)
+			return
+		}
+		if _, err := os.Stat(script); err != nil {
+			u5PkgOVErr_u5ps = fmt.Errorf("ov test script missing %s: %w", script, err)
+			return
 		}
 		startOne := func() (string, error) {
-			cmd := exec.Command("/bin/bash", script, "start", "u5ps")
-			cmd.Env = append(os.Environ(), "OV_PORT=19454")
+			cmd := exec.Command("/bin/bash", script, "start", inst)
+			cmd.Env = os.Environ()
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		}
 		out, err := startOne()
 		if err != nil {
-			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5ps")
-			_ = cleanCmd.Run()
+			_ = exec.Command("/bin/bash", script, "clean", inst).Run()
 			out, err = startOne()
 		}
 		if err != nil {
-			u5PkgOVErr_u5ps = fmt.Errorf("start u5ps: %v (%s)", err, strings.TrimSpace(out))
+			u5PkgOVErr_u5ps = fmt.Errorf("start %s: %v (%s)", inst, err, strings.TrimSpace(out))
 			return
 		}
 		kv := map[string]string{}
@@ -114,8 +169,11 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(b)
 		}
 	}
 	setMem("openviking")
-	if got := profileFn(); got != "" {
-		t.Errorf("personal UserProfile returned unsynced local USER.md in OV mode (%d bytes), want empty fail-closed", len(got))
+	if got := profileFn(); got != userMD {
+		t.Errorf("personal UserProfile prompt context = %q, want local mirror text %q regardless of owner sidecar", got, userMD)
+	}
+	if persona.OwnerMirrorAllowed(db, filepath.Join(cfgDir, "USER.md"), dataDir) {
+		t.Error("OwnerMirrorAllowed permission gate trusted unsynced mirror in OV mode, want false")
 	}
 	ctx := context.Background()
 	st, err := persona.NewArchiveStoreForDB(ctx, db, dataDir, home)
@@ -127,6 +185,9 @@ ON CONFLICT(id) DO UPDATE SET settings_data = excluded.settings_data`, string(b)
 	}
 	if got := profileFn(); !strings.Contains(got, "U5 owner profile body") {
 		t.Errorf("personal UserProfile after OV sync = %q, want synced USER.md content", got)
+	}
+	if !persona.OwnerMirrorAllowed(db, filepath.Join(cfgDir, "USER.md"), dataDir) {
+		t.Error("OwnerMirrorAllowed permission gate rejected OV-confirmed mirror, want true")
 	}
 	setMem("builtin")
 	if got := profileFn(); !strings.Contains(got, "U5 owner profile body") {
