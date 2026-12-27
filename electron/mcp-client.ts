@@ -16,6 +16,7 @@ import { isMCPStdioConfig, isMCPRemoteConfig, type MCPServerConfigData, type MCP
 import { mcpOAuthManager } from './mcp-oauth-service';
 import { withAgentPluginServers } from './agentPlugins';
 import { currentLlmSession } from './llm-session';
+import { filterOpenVikingMCPTools } from './openviking-mcp-tools';
 import { healToolInput } from './tools/toolCallRepair';
 import {
     extractToolResultSafetyDirective,
@@ -361,7 +362,7 @@ class MCPClientManager extends EventEmitter {
                 config: undefined as unknown as MCPServerConfig,
                 client: undefined as unknown as Client,
                 transport: undefined as unknown as Transport,
-                tools: s.tools ?? [],
+                tools: filterOpenVikingMCPTools(s.name, s.tools ?? []),
                 resources: s.resources ?? [],
                 resourceTemplates: s.resourceTemplates ?? [],
                 subscribedResources: new Set(),
@@ -602,12 +603,15 @@ class MCPClientManager extends EventEmitter {
 
             // Discover tools (every page)
             const tools = await listMCPTools(client, listTimeoutSec);
-            instance.tools = tools.map((t: MCPToolType) => ({
-                name: t.name,
-                description: t.description,
-                _meta: t._meta as Record<string, unknown> | undefined,
-                inputSchema: t.inputSchema as MCPTool['inputSchema'],
-            }));
+            instance.tools = filterOpenVikingMCPTools(
+                name,
+                tools.map((t: MCPToolType) => ({
+                    name: t.name,
+                    description: t.description,
+                    _meta: t._meta as Record<string, unknown> | undefined,
+                    inputSchema: t.inputSchema as MCPTool['inputSchema'],
+                }))
+            );
 
             // Discover resources if server supports them
             if (serverInfo.resources) {

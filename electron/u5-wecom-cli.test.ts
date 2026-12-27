@@ -17,6 +17,8 @@ function runAlma(home: string, base: string, args: string[]): Promise<{ code: nu
         const child = spawn('/usr/bin/node', [resolve('bin/alma'), ...args], {
             cwd: resolve('.'),
             env: {
+                APP_ROOT: '',
+                VITE_PUBLIC: '',
                 PATH: '/usr/bin:/bin',
                 HOME: home,
                 XDG_CONFIG_HOME: join(home, '.config'),
@@ -24,7 +26,6 @@ function runAlma(home: string, base: string, args: string[]): Promise<{ code: nu
                 ALMA_DATA_DIR: join(home, 'data'),
                 ALMA_API_URL: base,
             },
-            stdio: ['ignore', 'pipe', 'pipe'],
         });
         let stdout = '';
         let stderr = '';

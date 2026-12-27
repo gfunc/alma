@@ -125,6 +125,9 @@ type Manager struct {
 	// Plugins adds the servers of installed Agent Plugins to mcp.json's
 	// (agentplugins.Merge); nil: mcp.json's alone.
 	Plugins func(servers *jsonx.Object) *jsonx.Object
+	// FilterTools optionally filters a server's discovered tools once after
+	// tools/list before ServerState.Tools is stored and published. Nil: unchanged.
+	FilterTools func(serverName string, tools []*jsonx.Object) []*jsonx.Object
 
 	opMu        sync.Mutex // initialize / refresh / reconnect / stop
 	initialized bool
@@ -562,6 +565,9 @@ func (m *Manager) startServer(name string, c any) {
 	if err != nil {
 		fail(err)
 		return
+	}
+	if m.FilterTools != nil {
+		tools = m.FilterTools(name, tools)
 	}
 	m.mu.Lock()
 	sv.tools = tools

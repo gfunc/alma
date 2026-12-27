@@ -14,6 +14,8 @@ import (
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/store"
 )
 
 // G20b: FeishuBridge.buildTurnInput (feishu-bridge.ts) here: the quoted
@@ -39,8 +41,34 @@ var (
 // ownerInfo is FeishuBridge.getOwnerInfo: USER.md's front matter.
 type ownerInfo struct{ name, feishuID string }
 
+// OwnerGate overrides USER.md mirror trust; nil checks ALMA_DATA_DIR DB in OV mode.
+var OwnerGate func(home string) bool
+
+func ownerMirrorAllowedForHome(home string) bool {
+	if OwnerGate != nil {
+		return OwnerGate(home)
+	}
+	dataDir := strings.TrimSpace(os.Getenv("ALMA_DATA_DIR"))
+	if dataDir == "" {
+		return true
+	}
+	db, err := store.OpenReadOnly(filepath.Join(dataDir, store.DBFile))
+	if err != nil || db == nil {
+		return true
+	}
+	defer db.Close()
+	src, err := persona.MemorySourceFromDBE(db)
+	if err != nil || src != "openviking" {
+		return true
+	}
+	return persona.OwnerMirrorAllowed(db, filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
 func readOwnerInfo(home string) ownerInfo {
 	var info ownerInfo
+	if !ownerMirrorAllowedForHome(home) {
+		return info
+	}
 	b, err := os.ReadFile(filepath.Join(home, ".config", "alma", "USER.md"))
 	if err != nil {
 		return info

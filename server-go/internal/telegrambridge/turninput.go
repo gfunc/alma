@@ -12,6 +12,8 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/store"
 )
 
 // G13c: the Telegram turn's calls a Go bot answers itself (server-go/PLAN.md
@@ -43,8 +45,34 @@ var (
 	urlSchemeRe = lazyre.New(`(?i)https?://`)
 )
 
+// OwnerGate overrides owner mirror trust for USER.md reads; nil uses ALMA_DATA_DIR DB.
+var OwnerGate func(home string) bool
+
+func ownerMirrorAllowedForHome(home string) bool {
+	if OwnerGate != nil {
+		return OwnerGate(home)
+	}
+	dataDir := strings.TrimSpace(os.Getenv("ALMA_DATA_DIR"))
+	if dataDir == "" {
+		return true
+	}
+	db, err := store.OpenReadOnly(filepath.Join(dataDir, store.DBFile))
+	if err != nil || db == nil {
+		return true
+	}
+	defer db.Close()
+	src, err := persona.MemorySourceFromDBE(db)
+	if err != nil || src != "openviking" {
+		return true
+	}
+	return persona.OwnerMirrorAllowed(db, filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
 func readOwnerInfo(home string) ownerInfo {
 	var info ownerInfo
+	if !ownerMirrorAllowedForHome(home) {
+		return info
+	}
 	b, err := os.ReadFile(filepath.Join(home, ".config", "alma", "USER.md"))
 	if err != nil {
 		return info

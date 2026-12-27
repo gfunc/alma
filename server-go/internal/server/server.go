@@ -1888,6 +1888,25 @@ func New(cfg Config) *Server {
 		Transcribe: s.wecomTranscribe,
 	})
 	s.Wecom.Register(r)
+	telegrambridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	discordbridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	feishubridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	personal.UserProfileGate = s.bridgeOwnerMirrorAllowed
+	peopleScopeByChat := func(platform, externalChatID string) string {
+		db := s.DB()
+		if db == nil || externalChatID == "" {
+			return ""
+		}
+		var tid string
+		if err := db.QueryRow(`SELECT thread_id FROM channel_mappings WHERE external_chat_id = ? AND platform = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, externalChatID, platform).Scan(&tid); err != nil || tid == "" {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return s.routineThreadBot(ctx, tid)
+	}
+	telegrambridge.PeopleScopeBotIDForChat = peopleScopeByChat
+	discordbridge.PeopleScopeBotIDForChat = peopleScopeByChat
 	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Wecom: s.chatSendWecom}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
@@ -2310,6 +2329,14 @@ func New(cfg Config) *Server {
 			home, _ := os.UserHomeDir()
 			return agentplugins.Merge(servers, home)
 		}}
+		prevMCPPlugins := s.MCP.Plugins
+		s.MCP.Plugins = func(servers *jsonx.Object) *jsonx.Object {
+			if prevMCPPlugins != nil {
+				servers = prevMCPPlugins(servers)
+			}
+			return s.mergeOpenVikingMCPServer(servers)
+		}
+		s.MCP.FilterTools = filterOpenVikingMCPToolObjects
 		s.MCP.ProxyEnv = func() string {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -3851,6 +3878,90 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	if h.s.toolGroupSummaries != nil && at != nil && at.MessageID != "" {
 		go h.s.toolGroupSummaries.EnqueueMessage(threadID, at.MessageID)
 	}
+}
+
+// filterOpenVikingMCPToolObjects applies U4's read-only allowlist to server
+// name "openviking" only; other MCP servers' tool objects pass by unchanged.
+func filterOpenVikingMCPToolObjects(serverName string, tools []*jsonx.Object) []*jsonx.Object {
+	if serverName != "openviking" {
+		return tools
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if n, ok := t.Val("name").(string); ok {
+			names = append(names, n)
+		}
+	}
+	allowed := memories.OpenVikingReadOnlyToolFilter(names)
+	keep := make(map[string]bool, len(allowed))
+	for _, n := range allowed {
+		keep[n] = true
+	}
+	seen := make(map[string]bool, len(keep))
+	out := make([]*jsonx.Object, 0, len(keep))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		n, _ := t.Val("name").(string)
+		if keep[n] && !seen[n] {
+			seen[n] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// mergeOpenVikingMCPServer merges the single "openviking" MCP server entry in
+// memory from settings.memory.openviking without touching mcp.json on disk or
+// other MCP server entries. Missing baseUrl or apiKey leaves no default entry.
+func (s *Server) mergeOpenVikingMCPServer(servers *jsonx.Object) *jsonx.Object {
+	out := jsonx.NewObject()
+	if servers != nil {
+		for _, k := range servers.Keys() {
+			out.Set(k, servers.Val(k))
+		}
+	}
+	db := s.DB()
+	if db == nil {
+		return out
+	}
+	cfg := memories.OpenVikingSettingsFromDB(db)
+	baseURL := strings.TrimSpace(cfg.BaseURL)
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if baseURL == "" || apiKey == "" {
+		return out
+	}
+	entry := jsonx.NewObject()
+	if prev, ok := jsonx.AsObject(out.Val("openviking")); ok && prev != nil {
+		for _, k := range prev.Keys() {
+			entry.Set(k, prev.Val(k))
+		}
+	}
+	entry.Set("url", strings.TrimRight(baseURL, "/")+"/mcp")
+	headers := jsonx.NewObject()
+	if prevH, ok := jsonx.AsObject(entry.Val("headers")); ok && prevH != nil {
+		for _, k := range prevH.Keys() {
+			headers.Set(k, prevH.Val(k))
+		}
+	}
+	headers.Set("X-API-Key", apiKey)
+	entry.Set("headers", headers)
+	out.Set("openviking", entry)
+	return out
+}
+
+// bridgeOwnerMirrorAllowed gates USER.md owner fields by U4's sidecar and
+// current OV config hash check; nil DB fails closed.
+func (s *Server) bridgeOwnerMirrorAllowed(home string) bool {
+	dataDir := s.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = persona.ResolveDataDir()
+	}
+	return persona.OwnerMirrorAllowed(s.DB(), filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
 }
 
 // chatSendWecom adapts wecom.Service to chatsend's callback contract.

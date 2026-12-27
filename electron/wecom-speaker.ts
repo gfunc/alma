@@ -13,7 +13,9 @@ export function wecomMemoryUserId(platform: string | undefined, fallbackUserId: 
     if (ext.startsWith('wecom:')) ext = ext.slice('wecom:'.length).trim();
     if (ext) return `wecom:${ext}`;
     if (fallbackUserId && fallbackUserId.startsWith('wecom:')) {
-        return `wecom:${fallbackUserId.slice('wecom:'.length)}`;
+        let rest = fallbackUserId;
+        while (rest.startsWith('wecom:')) rest = rest.slice('wecom:'.length);
+        return rest ? `wecom:${rest}` : fallbackUserId;
     }
     return fallbackUserId;
 }

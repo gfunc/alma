@@ -9,6 +9,8 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/store"
 )
 
 // The prompt texts of policy.ts, personalAgent.ts, watch.ts (DONE_MEANS) and
@@ -343,10 +345,37 @@ func TriageMemoryQuery(m InboundMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-// UserProfile is ~/.config/alma/USER.md, or "" (USER_PROFILE_PATH).
+// UserProfileGate overrides USER.md trust for UserProfile; nil checks ALMA_DATA_DIR DB.
+var UserProfileGate func(home string) bool
+
+func userProfileMirrorAllowed(home string) bool {
+	if UserProfileGate != nil {
+		return UserProfileGate(home)
+	}
+	dataDir := strings.TrimSpace(os.Getenv("ALMA_DATA_DIR"))
+	if dataDir == "" {
+		return true
+	}
+	db, err := store.OpenReadOnly(filepath.Join(dataDir, store.DBFile))
+	if err != nil || db == nil {
+		return true
+	}
+	defer db.Close()
+	src, err := persona.MemorySourceFromDBE(db)
+	if err != nil || src != "openviking" {
+		return true
+	}
+	return persona.OwnerMirrorAllowed(db, filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
+// UserProfile is ~/.config/alma/USER.md, or "" (USER_PROFILE_PATH). In OV mode
+// only an OV-confirmed synced mirror with matching config hash is read.
 var UserProfile = func() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
+		return ""
+	}
+	if !userProfileMirrorAllowed(home) {
 		return ""
 	}
 	b, err := os.ReadFile(filepath.Join(home, ".config", "alma", "USER.md"))
