@@ -22,8 +22,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,9 +432,9 @@ func labelOf(t *jsonx.Object, k string) (string, bool) {
 }
 
 var (
-	jsDotPlus      = `[^\n\r\x{2028}\x{2029}]+`
-	jsDecimal      = lazyre.New(`^[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$`)
-	jsRadix        = lazyre.New(`^0([xXoObB])([0-9a-fA-F]+)$`)
+	jsDotPlus = `[^\n\r\x{2028}\x{2029}]+`
+	jsDecimal = lazyre.New(`^[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$`)
+	jsRadix   = lazyre.New(`^0([xXoObB])([0-9a-fA-F]+)$`)
 )
 
 // numberOf is JS Number(s) for a string.
@@ -743,7 +743,16 @@ func (c *CoreClaude) agentOf(t *jsonx.Object) string {
 		return known
 	}
 	if IsShellTerminal(t) {
-		if c.Deps.Windows {
+		fg := objOf(t.Val("foreground"))
+		fgName, _ := strAt(fg, "name")
+		fgArgv := strsOf(val(fg, "argv"))
+		if fgName == "" && len(fgArgv) > 0 {
+			fgName = fgArgv[0]
+		}
+		if programName(fgName) == "bwrap" && !c.Deps.Windows {
+			c.refreshProcesses(false)
+		}
+		if c.Deps.Windows || programName(fgName) == "bwrap" {
 			if u := c.agentUnderShell(t); u != nil {
 				return u.agent
 			}

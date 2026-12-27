@@ -184,7 +184,7 @@ func deniedInnerEnvKey(k string) bool {
 	}
 	switch k {
 	case "BASH_ENV", "ENV", "PROMPT_COMMAND", "CDPATH", "SHELLOPTS", "BASHOPTS",
-		"TMPDIR", "TMP", "TEMP", "PWD", "ALMA_SANDBOX_BWRAP":
+		"TMPDIR", "TMP", "TEMP", "PWD", "ALMA_SANDBOX_BWRAP", "CODEX_HOME":
 		return true
 	}
 	return false
@@ -216,6 +216,20 @@ func parseEnvList(list []string) map[string]string {
 	return m
 }
 
+func augmentInnerPath(p, home string) string {
+	seen := map[string]bool{}
+	for _, x := range filepath.SplitList(p) {
+		seen[x] = true
+	}
+	for _, extra := range []string{filepath.Join(home, ".local", "bin"), "/home/linuxbrew/.linuxbrew/bin"} {
+		if isDir(extra) && !seen[extra] {
+			p += string(os.PathListSeparator) + extra
+			seen[extra] = true
+		}
+	}
+	return p
+}
+
 func innerEnvArgs(inEnv []string, tmpdir, home string) []string {
 	source := os.Environ()
 	if inEnv != nil {
@@ -230,8 +244,12 @@ func innerEnvArgs(inEnv []string, tmpdir, home string) []string {
 			m["HOME"] = home
 		}
 	}
+	m["PATH"] = augmentInnerPath(m["PATH"], m["HOME"])
 
 	out := []string{"--clearenv"}
+	if m["HOME"] != "" {
+		out = append(out, "--setenv", "CODEX_HOME", filepath.Join(m["HOME"], ".cache", "alma-sandbox", "codex-home"))
+	}
 	for _, k := range innerEnvAllowlist {
 		if v, ok := m[k]; ok && v != "" && !deniedInnerEnvKey(k) {
 			out = append(out, "--setenv", k, v)

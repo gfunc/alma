@@ -20,6 +20,22 @@ if [ "${#shell_args[@]}" -eq 0 ]; then
 fi
 
 HOME_DIR="${HOME:-}"
+SANDBOX_CODEX_HOME=""
+if [ -n "$HOME_DIR" ]; then
+	SANDBOX_CODEX_HOME="$HOME_DIR/.cache/alma-sandbox/codex-home"
+	mkdir -p "$SANDBOX_CODEX_HOME" 2>/dev/null || true
+	cfg_src="$HOME_DIR/.codex/config.toml"
+	cfg_dst="$SANDBOX_CODEX_HOME/config.toml"
+	if [ -f "$cfg_src" ] && [ ! -L "$cfg_src" ] && [ ! -s "$cfg_dst" ] && [ -d "$SANDBOX_CODEX_HOME" ] && [ -w "$SANDBOX_CODEX_HOME" ]; then
+		cfg_tmp="$SANDBOX_CODEX_HOME/.config.toml.copy.$$"
+		if ( set -C; cat "$cfg_src" > "$cfg_tmp" ) 2>/dev/null; then
+			chmod 0600 "$cfg_tmp" 2>/dev/null || true
+			mv -f "$cfg_tmp" "$cfg_dst" 2>/dev/null || rm -f "$cfg_tmp"
+		else
+			rm -f "$cfg_tmp"
+		fi
+	fi
+fi
 HOME_PHYS=""
 if [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ]; then
 	HOME_PHYS="$(cd -- "$HOME_DIR" 2>/dev/null && pwd -P || true)"
@@ -152,14 +168,24 @@ for d in "$HOME_DIR/.gnupg" "$HOME_DIR/.aws" "$HOME_DIR/.openclaw" "$HOME_DIR/.o
 	fi
 done
 
+INNER_PATH="${PATH:-/usr/bin:/bin}"
+for extra_dir in "$HOME_DIR/.local/bin" /home/linuxbrew/.linuxbrew/bin; do
+	if [ -d "$extra_dir" ] && [[ ":$INNER_PATH:" != *":$extra_dir:"* ]]; then
+		INNER_PATH="$INNER_PATH:$extra_dir"
+	fi
+done
+
 bwrap_args+=(--clearenv)
+if [ -n "$HOME_DIR" ]; then
+	bwrap_args+=(--setenv CODEX_HOME "$SANDBOX_CODEX_HOME")
+fi
 for k in \
 	PATH HOME USER LOGNAME SHELL LANG TERM \
 	LC_ALL LC_ADDRESS LC_COLLATE LC_CTYPE LC_IDENTIFICATION LC_MEASUREMENT LC_MESSAGES \
 	LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME \
 	ALMA_API_URL ALMA_PORT ALMA_DATA_DIR ALMA_BOT_ID ALMA_CHAT_ID ALMA_THREAD_ID \
 	ALMA_MESSAGE_ID ALMA_TOOL_CALL_ID ALMA_TURN_TOKEN ALMA_SANDBOX_MODE CI DEBIAN_FRONTEND RTK_DB_PATH; do
-	val="${!k:-}"
+	if [ "$k" = "PATH" ]; then val="$INNER_PATH"; else val="${!k:-}"; fi
 	if [ -n "$val" ]; then
 		bwrap_args+=(--setenv "$k" "$val")
 	fi

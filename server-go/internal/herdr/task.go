@@ -1091,6 +1091,11 @@ func (h *hubSession) startAgent(pane, agent string, args []string) (string, erro
 	// (agent_not_found, timeout, invalid_state, invalid_params, etc.) must be
 	// surfaced instead of falling back to typing the raw command and pasting
 	// the task into a bare shell (Discord: jym).
+	if lastErr != nil {
+		if err := h.failIfTrustPrompt(pane); err != nil {
+			return "", err
+		}
+	}
 	if isCoreID(pane) && lastErr != nil {
 		if e, ok := lastErr.(*hubError); !ok || !strings.Contains(e.message, "unknown variant") {
 			return "", lastErr

@@ -1126,9 +1126,10 @@ func trustChoice(lines []string) *pendingPrompt {
 }
 
 var (
-	trustYesRe  = lazyre.New(`^(?:[❯›>]` + jsS + `*)?1\.` + jsS + `+Yes\b`)
-	trustWordRe = lazyre.New(`\btrust\b`)
-	trustWhatRe = lazyre.New(`\b(folder|files|directory|contents|project|workspace)\b`)
+	trustYesRe      = lazyre.New(`^(?:[❯›>]` + jsS + `*)?1\.` + jsS + `+Yes\b`)
+	trustOption1Alt = lazyre.New(`^(?:[❯›>]` + jsS + `*)?1\.` + jsS + `+Trust\b`)
+	trustWordRe     = lazyre.New(`\btrust\b`)
+	trustWhatRe     = lazyre.New(`\b(folder|files|directory|contents|project|workspace)\b`)
 )
 
 // trustPrompt is the question of a "do you trust this folder?" screen, ""
@@ -1141,7 +1142,7 @@ func trustPrompt(screen string) string {
 	}
 	yes := false
 	for _, r := range rows {
-		if trustYesRe.MatchString(r) {
+		if trustYesRe.MatchString(r) || trustOption1Alt.MatchString(r) {
 			yes = true
 			break
 		}
