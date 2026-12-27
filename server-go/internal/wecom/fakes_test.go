@@ -289,8 +289,9 @@ func (g *FakeGateway) Push(t *testing.T, body map[string]any) string {
 func (g *FakeGateway) PushAt(t *testing.T, body map[string]any) (string, time.Time) {
 	t.Helper()
 	req := newReqID("cb")
+	at := time.Now()
 	g.send(t, &frame{CMD: cmdCallback, Headers: frameHeaders{ReqID: req}, Body: body})
-	return req, time.Now()
+	return req, at
 }
 
 func (g *FakeGateway) Kick(t *testing.T) {
