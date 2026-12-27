@@ -16,6 +16,7 @@ import { TelegramGroupGate } from './telegram-group-gate';
 import { richMessageText, withRichText } from './telegram-rich-text';
 import { markdownToRichMessages, shouldSendAsRichMessage, type InputRichMessage } from './telegram-rich-message';
 import { databaseService } from '../database-sqlite';
+import { forwardNodePersonCreate, nodeBridgeOvMode } from '../ov-owner-gate';
 import { getAIModelByProviderId } from '../ai-model';
 
 /** A message for the owner that the bot does not answer itself; the personal agent triages it. */
@@ -2081,6 +2082,25 @@ export class TelegramBot {
                 .toLowerCase()
                 .replace(/[^a-z0-9_-]/g, '_');
 
+            if (nodeBridgeOvMode(databaseService.getSettings()?.settingsData)) {
+                const avatarPath = pathMod.default.join(profileDir, `${safeName}.avatar.telegram.jpg`);
+                const lines = [
+                    '---',
+                    `telegram_id: ${userId}`,
+                    username ? `username: "@${username}"` : '',
+                    `display_name: "${displayName}"`,
+                    `avatar: "${avatarPath}"`,
+                    `first_seen: "${new Date().toISOString().split('T')[0]}"`,
+                    '---',
+                    '',
+                    `# ${displayName}`,
+                    '',
+                    '(Profile not yet filled — observe this person and update with personality, preferences, interests)',
+                ].filter(Boolean);
+                await forwardNodePersonCreate({ name: safeName, content: lines.join('\n') + '\n' });
+                return;
+            }
+
             // Case-insensitive profile file lookup (AI may create "Boey.md" but we generate "boey.md")
             let profilePath = pathMod.default.join(profileDir, `${safeName}.md`);
             if (!fsMod.existsSync(profilePath)) {
@@ -2180,7 +2200,7 @@ export class TelegramBot {
                 if (match) profilePath = pathMod.default.join(profileDir, match);
             }
 
-            if (fsMod.existsSync(profilePath)) {
+            if (!nodeBridgeOvMode(databaseService.getSettings()?.settingsData) && fsMod.existsSync(profilePath)) {
                 let content = fsMod.readFileSync(profilePath, 'utf-8');
                 // Add/update status in frontmatter
                 const statusLine = `status: "${member.status}"`;

@@ -128,6 +128,7 @@ function debugLog(msg: string, ...args: unknown[]) {
 import { channelMappingService, getWorkspaceIdForChannel } from './channel-mapping';
 import { isAttachedThread, runContinueCommand, sourceIsPlatform } from './channel-continue';
 import { databaseService } from '../database-sqlite';
+import { nodeOwnerMirrorAllowed } from '../ov-owner-gate';
 import { listModelPickerProviders, getModelPickerProvider } from './model-picker-providers';
 import { shouldSendVoiceSmart as decideVoiceReply } from './tts-utils';
 import { transcribeCloud } from '../speech';
@@ -356,6 +357,14 @@ export class MessageBridge {
         const info = { name: '', telegramId: '', discordId: '' };
         try {
             const userPath = path.join(os.homedir(), '.config', 'alma', 'USER.md');
+            if (
+                !nodeOwnerMirrorAllowed({
+                    mirrorPath: userPath,
+                    settingsJson: databaseService.getSettings()?.settingsData,
+                    dataDir: process.env.ALMA_DATA_DIR || '',
+                })
+            )
+                return info;
             if (fs.existsSync(userPath)) {
                 const content = fs.readFileSync(userPath, 'utf-8');
                 const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +66,30 @@ func TestU5FixCreateProfileOVPreservesPlainMarkdown(t *testing.T) {
 	fc2, found2, err := client.ReadFile(ctx, uri2)
 	if err != nil || !found2 || fc2.Content != frontmatterOther {
 		t.Fatalf("createProfileOV altered existing frontmatter profile: found=%v err=%v content=%q", found2, err, fc2.Content)
+	}
+}
+
+func TestU5FixDiscordPeopleMirrorDirScope(t *testing.T) {
+	home := t.TempDir()
+	prev := PeopleScopeBotIDForChat
+	defer func() { PeopleScopeBotIDForChat = prev }()
+	PeopleScopeBotIDForChat = func(platform, chatID string) string {
+		if platform == "discord" && chatID == "chan-bot-b" {
+			return "botb123"
+		}
+		return ""
+	}
+	db := u5DcDB(t, t.TempDir())
+	u5SetDcSettings(t, db, map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": "http://127.0.0.1:1", "apiKey": "k"}})
+	if got := discordPeopleDir(db, home, "chan-bot-b"); got != persona.PeopleMirrorDir(home, "botb123") || !strings.Contains(got, "bots/botb123/people") {
+		t.Fatalf("custom bot mirror dir = %q, want bot-scoped mirror", got)
+	}
+	if got := discordPeopleDir(db, home, "chan-default"); got != filepath.Join(home, ".config", "alma", "people") {
+		t.Fatalf("default bot mirror dir = %q", got)
+	}
+	u5SetDcSettings(t, db, map[string]any{"source": "builtin"})
+	if got := discordPeopleDir(db, home, "chan-bot-b"); got != filepath.Join(home, ".config", "alma", "people") {
+		t.Fatalf("builtin mirror dir changed by bot scope: %q", got)
 	}
 }
 
