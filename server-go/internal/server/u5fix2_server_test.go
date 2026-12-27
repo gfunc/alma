@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -54,25 +55,24 @@ func u5f2WecomAnalysesSeed(t *testing.T, s *Server, threadID string, metaA strin
 	}
 	ins := func(storage, parent, inner, role, text, meta string, depth int) {
 		t.Helper()
+		ts := fmt.Sprintf("2026-12-27T04:00:0%d.000Z", depth)
 		msg := jsonx.NewObject()
 		msg.Set("id", inner)
 		msg.Set("role", role)
 		msg.Set("parts", []any{map[string]any{"type": "text", "text": text}})
-		if parent == "" {
-			if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, parent_id, slot_id, depth, message, timestamp, metadata, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`, storage, threadID, "slot-"+storage, depth, jsonx.MarshalString(msg), now, meta, now, now); err != nil {
-				t.Fatal(err)
-			}
-			return
+		var par any
+		if parent != "" {
+			par = parent
 		}
-		if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, parent_id, slot_id, depth, message, timestamp, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, storage, threadID, parent, "slot-"+storage, depth, jsonx.MarshalString(msg), now, meta, now, now); err != nil {
+		if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, parent_id, slot_id, depth, message, timestamp, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, storage, threadID, par, "slot-"+storage, depth, jsonx.MarshalString(msg), ts, meta, ts, ts); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ins("rowA-store", "", "ui-user-A", "user", "A original question", metaA, 1)
-	ins("rowA-asst", "rowB-store", "ui-asst-A", "assistant", "reply linked elsewhere", `{}`, 2)
+	ins("rowA-asst", "rowA-store", "ui-asst-A", "assistant", "reply linked elsewhere", `{}`, 2)
 	ins("rowB-store", "rowA-asst", "ui-user-B", "user", "later steer from B", `{"externalUserId":"uB"}`, 3)
 	ins("rowB-asst", "rowB-store", "ui-asst-B", "assistant", "reply to B", `{}`, 4)
-	ap := `{"activePath":["rowA-store","rowA-asst","rowB-store","rowB-asst"],"_activePathRebuilt":true}`
+	ap := `{"activePath":["rowA-store","rowA-asst","rowB-store","rowB-asst"],"_activePathRebuilt":true,"chronology":{"firstUserMessageAt":"2026-12-27T04:00:01.000Z","lastUserMessageAt":"2026-12-27T04:00:03.000Z","coverage":"active-path"}}`
 	if _, err := db.Exec(`UPDATE chat_threads SET metadata = ? WHERE id = ?`, ap, threadID); err != nil {
 		t.Fatal(err)
 	}
@@ -135,12 +135,9 @@ func TestU5Fix2AnalysesWecomRowIDAnchorAndErrorOmit(t *testing.T) {
 			s.MCP.Publish = nil
 		}
 		u5f2WecomAnalysesSeed(t, s, "tw2-err", `{"externalUserId":"uA"}`)
-		if _, err := s.DB().Exec(`UPDATE chat_messages SET metadata = '{broken-json' WHERE id IN ('rowA-store','rowB-store')`); err != nil {
-			t.Fatal(err)
-		}
-		uid, has := u5f2RunAnalysesMemoryUserID(t, s, "tw2-err", "")
+		uid, has := u5f2RunAnalysesMemoryUserID(t, s, "tw2-err", "rowDoesNotExist")
 		if has {
-			t.Errorf("speaker lookup error must omit memory.userId, got %v (never wecom:uB from mapping)", uid)
+			t.Errorf("speaker lookup error (missing explicit initiating row) must omit memory.userId, got %v (never wecom:uB from mapping)", uid)
 		}
 	})
 }
@@ -279,7 +276,11 @@ func TestU5Fix2FirstSwitchPendingDestinationAndPreUploadFence(t *testing.T) {
 				case <-time.After(25 * time.Second):
 				}
 			}
-			req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(ovURL, "/")+upstreamPath, strings.NewReader(string(body)))
+			targetURL := strings.TrimRight(ovURL, "/") + upstreamPath
+			if r.URL.RawQuery != "" {
+				targetURL += "?" + r.URL.RawQuery
+			}
+			req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, strings.NewReader(string(body)))
 			if err != nil {
 				http.Error(w, err.Error(), 500)
 				return

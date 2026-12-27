@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { openVikingMemorySourceEnabled } from './memory-service';
@@ -37,9 +38,18 @@ export function nodeBridgeOvMode(settingsJson: string | null | undefined): boole
     return openVikingMemorySourceEnabled(settingsJson);
 }
 
+export function resolveNodeArchiveDataDir(dataDir?: string | null): string {
+    const explicit = (dataDir || '').trim() || (process.env.ALMA_DATA_DIR || '').trim();
+    if (explicit) return explicit;
+    const xdg = (process.env.XDG_DATA_HOME || '').trim();
+    if (xdg) return path.join(xdg, 'alma');
+    return path.join(os.homedir(), '.local', 'share', 'alma');
+}
+
 export function nodeOwnerMirrorAllowed(opts: { mirrorPath: string; settingsJson: string | null | undefined; dataDir: string }): boolean {
     if (!nodeBridgeOvMode(opts.settingsJson)) return true;
-    const { mirrorPath, settingsJson, dataDir } = opts;
+    const { mirrorPath, settingsJson } = opts;
+    const dataDir = resolveNodeArchiveDataDir(opts.dataDir);
     if (!mirrorPath || !dataDir) return false;
     try {
         const st = fs.lstatSync(mirrorPath);
@@ -100,14 +110,7 @@ export async function forwardNodePersonCreate(opts: {
     const qs = opts.botId ? `?botId=${encodeURIComponent(opts.botId)}` : '';
     const url = `http://127.0.0.1:${port}/api/people/${encodeURIComponent(name)}${qs}`;
     try {
-        const getRes = await doFetch(url, { method: 'GET', signal: AbortSignal.timeout(5000) });
-        await getRes.arrayBuffer().catch(() => new ArrayBuffer(0));
-        if (getRes.status === 200) return true;
-        if (getRes.status !== 404) {
-            console.warn(`[ov-owner-gate] person lookup HTTP ${getRes.status} for ${name}; local .md write skipped`);
-            return false;
-        }
-        const body: Record<string, string> = { append: opts.content };
+        const body: Record<string, string | boolean> = { raw: opts.content, ifAbsent: true };
         if (opts.botId) body.botId = opts.botId;
         const putRes = await doFetch(url, {
             method: 'PUT',
@@ -116,6 +119,7 @@ export async function forwardNodePersonCreate(opts: {
             signal: AbortSignal.timeout(5000),
         });
         await putRes.text().catch(() => '');
+        if (putRes.status === 409) return true;
         if (!putRes.ok) {
             console.warn(`[ov-owner-gate] person create forward HTTP ${putRes.status} for ${name}; local .md write skipped`);
             return false;
@@ -126,5 +130,30 @@ export async function forwardNodePersonCreate(opts: {
         return false;
     } finally {
         inflightProfileCreates.delete(dedupeKey);
+    }
+}
+
+export function lookupNodeBridgePeopleBotId(
+    queryAll: ((sql: string, ...params: unknown[]) => unknown) | undefined,
+    platform: string,
+    chatId: string
+): string | undefined {
+    if (!queryAll || !chatId) return undefined;
+    try {
+        const rows = queryAll(
+            "SELECT bot_id, mode FROM bot_group_memberships WHERE target_kind = 'external_group' AND platform = ? AND target_id = ? AND enabled = 1 ORDER BY created_at ASC LIMIT 4",
+            platform,
+            chatId
+        );
+        if (!Array.isArray(rows)) return undefined;
+        for (const r of rows) {
+            if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+            const o = r as Record<string, unknown>;
+            if (o.mode === 'silent') continue;
+            if (typeof o.bot_id === 'string' && o.bot_id.trim() && o.bot_id.trim() !== 'alma') return o.bot_id.trim();
+        }
+        return undefined;
+    } catch {
+        return undefined;
     }
 }

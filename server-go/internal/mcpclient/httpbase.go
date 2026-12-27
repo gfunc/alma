@@ -58,7 +58,7 @@ func (r *remote) init() {
 // protocol headers, then the configured ones (which win).
 func (r *remote) commonHeaders(ctx context.Context, sessionID, protocolVersion string) (http.Header, error) {
 	h := http.Header{}
-	if r.oauth != nil {
+	if r.oauth != nil && r.name != "openviking" {
 		tok, err := r.oauth.AccessToken(ctx, r.name, r.url)
 		if err != nil {
 			return nil, err
@@ -328,6 +328,53 @@ func parseMessage(data string) (*jsonx.Object, bool) {
 		return nil, false
 	}
 	return msg, true
+}
+
+func linkedContext(ctx, life context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c, cancel := context.WithCancel(ctx)
+	if life != nil {
+		go func() {
+			select {
+			case <-life.Done():
+				cancel()
+			case <-c.Done():
+			}
+		}()
+	}
+	return c, cancel
+}
+
+func protocolVersionsIn(body string) []string {
+	v, err := jsonx.Parse([]byte(strings.TrimSpace(body)))
+	if err != nil {
+		return nil
+	}
+	o, ok := jsonx.AsObject(v)
+	if !ok {
+		return nil
+	}
+	e, ok := jsonx.AsObject(o.Val("error"))
+	if !ok {
+		return nil
+	}
+	d, ok := jsonx.AsObject(e.Val("data"))
+	if !ok {
+		return nil
+	}
+	arr, ok := d.Val("supported").([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, x := range arr {
+		if s, ok := x.(string); ok && datedProtocolVersion(s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // rpcErrorIn is the JSON-RPC error object in an HTTP error body, or nil.

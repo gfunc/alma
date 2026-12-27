@@ -22,56 +22,165 @@ export function wecomMemoryUserId(platform: string | undefined, fallbackUserId: 
 
 export interface SqlRowGetter {
     get(...params: unknown[]): unknown;
+    all?(...params: unknown[]): unknown[];
 }
 
 export interface SqlPreparer {
     prepare(sql: string): SqlRowGetter;
 }
 
-const EXT_SELECT = `COALESCE(json_extract(metadata, '$.externalUserId'), json_extract(message, '$.metadata.externalUserId'), '')`;
+export class WecomSpeakerLookupError extends Error {
+    constructor() {
+        super('wecom speaker metadata lookup failed');
+        this.name = 'WecomSpeakerLookupError';
+    }
+}
 
-const ANCHOR_SQL = `SELECT rowid AS rowid, COALESCE(parent_id, '') AS parentId, COALESCE(json_extract(message, '$.role'), '') AS role FROM chat_messages WHERE thread_id = ? AND (id = ? OR json_extract(message, '$.id') = ?) ORDER BY rowid DESC LIMIT 1`;
+type Row = Record<string, unknown>;
+type SpeakerLookupResult = { kind: 'found'; ext: string } | { kind: 'absent' } | { kind: 'error'; reason: 'missing-anchor' | 'lookup' };
 
-function extFromQuery(db: SqlPreparer, sql: string, params: unknown[]): string | undefined {
-    const row = db.prepare(sql).get(...params) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const raw = typeof row.ext === 'string' ? row.ext.trim() : '';
-    const clean = raw.startsWith('wecom:') ? raw.slice('wecom:'.length).trim() : raw;
-    return clean || undefined;
+interface SpeakerRowInfo {
+    rowid: number;
+    id: string;
+    innerId: string;
+    parentId: string;
+    role: string;
+    ext: string;
+}
+
+const SELECT_COLS = 'rowid AS rowid, id, parent_id, message, metadata';
+const PK_SQL = `SELECT ${SELECT_COLS} FROM chat_messages WHERE thread_id = ? AND id = ? LIMIT 1`;
+const WINDOW_SQL = `SELECT ${SELECT_COLS} FROM chat_messages WHERE thread_id = ? ORDER BY rowid DESC LIMIT 300`;
+const PRECEDING_SQL = `SELECT ${SELECT_COLS} FROM chat_messages WHERE thread_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT 200`;
+
+function queryAll(db: SqlPreparer, sql: string, params: unknown[]): Row[] {
+    const stmt = db.prepare(sql);
+    if (typeof stmt.all === 'function') {
+        const rows = stmt.all(...params);
+        return Array.isArray(rows) ? (rows as Row[]) : [];
+    }
+    const one = stmt.get(...params);
+    return one && typeof one === 'object' ? [one as Row] : [];
+}
+
+function cleanExtOnce(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    let s = raw.trim();
+    if (s.startsWith('wecom:')) s = s.slice('wecom:'.length).trim();
+    return s;
+}
+
+function innerMessageMetaExt(parsed: Record<string, unknown>): string {
+    const m = parsed.metadata;
+    if (m && typeof m === 'object' && !Array.isArray(m)) {
+        return cleanExtOnce((m as Record<string, unknown>).externalUserId);
+    }
+    return '';
+}
+
+function parseSpeakerRowStrict(r: Row): SpeakerRowInfo {
+    const msgRaw = typeof r.message === 'string' ? r.message.trim() : '';
+    let msgObj: Record<string, unknown> = {};
+    if (msgRaw) {
+        const parsed: unknown = JSON.parse(msgRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) msgObj = parsed as Record<string, unknown>;
+    }
+    const metaRaw = typeof r.metadata === 'string' ? r.metadata.trim() : '';
+    let metaExt = '';
+    if (metaRaw && metaRaw !== 'null') {
+        const mp: unknown = JSON.parse(metaRaw);
+        if (mp && typeof mp === 'object' && !Array.isArray(mp)) {
+            metaExt = cleanExtOnce((mp as Record<string, unknown>).externalUserId);
+        }
+    }
+    const innerId = typeof msgObj.id === 'string' ? msgObj.id : '';
+    const role = typeof msgObj.role === 'string' ? msgObj.role : '';
+    return {
+        rowid: Number(r.rowid),
+        id: typeof r.id === 'string' ? r.id : '',
+        innerId,
+        parentId: typeof r.parent_id === 'string' ? r.parent_id : '',
+        role,
+        ext: metaExt || innerMessageMetaExt(msgObj),
+    };
+}
+
+function safeMsgShape(raw: unknown): { id: string; role: string } | null {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+        const p: unknown = JSON.parse(raw);
+        if (p && typeof p === 'object' && !Array.isArray(p)) {
+            const o = p as Record<string, unknown>;
+            return {
+                id: typeof o.id === 'string' ? o.id : '',
+                role: typeof o.role === 'string' ? o.role : '',
+            };
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+function findAnchorRow(db: SqlPreparer, threadId: string, anchor: string): SpeakerRowInfo | null {
+    const byPk = db.prepare(PK_SQL).get(threadId, anchor) as Row | undefined;
+    if (byPk && typeof byPk === 'object') return parseSpeakerRowStrict(byPk);
+    const candidates = queryAll(db, WINDOW_SQL, [threadId]);
+    for (const r of candidates) {
+        const shape = safeMsgShape(r.message);
+        const pk = typeof r.id === 'string' ? r.id : '';
+        if (shape && (pk === anchor || shape.id === anchor)) {
+            return parseSpeakerRowStrict(r);
+        }
+    }
+    return null;
+}
+
+function firstUserRowInfo(rows: Row[]): SpeakerRowInfo | null {
+    for (const r of rows) {
+        const shape = safeMsgShape(r.message);
+        if (shape && shape.role === 'user') {
+            return parseSpeakerRowStrict(r);
+        }
+    }
+    return null;
+}
+
+function resultFromExt(ext: string): SpeakerLookupResult {
+    return ext ? { kind: 'found', ext } : { kind: 'absent' };
+}
+
+function resolveWecomSpeaker(db: SqlPreparer, threadId: string, anchorMsgId: string): SpeakerLookupResult {
+    if (!threadId) return { kind: 'absent' };
+    try {
+        const anchor = (anchorMsgId || '').trim();
+        if (anchor) {
+            const found = findAnchorRow(db, threadId, anchor);
+            if (!found) return { kind: 'error', reason: 'missing-anchor' };
+            if (found.role === 'user') return resultFromExt(found.ext);
+            if (found.parentId) {
+                const parentRow = findAnchorRow(db, threadId, found.parentId);
+                if (parentRow && parentRow.role === 'user' && parentRow.ext) return { kind: 'found', ext: parentRow.ext };
+            }
+            const ur = firstUserRowInfo(queryAll(db, PRECEDING_SQL, [threadId, found.rowid]));
+            return ur ? resultFromExt(ur.ext) : { kind: 'absent' };
+        }
+        const ur = firstUserRowInfo(queryAll(db, WINDOW_SQL, [threadId]));
+        return ur ? resultFromExt(ur.ext) : { kind: 'absent' };
+    } catch {
+        return { kind: 'error', reason: 'lookup' };
+    }
 }
 
 export function lookupTurnExternalUserIdSql(db: SqlPreparer, threadId: string, anchorMsgId: string): string | undefined {
-    if (!threadId) return undefined;
-    let anchor: Record<string, unknown> | undefined;
-    if (anchorMsgId) {
-        anchor = db.prepare(ANCHOR_SQL).get(threadId, anchorMsgId, anchorMsgId) as Record<string, unknown> | undefined;
+    const res = resolveWecomSpeaker(db, threadId, anchorMsgId);
+    if (res.kind === 'found') return res.ext;
+    if (res.kind === 'absent') return undefined;
+    if (res.reason === 'missing-anchor') {
+        const fallback = resolveWecomSpeaker(db, threadId, '');
+        if (fallback.kind === 'found') return fallback.ext;
     }
-    if (anchor) {
-        const rowid = Number(anchor.rowid);
-        const role = String(anchor.role ?? '');
-        if (role === 'user') {
-            return extFromQuery(db, `SELECT ${EXT_SELECT} AS ext FROM chat_messages WHERE thread_id = ? AND rowid = ? LIMIT 1`, [threadId, rowid]);
-        }
-        const parentId = String(anchor.parentId ?? '');
-        if (parentId) {
-            const fromParent = extFromQuery(
-                db,
-                `SELECT ${EXT_SELECT} AS ext FROM chat_messages WHERE thread_id = ? AND json_extract(message, '$.role') = 'user' AND (id = ? OR json_extract(message, '$.id') = ?) LIMIT 1`,
-                [threadId, parentId, parentId]
-            );
-            if (fromParent) return fromParent;
-        }
-        return extFromQuery(
-            db,
-            `SELECT ${EXT_SELECT} AS ext FROM chat_messages WHERE thread_id = ? AND rowid < ? AND json_extract(message, '$.role') = 'user' ORDER BY rowid DESC LIMIT 1`,
-            [threadId, rowid]
-        );
-    }
-    return extFromQuery(
-        db,
-        `SELECT ${EXT_SELECT} AS ext FROM chat_messages WHERE thread_id = ? AND json_extract(message, '$.role') = 'user' ORDER BY rowid DESC LIMIT 1`,
-        [threadId]
-    );
+    return undefined;
 }
 
 export function wecomTurnMemoryUserId(
@@ -81,12 +190,9 @@ export function wecomTurnMemoryUserId(
     anchorMsgId: string
 ): string | undefined {
     if (db) {
-        try {
-            const ext = lookupTurnExternalUserIdSql(db, threadId, anchorMsgId);
-            if (ext) return `wecom:${ext}`;
-        } catch {
-            // Fall back to channel mapping when row metadata cannot be read.
-        }
+        const res = resolveWecomSpeaker(db, threadId, anchorMsgId);
+        if (res.kind === 'found') return `wecom:${res.ext}`;
+        if (res.kind === 'error') throw new WecomSpeakerLookupError();
     }
     return wecomMemoryUserId('wecom', fallbackUserId, undefined);
 }

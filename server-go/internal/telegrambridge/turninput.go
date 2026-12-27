@@ -308,7 +308,7 @@ func (b *Bot) turnInputLocal(chatID, userID int64, text, username string, imageP
 	}
 	speakerDir := filepath.Join(home, ".config", "alma", "people")
 	if b.profileDB() != nil && persona.MemorySourceFromDB(b.profileDB()) == "openviking" {
-		speakerDir = tgPeopleDirForChat(home, strconv.FormatInt(chatID, 10))
+		speakerDir = tgPeopleDirForChat(home, strconv.FormatInt(chatID, 10), b.profileScopeBotID(chatID, text))
 	}
 	ephemeral := platformHintText(user, groupName, osName, ownerHint, jsonx.ToString(gossip), tail)
 	ephemeral += history + rules

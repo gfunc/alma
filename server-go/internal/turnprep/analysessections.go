@@ -71,6 +71,7 @@ type AnalysesInputs struct {
 	// Mapping is the channel_mappings row (nil: none).
 	Mapping            *ChannelMapping
 	TurnExternalUserID string
+	OmitMemoryUserID   bool
 	RelayConnected     bool
 }
 
@@ -241,8 +242,11 @@ func AnalysesSections(in AnalysesInputs) (*jsonx.Object, string) {
 		if m := idTag.FindStringSubmatch(raw); m != nil {
 			userID = memplatform.ForID(platform, m[1]) + ":" + m[1]
 		}
+		omitUserID := false
 		if platform == "wecom" {
-			if ext := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.TurnExternalUserID), "wecom:")); ext != "" {
+			if in.OmitMemoryUserID {
+				omitUserID = true
+			} else if ext := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.TurnExternalUserID), "wecom:")); ext != "" {
 				userID = "wecom:" + ext
 			} else {
 				userID = wecomMemoryUserIDFromRow(userID, last)
@@ -251,7 +255,7 @@ func AnalysesSections(in AnalysesInputs) (*jsonx.Object, string) {
 		s := jsonx.NewObject()
 		s.Set("message", text)
 		s.Set("threadId", in.ThreadID)
-		if in.Mapping != nil || userID != "" {
+		if !omitUserID && (in.Mapping != nil || userID != "") {
 			s.Set("userId", userID)
 		}
 		if in.MemoryToolModel != "" {

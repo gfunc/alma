@@ -65,6 +65,7 @@ type Options struct {
 	MoveFn            func(oldpath, newpath string) error
 	Now               func() time.Time
 	ResolveClient     func(ctx context.Context) (FileStore, memscope.Paths, error)
+	BeforeUpload      func() error
 	BeforeFinalize    func() error
 }
 
@@ -856,6 +857,17 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 
 	rootURIFromRel := func(uri, rel string) string {
 		return strings.TrimSuffix(uri, "/"+rel)
+	}
+
+	beforeUpload := opts.BeforeUpload
+	if beforeUpload == nil {
+		beforeUpload = opts.BeforeFinalize
+	}
+	if beforeUpload != nil {
+		if err := beforeUpload(); err != nil {
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
 	}
 
 	for _, rel := range allRels {

@@ -310,6 +310,28 @@ func (s *Service) ovPut(w http.ResponseWriter, r *http.Request, name string, bod
 		return nil
 	}
 
+	if ifAbsent, _ := in.Val("ifAbsent").(bool); ifAbsent {
+		full, hasRaw := in.Val("raw").(string)
+		if !hasRaw {
+			full, hasRaw = in.Val("content").(string)
+		}
+		if !hasRaw {
+			httpx.Error(w, r, 400, "raw is required with ifAbsent")
+			return nil
+		}
+		res, created, werr := st.WriteIfAbsent(ctx, scope, rel, full, nil)
+		if werr != nil {
+			ovPeopleWriteError(w, r, werr)
+			return nil
+		}
+		if !created {
+			httpx.Error(w, r, http.StatusConflict, "Person already exists")
+			return nil
+		}
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, res.Content, res.Synced))
+		return nil
+	}
+
 	if appendText, hasAppend := in.Val("append").(string); hasAppend && appendText != "" {
 		res, uerr := st.Update(ctx, scope, rel, nil, personAppendMerge(appendText))
 		if uerr != nil {

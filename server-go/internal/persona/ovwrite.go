@@ -670,6 +670,38 @@ func (s *ArchiveStore) Write(ctx context.Context, scope memscope.Scope, rel, con
 	return s.Update(ctx, scope, rel, tags, func(string, bool) (string, error) { return content, nil })
 }
 
+// WriteIfAbsent creates rel only when absent and publishes confirmed mirror,
+// snapshot and sidecar inside the same per-URI lock so no concurrent archive
+// write can interleave with publication. When already present, OV bytes are
+// left untouched and the local mirror is synced to the confirmed OV content.
+func (s *ArchiveStore) WriteIfAbsent(ctx context.Context, scope memscope.Scope, rel, content string, tags []string) (ArchiveWriteResult, bool, error) {
+	if s.Client == nil {
+		return ArchiveWriteResult{}, false, errors.New("archive store client is required")
+	}
+	uri, err := s.uriFor(scope, rel)
+	if err != nil {
+		return ArchiveWriteResult{}, false, err
+	}
+	unlock := lockArchiveKey(s.uriLockKey(uri))
+	defer unlock()
+
+	created, fc, werr := writeIfAbsentViaClient(ctx, s.Client, uri, rel, content, tags)
+	if werr != nil {
+		var rb *openviking.WriteReadbackError
+		if errors.As(werr, &rb) {
+			rfc, rfound, rrerr := s.Client.ReadFile(ctx, uri)
+			if rrerr == nil && rfound {
+				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)
+				return archiveWriteResultFrom(rel, uri, rfc.Content, rfc.TimestampVersion, perr), false, nil
+			}
+			return ArchiveWriteResult{}, false, &ArchiveReadbackError{Err: werr}
+		}
+		return ArchiveWriteResult{}, false, werr
+	}
+	perr := s.persistConfirmedRetry(scope, rel, fc.Content, fc.TimestampVersion, uri)
+	return archiveWriteResultFrom(rel, uri, fc.Content, fc.TimestampVersion, perr), created, nil
+}
+
 func (s *ArchiveStore) PutIfVersion(ctx context.Context, scope memscope.Scope, rel, content string, tags []string, expectedVersion *int64) (ArchiveWriteResult, error) {
 	if s.Client == nil {
 		return ArchiveWriteResult{}, errors.New("archive store client is required")

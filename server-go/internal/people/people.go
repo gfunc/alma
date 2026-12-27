@@ -408,6 +408,24 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 		httpx.Error(w, r, 400, "Invalid person name")
 		return nil
 	}
+	if ifAbsent, _ := in.Val("ifAbsent").(bool); ifAbsent {
+		full, _ := in.Val("raw").(string)
+		unlock := persona.LockLocalPath(p)
+		defer unlock()
+		if _, serr := os.Lstat(p); serr == nil {
+			httpx.Error(w, r, http.StatusConflict, "Person already exists")
+			return nil
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			httpx.Error(w, r, 500, "Failed to stat person: "+safePeopleOVError(serr))
+			return nil
+		}
+		if err := os.MkdirAll(dir, 0o777); err != nil || persona.AtomicWriteFile(p, full) != nil {
+			httpx.Error(w, r, 500, "Failed to save person")
+			return nil
+		}
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, full, false))
+		return nil
+	}
 	if appendText, hasAppend := in.Val("append").(string); hasAppend && appendText != "" {
 		next, aerr := persona.UpdateLocalFile(p, personAppendMerge(appendText))
 		if aerr != nil {

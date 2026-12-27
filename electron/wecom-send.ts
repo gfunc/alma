@@ -74,3 +74,24 @@ export async function sendWecomCronText(target: string, text: string, bridgeSecr
     const r = await sendWecomToGo(String(target), { text }, undefined, bridgeSecret);
     if ('error' in r) throw new Error(r.error);
 }
+
+export function wecomAudioUnsupported(platform: unknown): boolean {
+    return typeof platform === 'string' && platform.trim().toLowerCase() === 'wecom';
+}
+
+/** Post-commit reset notification uses the same settings_updated sync channel as PUT. */
+export function notifyWecomSettingsResetSync(
+    resetOk: boolean,
+    readCommitted: () => Record<string, unknown> | null | undefined,
+    broadcast: (type: string, data: unknown) => void
+): boolean {
+    if (!resetOk) return false;
+    let committed: Record<string, unknown> = {};
+    try {
+        committed = readCommitted() ?? {};
+    } catch {
+        committed = {};
+    }
+    broadcast('settings_updated', committed);
+    return true;
+}

@@ -16,7 +16,7 @@ import { TelegramGroupGate } from './telegram-group-gate';
 import { richMessageText, withRichText } from './telegram-rich-text';
 import { markdownToRichMessages, shouldSendAsRichMessage, type InputRichMessage } from './telegram-rich-message';
 import { databaseService } from '../database-sqlite';
-import { forwardNodePersonCreate, nodeBridgeOvMode } from '../ov-owner-gate';
+import { forwardNodePersonCreate, lookupNodeBridgePeopleBotId, nodeBridgeOvMode } from '../ov-owner-gate';
 import { getAIModelByProviderId } from '../ai-model';
 
 /** A message for the owner that the bot does not answer itself; the personal agent triages it. */
@@ -1490,7 +1490,16 @@ export class TelegramBot {
 
             // Cache avatar + ensure profile exists + enrich with getChatMember (non-blocking)
             const uname = msg.from.username || senderName;
-            this.ensureUserProfile(userId, senderName, msg.from.username).catch(() => {});
+            const peopleBotId = lookupNodeBridgePeopleBotId(
+                (sql, ...params) =>
+                    databaseService
+                        .getSqlite()
+                        ?.prepare(sql)
+                        .all(...params),
+                'telegram',
+                String(chatId)
+            );
+            this.ensureUserProfile(userId, senderName, msg.from.username, peopleBotId).catch(() => {});
             this.cacheUserAvatar(userId, uname).catch(() => {});
             this.enrichUserProfile(chatId, userId).catch(() => {});
 
@@ -2069,7 +2078,7 @@ export class TelegramBot {
         }
     }
 
-    private async ensureUserProfile(userId: number, displayName: string, username?: string): Promise<void> {
+    private async ensureUserProfile(userId: number, displayName: string, username?: string, botId?: string): Promise<void> {
         try {
             const fsMod = await import('fs');
             const pathMod = await import('path');
@@ -2097,7 +2106,7 @@ export class TelegramBot {
                     '',
                     '(Profile not yet filled — observe this person and update with personality, preferences, interests)',
                 ].filter(Boolean);
-                await forwardNodePersonCreate({ name: safeName, content: lines.join('\n') + '\n' });
+                await forwardNodePersonCreate({ name: safeName, content: lines.join('\n') + '\n', ...(botId ? { botId } : {}) });
                 return;
             }
 

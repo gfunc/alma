@@ -140,6 +140,19 @@ func TestPerfU1HungSweepProbe(t *testing.T) {
 		t.Fatalf("warm OV search: %v", err)
 	}
 
+	var warmTagErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		warmTagCtx, warmTagCancel := context.WithTimeout(ctx, 15*time.Second)
+		_, warmTagErr = ovFetchTagsForURIs(warmTagCtx, b.client, []string{uri})
+		warmTagCancel()
+		if warmTagErr == nil {
+			break
+		}
+	}
+	if warmTagErr != nil {
+		t.Fatalf("warm tag lookup: %v", warmTagErr)
+	}
+
 	start := time.Now()
 	res, err := s.retrieve(ctx, retrieveRequest{Message: "hung sweep recall " + tok, ThreadID: "perf-hung-sweep"}, func(string, string, []Memory, ...any) {})
 	elapsed := float64(time.Since(start).Nanoseconds()) / 1e6

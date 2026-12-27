@@ -12838,7 +12838,7 @@ Without --squad: the squad of the project this folder is in.`;
             console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark, dingtalk or wecom.`);
             globalThis.process.exit(1);
         }
-        if ((subcmd || '').toLowerCase() === 'audio' && p === 'wecom') {
+        if (['audio', 'music'].includes((subcmd || '').toLowerCase()) && p === 'wecom') {
             console.error('wecom audio send is not supported via send audio; use alma send file --platform wecom');
             globalThis.process.exit(1);
         }
@@ -12971,6 +12971,10 @@ Without --squad: the squad of the project this folder is in.`;
         if (!endpoint) {
             console.error(`❌ Unknown type: ${subcmd}. Use: photo, file, audio, video, voice, text`);
             process.exit(1);
+        }
+        if (endpoint === 'send-audio' && p === 'wecom') {
+            console.error('wecom audio send is not supported via send audio; use alma send file --platform wecom');
+            globalThis.process.exit(1);
         }
         // In an Alma chat a video goes in as the photo route takes it: a
         // player in the message (Discord: NIZIX).

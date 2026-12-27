@@ -674,7 +674,14 @@ import { registerB72GoBridge } from './go-b72-bridge';
 import { presentationModel, registerMediaGoBridge, type ImagePickerEntry } from './go-media-bridge';
 import { goDailySummary, registerMiscGoBridge } from './go-misc-bridge';
 import { chatSend, registerChatSendGoBridge, type GoChatSendHost } from './go-chat-send-bridge';
-import { resolveChatSendPlatform, sendWecomToGo, sendWecomForChatRoute, sendWecomCronText } from './wecom-send';
+import {
+    resolveChatSendPlatform,
+    sendWecomToGo,
+    sendWecomForChatRoute,
+    sendWecomCronText,
+    wecomAudioUnsupported,
+    notifyWecomSettingsResetSync,
+} from './wecom-send';
 import { wecomTurnMemoryUserId } from './wecom-speaker';
 import { registerComputerUseGoBridge } from './go-computer-use-bridge';
 import {
@@ -9057,6 +9064,9 @@ export class APIServer {
 
         this.app.post('/api/chat/:chatId/send-audio', async (req, res) => {
             try {
+                if (wecomAudioUnsupported(req.body?.platform)) {
+                    return res.status(400).json({ error: 'WeCom audio send via send-audio is not supported; use file send' });
+                }
                 const chatId = Number(req.params.chatId);
                 const { filePath } = req.body;
                 if (!chatId || isNaN(chatId)) return res.status(400).json({ error: 'Invalid chatId' });
@@ -22102,6 +22112,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                 return res.status(404).json({ error: 'No settings found to reset' });
             }
             this.applySettingsResetEffects();
+            notifyWecomSettingsResetSync(
+                true,
+                () => {
+                    const row = databaseService.getSettings();
+                    return row?.settingsData ? JSON.parse(row.settingsData) : {};
+                },
+                (type, data) => this.broadcastSettingsSync(type, data)
+            );
             res.status(204).send();
         } catch (error) {
             console.error('Error resetting settings:', error);
@@ -27567,7 +27585,11 @@ Do NOT include any explanation, just output the title directly.${
             }
         }
         if (memoryPlatform === 'wecom') {
-            memoryUserId = wecomTurnMemoryUserId(databaseService.getSqlite(), threadId, memoryUserId, assistantMessageId ?? '');
+            try {
+                memoryUserId = wecomTurnMemoryUserId(databaseService.getSqlite(), threadId, memoryUserId, assistantMessageId ?? '');
+            } catch {
+                memoryUserId = undefined;
+            }
         }
         const memoryLinkedIds = memoryUserId ? this.resolveLinkedUserIds(memoryUserId) : undefined;
         if (memoryUserId) {
@@ -29350,8 +29372,19 @@ ${memoryList}`;
             const idMatch = rawUserTextForAnalysis.match(/\[id:(\d+)\]/);
             if (idMatch) memUserId = `${memoryPlatformForId(memPlatform, idMatch[1])}:${idMatch[1]}`;
         }
+        let omitWecomMemoryUserId = false;
         if (memUserId?.startsWith('wecom:')) {
-            memUserId = wecomTurnMemoryUserId(databaseService.getSqlite(), threadId, memUserId, String(lastUserMessageForAnalysis?.id ?? ''));
+            try {
+                memUserId = wecomTurnMemoryUserId(
+                    databaseService.getSqlite(),
+                    threadId,
+                    memUserId,
+                    turn.savedUserMessageId ?? String(lastUserMessageForAnalysis?.id ?? '')
+                );
+            } catch {
+                memUserId = undefined;
+                omitWecomMemoryUserId = true;
+            }
         }
         const runMemoryRetrieval = () =>
             this.retrieveMemoriesForContext(
@@ -29476,7 +29509,12 @@ ${memoryList}`;
                               : undefined,
                       memory:
                           userTextForAnalysis.trim() && goMemoryRetrievalOn()
-                              ? { message: userTextForAnalysis, threadId, userId: memUserId, toolModel: preResolvedMemoryToolModel }
+                              ? {
+                                    message: userTextForAnalysis,
+                                    threadId,
+                                    ...(omitWecomMemoryUserId ? {} : { userId: memUserId }),
+                                    toolModel: preResolvedMemoryToolModel,
+                                }
                               : undefined,
                       skills:
                           analyzesSkills && goRunsModel(preResolvedToolModel, goSkillAnalysisOn())

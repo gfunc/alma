@@ -21,7 +21,6 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/memscope"
-	"github.com/yetone/alma/server-go/internal/openviking"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/providers"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -280,14 +279,45 @@ func (b *Bot) profileDB() *sql.DB {
 	return nil
 }
 
-func profilePeopleScope(platform, chatID string, db *sql.DB) memscope.Scope {
-	if PeopleScopeBotIDForChat != nil && chatID != "" {
-		bid := strings.TrimSpace(PeopleScopeBotIDForChat(platform, chatID))
-		if bid != "" && bid != "alma" {
-			return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
-		}
+func profilePeopleScope(platform, chatID string, db *sql.DB, resolvedBotID ...string) memscope.Scope {
+	bid := ""
+	if len(resolvedBotID) > 0 {
+		bid = strings.TrimSpace(resolvedBotID[0])
+	} else if PeopleScopeBotIDForChat != nil && chatID != "" {
+		bid = strings.TrimSpace(PeopleScopeBotIDForChat(platform, chatID))
+	}
+	if bid != "" && bid != "alma" {
+		return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
 	}
 	return memscope.Scope{Kind: memscope.ScopeDefault}
+}
+
+func (b *Bot) profileScopeBotID(chatID, text string, isGroup bool) string {
+	botID := ""
+	routed := false
+	if b.s != nil {
+		if bd, ok := b.binding(chatID); ok && bd.BotID != "" {
+			botID = bd.BotID
+			routed = true
+		}
+		if !routed && isGroup && b.s.cfg.ResolveGroupBot != nil {
+			ctx := b.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if id, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "discord", chatID, text); ok && id != "" {
+				botID = id
+				routed = true
+			}
+		}
+	}
+	if routed {
+		return botID
+	}
+	if PeopleScopeBotIDForChat != nil && chatID != "" {
+		return strings.TrimSpace(PeopleScopeBotIDForChat("discord", chatID))
+	}
+	return ""
 }
 
 func (b *Bot) profileStore(ctx context.Context, db *sql.DB, home string) (*persona.ArchiveStore, error) {
@@ -309,10 +339,12 @@ var (
 	dcOVProfileInflight sync.Map
 )
 
-func discordPeopleDir(db *sql.DB, home, chatID string) string {
+func discordPeopleDir(db *sql.DB, home, chatID string, resolvedBotID ...string) string {
 	if db != nil && persona.MemorySourceFromDB(db) == "openviking" {
 		botID := ""
-		if chatID != "" && PeopleScopeBotIDForChat != nil {
+		if len(resolvedBotID) > 0 {
+			botID = strings.TrimSpace(resolvedBotID[0])
+		} else if chatID != "" && PeopleScopeBotIDForChat != nil {
 			botID = strings.TrimSpace(PeopleScopeBotIDForChat("discord", chatID))
 		}
 		return persona.PeopleMirrorDir(home, botID)
@@ -320,18 +352,18 @@ func discordPeopleDir(db *sql.DB, home, chatID string) string {
 	return filepath.Join(home, ".config", "alma", "people")
 }
 
-func (b *Bot) ensureProfileForChat(chatID, home, userID, username, safeName, avatarURL string) {
+func (b *Bot) ensureProfileForChat(chatID, home, userID, username, safeName, avatarURL string, resolvedBotID ...string) {
 	if safeName == "" {
 		return
 	}
 	db := b.profileDB()
 	ovActive := persona.MemorySourceFromDB(db) == "openviking"
-	dir := discordPeopleDir(db, home, chatID)
+	dir := discordPeopleDir(db, home, chatID, resolvedBotID...)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return
 	}
 	if ovActive {
-		b.createProfileOVAsync(db, home, chatID, safeName, userID, username)
+		b.createProfileOVAsync(db, home, chatID, safeName, userID, username, resolvedBotID...)
 		if avatarURL != "" {
 			go b.cacheAvatar(dir, safeName, avatarURL)
 		}
@@ -372,7 +404,7 @@ func (b *Bot) ensureProfileForChat(chatID, home, userID, username, safeName, ava
 	}
 }
 
-func (b *Bot) createProfileOVAsync(db *sql.DB, home, chatID, safeName, userID, username string) {
+func (b *Bot) createProfileOVAsync(db *sql.DB, home, chatID, safeName, userID, username string, resolvedBotID ...string) {
 	key := chatID + "|" + safeName
 	if _, loaded := dcOVProfileInflight.LoadOrStore(key, true); loaded {
 		return
@@ -383,14 +415,23 @@ func (b *Bot) createProfileOVAsync(db *sql.DB, home, chatID, safeName, userID, u
 		dcOVProfileInflight.Delete(key)
 		return
 	}
+	botID := ""
+	hasBot := len(resolvedBotID) > 0
+	if hasBot {
+		botID = resolvedBotID[0]
+	}
 	go func() {
 		defer dcOVProfileInflight.Delete(key)
 		defer func() { <-dcOVProfileSem }()
-		b.createProfileOV(db, home, chatID, safeName, userID, username)
+		if hasBot {
+			b.createProfileOV(db, home, chatID, safeName, userID, username, botID)
+		} else {
+			b.createProfileOV(db, home, chatID, safeName, userID, username)
+		}
 	}()
 }
 
-func (b *Bot) createProfileOV(db *sql.DB, home, chatID, safeName, userID, username string) {
+func (b *Bot) createProfileOV(db *sql.DB, home, chatID, safeName, userID, username string, resolvedBotID ...string) {
 	baseCtx := b.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -402,32 +443,20 @@ func (b *Bot) createProfileOV(db *sql.DB, home, chatID, safeName, userID, userna
 		b.logf("OV profile store unavailable for %s: %v", safeName, err)
 		return
 	}
-	scope := profilePeopleScope("discord", chatID, db)
+	scope := profilePeopleScope("discord", chatID, db, resolvedBotID...)
 	rel := "people/" + safeName + ".md"
-	uri, err := st.Paths.ArchiveFileURI(scope, rel)
-	if err != nil {
+	if _, err := st.Paths.ArchiveFileURI(scope, rel); err != nil {
 		b.logf("OV profile uri invalid for %s: %v", safeName, err)
 		return
 	}
-	rootURI := strings.TrimSuffix(uri, "/"+rel)
 	content := "---\ndiscord_id: \"" + userID + "\"\ndiscord_username: \"" + username + "\"\n---\nDiscord user. First seen in Discord chat."
-	ia, ok := st.Client.(interface {
-		WriteIfAbsent(ctx context.Context, rootURI, uri, content string, tags []string, vectorsOnly bool) (bool, openviking.FileContent, error)
-	})
-	if !ok {
-		b.logf("OV profile store lacks create-only support for %s", safeName)
-		return
-	}
-	created, wfc, err := ia.WriteIfAbsent(ctx, rootURI, uri, content, nil, true)
+	_, created, err := st.WriteIfAbsent(ctx, scope, rel, content, nil)
 	if err != nil {
 		b.logf("OV profile create-only write skipped for %s: %v", safeName, err)
 		return
 	}
 	if !created {
 		return
-	}
-	if err := st.ConfirmLocal(scope, rel, wfc.Content, wfc.TimestampVersion, uri); err != nil {
-		b.logf("OV profile mirror confirm failed for %s: %v", safeName, err)
 	}
 	b.logf("Auto-created profile via OpenViking for %s (discord_id: %s)", safeName, userID)
 }
@@ -856,11 +885,12 @@ func (b *Bot) turnInputLocal(m inboundMessage, text string, isGroup bool) (*json
 		}
 	}
 
+	scopeBotID := b.profileScopeBotID(m.channelID, text, isGroup)
 	hint := platformHint(m.username, m.channelID, guildID(b.settings()), home, isGroup)
 	if newSender {
-		b.ensureProfileForChat(m.channelID, home, m.userID, m.username, safeName, m.avatarURL)
+		b.ensureProfileForChat(m.channelID, home, m.userID, m.username, safeName, m.avatarURL, scopeBotID)
 	}
-	peopleDir := discordPeopleDir(b.profileDB(), home, m.channelID)
+	peopleDir := discordPeopleDir(b.profileDB(), home, m.channelID, scopeBotID)
 	ephemeral := hint + hist + senderProfileInDir(peopleDir, m.userID, text, m.username) + peopleContextInDir(peopleDir, m.username)
 	if isGroup {
 		ephemeral += profilingPrompt

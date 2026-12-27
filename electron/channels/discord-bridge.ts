@@ -16,7 +16,7 @@ import { DiscordBot, type DiscordSettings } from './discord-bot';
 import { channelMappingService, getWorkspaceIdForChannel } from './channel-mapping';
 import { isAttachedThread, runContinueCommand, sourceIsPlatform } from './channel-continue';
 import { databaseService } from '../database-sqlite';
-import { forwardNodePersonCreate, nodeBridgeOvMode, nodeOwnerMirrorAllowed } from '../ov-owner-gate';
+import { forwardNodePersonCreate, lookupNodeBridgePeopleBotId, nodeBridgeOvMode, nodeOwnerMirrorAllowed } from '../ov-owner-gate';
 import { squashWhitespace, stripSentPrefix } from './sent-text';
 import { isSilentReply } from './silent-reply';
 import {
@@ -1778,7 +1778,16 @@ export class DiscordBridge {
                     if (nodeBridgeOvMode(databaseService.getSettings()?.settingsData)) {
                         if (!existingProfileName) {
                             const content = `---\ndiscord_id: "${userId}"\ndiscord_username: "${username || ''}"\n---\nDiscord user. First seen in Discord chat.`;
-                            void forwardNodePersonCreate({ name: safeName, content }).catch(() => {});
+                            const botId = lookupNodeBridgePeopleBotId(
+                                (sql, ...params) =>
+                                    databaseService
+                                        .getSqlite()
+                                        ?.prepare(sql)
+                                        .all(...params),
+                                'discord',
+                                channelId
+                            );
+                            void forwardNodePersonCreate({ name: safeName, content, ...(botId ? { botId } : {}) }).catch(() => {});
                         }
                     } else if (!existingProfileName) {
                         const profilePath = path.join(peopleDir, `${safeName}.md`);

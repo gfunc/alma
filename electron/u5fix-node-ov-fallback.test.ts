@@ -80,7 +80,8 @@ describe('U5fix Node fallback OV owner gate and profile forwarding (P2-4)', () =
             req.on('data', c => chunks.push(Buffer.from(c)));
             req.on('end', () => {
                 const raw = Buffer.concat(chunks).toString('utf-8');
-                calls.push({ method: req.method || '', url: req.url || '', body: raw ? JSON.parse(raw) : null });
+                const parsed = raw ? JSON.parse(raw) : null;
+                calls.push({ method: req.method || '', url: req.url || '', body: parsed });
                 res.setHeader('Content-Type', 'application/json');
                 if (req.method === 'GET') {
                     if (existsState.exists) {
@@ -93,8 +94,13 @@ describe('U5fix Node fallback OV owner gate and profile forwarding (P2-4)', () =
                     return;
                 }
                 if (req.method === 'PUT') {
+                    if (existsState.exists) {
+                        res.statusCode = 409;
+                        res.end(JSON.stringify({ error: 'Person already exists' }));
+                        return;
+                    }
                     existsState.exists = true;
-                    res.end(JSON.stringify({ ok: true }));
+                    res.end(JSON.stringify({ raw: parsed?.raw ?? '' }));
                     return;
                 }
                 res.statusCode = 405;
@@ -108,15 +114,15 @@ describe('U5fix Node fallback OV owner gate and profile forwarding (P2-4)', () =
         try {
             const ok1 = await forwardNodePersonCreate({ name: 'Alice Test', content, botId: 'bot-x', port });
             expect(ok1).toBe(true);
-            expect(calls.map(c => c.method)).toEqual(['GET', 'PUT']);
+            expect(calls.map(c => c.method)).toEqual(['PUT']);
             expect(calls[0].url).toBe(`/api/people/${encodeURIComponent('Alice Test')}?botId=bot-x`);
-            expect(calls[1].body).toEqual({ append: content, botId: 'bot-x' });
+            expect(calls[0].body).toEqual({ raw: content, ifAbsent: true, botId: 'bot-x' });
             expect(fs.readdirSync(peopleDir)).toEqual([]);
 
             calls.length = 0;
             const ok2 = await forwardNodePersonCreate({ name: 'Alice Test', content, botId: 'bot-x', port });
             expect(ok2).toBe(true);
-            expect(calls.map(c => c.method)).toEqual(['GET']);
+            expect(calls.map(c => c.method)).toEqual(['PUT']);
             expect(fs.readdirSync(peopleDir)).toEqual([]);
 
             calls.length = 0;

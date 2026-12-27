@@ -21,6 +21,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/tts"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -407,11 +408,15 @@ type Server struct {
 	appReady   appReadyState   // G52
 
 	wecomApplyOnce      sync.Once
+	wecomApplyMu        sync.Mutex
 	wecomApplyTask      *coalescedLoop
 	wecomApplyCount     atomic.Int32
 	mcpReconcileOnce    sync.Once
+	mcpReconcileMu      sync.Mutex
 	mcpReconcileTask    *coalescedLoop
 	mcpReconcileCount   atomic.Int32
+	lifeCtx             context.Context
+	lifeCancel          context.CancelFunc
 	firstSwitchSpawned  atomic.Int32
 	ovMCPFPMu           sync.Mutex
 	ovMCPFP             string
@@ -434,6 +439,7 @@ func NewSecret() string {
 // adds ALMA_GO_BRIDGE_SECRET.
 func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, Secret: NewSecret()}
+	s.lifeCtx, s.lifeCancel = context.WithCancel(context.Background())
 	cfg.Child.Env = append(cfg.Child.Env, "ALMA_GO_BRIDGE_SECRET="+s.Secret)
 	s.Registry = router.New(cfg.Routes)
 	cfg.Child.Env = mcpChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
@@ -2189,8 +2195,7 @@ func New(cfg Config) *Server {
 			if prev != nil {
 				prev(previous, current)
 			}
-			s.requestMCPReconcileIfChanged(ovMCPFPFromSettingsObj(current))
-			s.maybeTriggerFirstSwitchOVMigration(current)
+			s.schedulePostSettingsReconcile(current)
 		}
 	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
@@ -2663,8 +2668,15 @@ func (s *Server) onNodeSettingsSync(msg []byte) {
 	if !ok || o.Val("type") != "settings_updated" {
 		return
 	}
-	s.requestWecomApply()
-	s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+	var committed *jsonx.Object
+	if s.Settings != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if st, serr := s.Settings.Stored(rctx); serr == nil {
+			committed = st
+		}
+		rcancel()
+	}
+	s.schedulePostSettingsReconcile(committed)
 	if s.trash == nil || !s.Registry.Enabled(threadshttp.Group) {
 		return
 	}
@@ -3082,6 +3094,11 @@ var shutdownBudget = 3 * time.Second
 // each other in order), then closes the database: once all are done, or
 // once budget is spent, naming what is still stopping.
 func (s *Server) stopServices(budget time.Duration) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), budget)
+	defer shutdownCancel()
+	if s.lifeCancel != nil {
+		s.lifeCancel()
+	}
 	cutOff := s.runningThreads() // before anything below ends them (g51_keep.go)
 	var (
 		mu      sync.Mutex
@@ -3117,9 +3134,9 @@ func (s *Server) stopServices(budget time.Duration) {
 	if s.ACP != nil {
 		stop("acp", s.ACP.CleanupAll) // cleanupAllSessions: no agent outlives the app
 	}
-	s.stopMCPReconcileWorker()
+	stop("mcp-reconcile-worker", func() { s.stopMCPReconcileWorkerCtx(shutdownCtx) })
 	if s.MCP != nil {
-		stop("mcp", s.MCP.StopAll)
+		stop("mcp", func() { s.MCP.StopAllContext(shutdownCtx) })
 	}
 	if s.Cron != nil {
 		// Its last writes land before the database closes.
@@ -3194,12 +3211,10 @@ func (s *Server) stopServices(budget time.Duration) {
 	if s.Dingtalk != nil {
 		stop("dingtalk", s.Dingtalk.Close)
 	}
-	s.stopWecomApplyWorker()
+	stop("wecom-apply-worker", func() { s.stopWecomApplyWorkerCtx(shutdownCtx) })
 	if s.Wecom != nil {
 		stop("wecom", func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := s.Wecom.Close(cctx); err != nil {
+			if err := s.Wecom.Close(shutdownCtx); err != nil {
 				log.Printf("[WeCom] close on shutdown: %v", err)
 			}
 		})
@@ -3217,7 +3232,7 @@ func (s *Server) stopServices(budget time.Duration) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(budget):
+	case <-shutdownCtx.Done():
 		mu.Lock()
 		names := make([]string, 0, len(pending))
 		for n := range pending {
@@ -3920,25 +3935,29 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	}
 }
 
+func (s *Server) schedulePostSettingsReconcile(current *jsonx.Object) {
+	s.requestWecomApply()
+	s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+	if current != nil {
+		s.maybeTriggerFirstSwitchOVMigration(current)
+	}
+}
+
 var firstSwitchAdmission = struct {
 	sync.Mutex
 	inFlight map[string]bool
-}{inFlight: map[string]bool{}}
+	pending  map[string]bool
+}{inFlight: map[string]bool{}, pending: map[string]bool{}}
 
-func claimFirstSwitchSource(key string) bool {
+func admitFirstSwitchTrigger(key string) bool {
 	firstSwitchAdmission.Lock()
 	defer firstSwitchAdmission.Unlock()
 	if firstSwitchAdmission.inFlight[key] {
+		firstSwitchAdmission.pending[key] = true
 		return false
 	}
 	firstSwitchAdmission.inFlight[key] = true
 	return true
-}
-
-func releaseFirstSwitchSource(key string) {
-	firstSwitchAdmission.Lock()
-	delete(firstSwitchAdmission.inFlight, key)
-	firstSwitchAdmission.Unlock()
 }
 
 func (s *Server) maybeTriggerFirstSwitchOVMigration(current *jsonx.Object) {
@@ -3965,37 +3984,90 @@ func (s *Server) maybeTriggerFirstSwitchOVMigration(current *jsonx.Object) {
 	}
 	home, _ := os.UserHomeDir()
 	sourceKey := filepath.Clean(filepath.Join(home, ".config", "alma"))
-	if !claimFirstSwitchSource(sourceKey) {
+	if !admitFirstSwitchTrigger(sourceKey) {
 		return
 	}
 	s.firstSwitchSpawned.Add(1)
-	go func() {
-		defer releaseFirstSwitchSource(sourceKey)
+	go s.runFirstSwitchWorker(sourceKey)
+}
+
+func (s *Server) runFirstSwitchWorker(sourceKey string) {
+	for {
 		s.runFirstSwitchOVMigration()
-	}()
+		firstSwitchAdmission.Lock()
+		if firstSwitchAdmission.pending[sourceKey] {
+			delete(firstSwitchAdmission.pending, sourceKey)
+			firstSwitchAdmission.Unlock()
+			continue
+		}
+		delete(firstSwitchAdmission.inFlight, sourceKey)
+		delete(firstSwitchAdmission.pending, sourceKey)
+		firstSwitchAdmission.Unlock()
+		return
+	}
 }
 
 func (s *Server) runFirstSwitchOVMigration() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	baseCtx := s.lifeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
 	defer cancel()
 	db := s.DB()
 	if db == nil {
 		log.Printf("[ovmigrate] first-switch migration skipped: database not open")
 		return
 	}
-	if persona.MemorySourceFromDB(db) != "openviking" {
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw); err != nil {
 		return
 	}
-	cfg := memories.OpenVikingSettingsFromDB(db)
-	if strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.APIKey) == "" {
+	parsed, perr := jsonx.Parse([]byte(raw))
+	if perr != nil {
 		return
 	}
+	committed, ok := jsonx.AsObject(parsed)
+	if !ok || committed == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(committed.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	rawBase, _ := ov.Val("baseUrl").(string)
+	rawKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(rawBase) == "" || strings.TrimSpace(rawKey) == "" {
+		return
+	}
+	// One committed settings read for source, client values and cfgHash.
+	cfg := memories.ParseOpenVikingSettings(ov)
 	cfgHash := persona.ConfigHashForSettings(cfg.BaseURL, cfg.Account, cfg.User, cfg.APIKey)
 	dataDir := persona.ResolveDataDir()
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = s.cfg.DataDir
 	}
 	home, _ := os.UserHomeDir()
+	fence := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if persona.MemorySourceFromDB(db) != "openviking" {
+			return errors.New("ovmigrate: superseded migration: memory.source is no longer openviking")
+		}
+		if persona.ConfigHashForDB(db) != cfgHash {
+			return errors.New("ovmigrate: superseded migration: openviking settings changed")
+		}
+		return nil
+	}
 	opts := ovmigrate.Options{
 		Scope:          memscope.Scope{Kind: memscope.ScopeDefault},
 		LocalDir:       filepath.Join(home, ".config", "alma"),
@@ -4013,18 +4085,8 @@ func (s *Server) runFirstSwitchOVMigration() {
 			}
 			return c, paths, nil
 		},
-		BeforeFinalize: func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if persona.MemorySourceFromDB(db) != "openviking" {
-				return errors.New("ovmigrate: superseded migration: memory.source is no longer openviking")
-			}
-			if persona.ConfigHashForDB(db) != cfgHash {
-				return errors.New("ovmigrate: superseded migration: openviking settings changed")
-			}
-			return nil
-		},
+		BeforeUpload:   fence,
+		BeforeFinalize: fence,
 	}
 	st := ovmigrate.Status(opts)
 	if st.Done || st.Running {
@@ -4169,25 +4231,29 @@ func (s *Server) requestMCPReconcileIfChanged(fp string) {
 	if !changed {
 		return
 	}
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
+	if s.mcpReconcileTask != nil && s.mcpReconcileTask.stopped() {
+		return
+	}
 	s.mcpReconcileOnce.Do(func() {
 		s.mcpReconcileTask = newCoalescedLoop()
 		s.mcpReconcileTask.wg.Add(1)
-		go s.runMCPReconcileLoop()
+		go s.runMCPReconcileLoop(s.mcpReconcileTask)
 	})
 	if s.mcpReconcileTask != nil {
 		s.mcpReconcileTask.kick()
 	}
 }
 
-func (s *Server) runMCPReconcileLoop() {
-	w := s.mcpReconcileTask
+func (s *Server) runMCPReconcileLoop(w *coalescedLoop) {
 	defer w.wg.Done()
 	for w.nextSignal(50 * time.Millisecond) {
 		if s.MCP == nil {
 			return
 		}
 		s.mcpReconcileCount.Add(1)
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 45*time.Second)
 		_, msg := s.MCP.Reconnect(ctx, "openviking")
 		cancel()
 		if msg != "" && !strings.Contains(msg, "not found in config") && !w.stopped() {
@@ -4196,10 +4262,18 @@ func (s *Server) runMCPReconcileLoop() {
 	}
 }
 
-func (s *Server) stopMCPReconcileWorker() {
+func (s *Server) stopMCPReconcileWorkerCtx(ctx context.Context) {
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
 	if s.mcpReconcileTask != nil {
-		s.mcpReconcileTask.stop(3 * time.Second)
+		s.mcpReconcileTask.stopContext(ctx)
 	}
+}
+
+func (s *Server) stopMCPReconcileWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s.stopMCPReconcileWorkerCtx(ctx)
 }
 
 func (s *Server) bridgeOwnerMirrorAllowed(home string) bool {
@@ -4249,10 +4323,20 @@ type coalescedLoop struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 func newCoalescedLoop() *coalescedLoop {
-	return &coalescedLoop{ch: make(chan struct{}, 1), stopCh: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &coalescedLoop{ch: make(chan struct{}, 1), stopCh: make(chan struct{}), ctx: ctx, cancel: cancel}
+}
+
+func (c *coalescedLoop) ctxOrBackground() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 func (c *coalescedLoop) kick() {
@@ -4299,37 +4383,61 @@ func (c *coalescedLoop) nextSignal(coalesceWindow time.Duration) bool {
 	}
 }
 
-func (c *coalescedLoop) stop(budget time.Duration) {
+func (c *coalescedLoop) stopContext(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	c.stopOnce.Do(func() { close(c.stopCh) })
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
 	done := make(chan struct{})
 	go func() { c.wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(budget):
+	case <-ctx.Done():
 	}
+}
+
+func (c *coalescedLoop) stop(budget time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	c.stopContext(ctx)
 }
 
 func (s *Server) requestWecomApply() {
 	if s.Wecom == nil {
 		return
 	}
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
+	if s.wecomApplyTask != nil && s.wecomApplyTask.stopped() {
+		return
+	}
 	s.wecomApplyOnce.Do(func() {
 		s.wecomApplyTask = newCoalescedLoop()
 		s.wecomApplyTask.wg.Add(1)
-		go s.runWecomApplyLoop()
+		go s.runWecomApplyLoop(s.wecomApplyTask)
 	})
 	if s.wecomApplyTask != nil {
 		s.wecomApplyTask.kick()
 	}
 }
 
-func (s *Server) stopWecomApplyWorker() {
+func (s *Server) stopWecomApplyWorkerCtx(ctx context.Context) {
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
 	if s.wecomApplyTask != nil {
-		s.wecomApplyTask.stop(5 * time.Second)
+		s.wecomApplyTask.stopContext(ctx)
 	}
+}
+
+func (s *Server) stopWecomApplyWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.stopWecomApplyWorkerCtx(ctx)
 }
 
 func (s *Server) waitWecomSettingsReady(stopCh <-chan struct{}, budget time.Duration) bool {
@@ -4356,11 +4464,32 @@ func (s *Server) waitWecomSettingsReady(stopCh <-chan struct{}, budget time.Dura
 	}
 }
 
-func (s *Server) runWecomApplyLoop() {
-	w := s.wecomApplyTask
+var (
+	wecomReadinessBudget        = 60 * time.Second
+	wecomReadinessRetryInterval = 30 * time.Second
+	wecomReadinessTimeouts      atomic.Int32
+)
+
+func (s *Server) runWecomApplyLoop(w *coalescedLoop) {
 	defer w.wg.Done()
 	for w.nextSignal(50 * time.Millisecond) {
-		if !s.waitWecomSettingsReady(w.stopCh, 60*time.Second) {
+		for !s.waitWecomSettingsReady(w.ctxOrBackground().Done(), wecomReadinessBudget) {
+			if w.stopped() {
+				return
+			}
+			wecomReadinessTimeouts.Add(1)
+			log.Printf("[WeCom] settings not ready within %v; will retry on new settings signal or retry interval", wecomReadinessBudget)
+			timer := time.NewTimer(wecomReadinessRetryInterval)
+			select {
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
+				return
+			case <-w.ch:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if w.stopped() {
 			return
 		}
 		s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
@@ -4372,21 +4501,12 @@ func (s *Server) runWecomApplyLoop() {
 				break
 			}
 			s.wecomApplyCount.Add(1)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			done := make(chan struct{})
-			go func() {
-				select {
-				case <-w.stopCh:
-					cancel()
-				case <-done:
-				}
-			}()
+			ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 20*time.Second)
 			fn := s.Wecom.ApplySettings
 			if s.applyWecomSettings != nil {
 				fn = s.applyWecomSettings
 			}
 			err := fn(ctx)
-			close(done)
 			cancel()
 			if err == nil {
 				break
@@ -4395,10 +4515,12 @@ func (s *Server) runWecomApplyLoop() {
 				return
 			}
 			log.Printf("[WeCom] apply settings failed (attempt %d): %v", attempt+1, err)
+			timer := time.NewTimer(250 * time.Millisecond)
 			select {
-			case <-w.stopCh:
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
 				return
-			case <-time.After(250 * time.Millisecond):
+			case <-timer.C:
 			}
 		}
 	}
@@ -4469,6 +4591,23 @@ func (s *Server) wecomTranscribe(ctx context.Context, audioPath string) (string,
 		}
 		if err := c.Err(); err != nil {
 			return "", err
+		}
+		// Child.Addr() is set before the child passes health checks; dial TCP inside budget.
+		for {
+			dctx, dcancel := context.WithTimeout(c, 200*time.Millisecond)
+			conn, derr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(dctx, "tcp", addr)
+			dcancel()
+			if derr == nil {
+				_ = conn.Close()
+				break
+			}
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-c.Done():
+				timer.Stop()
+				return "", c.Err()
+			case <-timer.C:
+			}
 		}
 		b := jsonx.NewObject()
 		b.Set("op", "wecom-transcribe")

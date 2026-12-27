@@ -105,27 +105,35 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
                     await deps.stopFeishu(brandOf(b.brand));
                     return res.json({});
                 case 'wecom-transcribe': {
-                    const audioPath = str(b.path);
-                    if (!audioPath) return res.json({ text: '' });
-                    const { runWecomTranscribe } = await import('./wecom-transcribe');
-                    const { transcribeFeishuAudioCloud, transcribeFeishuAudioLocal } = await import('./channels/feishu-bot');
-                    const { databaseService } = await import('./database-sqlite');
                     const ac = new AbortController();
-                    res.on('close', () => {
+                    const onClose = () => {
                         if (!res.writableEnded) ac.abort();
-                    });
-                    const text = await runWecomTranscribe(audioPath, {
-                        skipCloud: b.skipCloud === true,
-                        signal: ac.signal,
-                        cloud: p => transcribeFeishuAudioCloud(p),
-                        local: (p, model, language) => transcribeFeishuAudioLocal(p, model, language),
-                        whisper: () => {
-                            const row = databaseService.getSettings();
-                            const parsed = row ? (JSON.parse(row.settingsData) as { whisper?: { model?: string; language?: string } }) : {};
-                            return { model: parsed.whisper?.model || 'base', language: parsed.whisper?.language || 'auto' };
-                        },
-                    });
-                    return res.json({ text });
+                    };
+                    res.on('close', onClose);
+                    const audioPath = str(b.path);
+                    if (!audioPath) {
+                        res.off('close', onClose);
+                        return res.json({ text: '' });
+                    }
+                    try {
+                        const { runWecomTranscribe } = await import('./wecom-transcribe');
+                        const { transcribeFeishuAudioCloud, transcribeFeishuAudioLocal } = await import('./channels/feishu-bot');
+                        const { databaseService } = await import('./database-sqlite');
+                        const text = await runWecomTranscribe(audioPath, {
+                            skipCloud: b.skipCloud === true,
+                            signal: ac.signal,
+                            cloud: p => transcribeFeishuAudioCloud(p),
+                            local: (p, model, language) => transcribeFeishuAudioLocal(p, model, language, ac.signal),
+                            whisper: () => {
+                                const row = databaseService.getSettings();
+                                const parsed = row ? (JSON.parse(row.settingsData) as { whisper?: { model?: string; language?: string } }) : {};
+                                return { model: parsed.whisper?.model || 'base', language: parsed.whisper?.language || 'auto' };
+                            },
+                        });
+                        return res.json({ text });
+                    } finally {
+                        res.off('close', onClose);
+                    }
                 }
             }
             res.status(400).json({ error: 'unknown op' });

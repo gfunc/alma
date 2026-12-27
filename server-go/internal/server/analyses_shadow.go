@@ -206,14 +206,19 @@ func (s *Server) analysesInputs(ctx context.Context, db *sql.DB, threadID string
 		a.Mapping = &turnprep.ChannelMapping{Platform: platform.String, ExternalUserID: ext.String}
 	}
 	if a.Mapping != nil && a.Mapping.Platform == "wecom" {
-		anchor := ""
-		for i := len(a.Messages) - 1; i >= 0; i-- {
-			if a.Messages[i] != nil && a.Messages[i].Val("role") == "user" {
-				anchor, _ = a.Messages[i].Val("id").(string)
-				break
+		anchor, _ := frame.Val("userMessageRowId").(string)
+		if strings.TrimSpace(anchor) == "" {
+			for i := len(a.Messages) - 1; i >= 0; i-- {
+				if a.Messages[i] != nil && a.Messages[i].Val("role") == "user" {
+					anchor, _ = a.Messages[i].Val("id").(string)
+					break
+				}
 			}
 		}
-		if rowExt, found, err := persona.TurnUserRowMetadataExt(ctx, db, threadID, anchor); err == nil && found {
+		rowExt, found, err := persona.TurnUserRowMetadataExt(ctx, db, threadID, anchor)
+		if err != nil {
+			a.OmitMemoryUserID = true
+		} else if found {
 			a.TurnExternalUserID = rowExt
 		}
 	}

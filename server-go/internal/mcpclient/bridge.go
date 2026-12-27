@@ -73,7 +73,11 @@ func (m *Manager) ServeBridge(w http.ResponseWriter, r *http.Request) {
 		e.Set("message", opErr.Error())
 		var me *McpError
 		if errors.As(opErr, &me) {
-			e.Set("message", me.Message)
+			msgRunes := []rune(me.Message)
+			if len(msgRunes) > 512 {
+				msgRunes = msgRunes[:512]
+			}
+			e.Set("message", string(msgRunes))
 			e.Set("code", me.Code)
 			if me.Data != nil {
 				e.Set("data", me.Data)

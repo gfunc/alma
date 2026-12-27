@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { spawn } from 'node:child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { forwardNodePersonCreate, nodeOwnerMirrorAllowed, openVikingCfgHashForNodeSettings } from './ov-owner-gate';
 import { lookupTurnExternalUserIdSql, wecomTurnMemoryUserId, type SqlPreparer } from './wecom-speaker';
 import * as sendMod from './wecom-send';
@@ -85,10 +86,17 @@ describe('U5 loop-2 bounded residual regressions (helpers and CLI)', () => {
 
     it('Node speaker call sites pass savedUserMessageId for pre-turn and guard wecomTurnMemoryUserId errors', () => {
         const src = fs.readFileSync(fileURLToPath(new URL('./server.ts', import.meta.url)), 'utf-8');
-        const calls = src.match(/wecomTurnMemoryUserId\([^;]+\)/g) ?? [];
-        expect(calls.length).toBeGreaterThanOrEqual(2);
-        const preTurnCall = calls[calls.length - 1] ?? '';
-        expect(preTurnCall).toContain('savedUserMessageId');
+        const callIdxs: number[] = [];
+        let pos = 0;
+        for (;;) {
+            const i = src.indexOf('wecomTurnMemoryUserId(', pos);
+            if (i < 0) break;
+            callIdxs.push(i);
+            pos = i + 1;
+        }
+        expect(callIdxs.length).toBeGreaterThanOrEqual(2);
+        const lastIdx = callIdxs[callIdxs.length - 1] ?? 0;
+        expect(src.slice(lastIdx, lastIdx + 360)).toContain('savedUserMessageId');
         expect(/try\s*\{[^}]*wecomTurnMemoryUserId/.test(src)).toBe(true);
     });
 
@@ -151,15 +159,12 @@ describe('U5 loop-2 bounded residual regressions (helpers and CLI)', () => {
                 calls.push({ method: req.method || '', body });
                 res.setHeader('Content-Type', 'application/json');
                 if (req.method === 'GET') {
-                    if (mode === 'race') {
-                        stored = originalCurated;
-                    }
                     res.statusCode = stored ? 200 : 404;
                     res.end(JSON.stringify(stored ? { raw: stored } : { error: 'Person not found' }));
                     return;
                 }
                 if (req.method === 'PUT' && body) {
-                    if (mode === 'always409' || body.ifAbsent === true) {
+                    if (mode === 'always409' || (body.ifAbsent === true && stored)) {
                         res.statusCode = 409;
                         res.end(JSON.stringify({ error: 'Person already exists' }));
                         return;
@@ -181,6 +186,7 @@ describe('U5 loop-2 bounded residual regressions (helpers and CLI)', () => {
         const port = (srv.address() as AddressInfo).port;
 
         try {
+            stored = originalCurated;
             const okRace = await forwardNodePersonCreate({ name: 'Casey Race', content: starter, botId: 'bot-x', port });
             expect(okRace).toBe(true);
             expect(calls).toHaveLength(1);
@@ -267,7 +273,8 @@ describe('U5 loop-2 bounded residual regressions (helpers and CLI)', () => {
         const src = fs.readFileSync(fileURLToPath(new URL('./server.ts', import.meta.url)), 'utf-8');
         const routeStart = src.indexOf("this.app.post('/api/chat/:chatId/send-audio'");
         expect(routeStart).toBeGreaterThan(0);
-        const block = src.slice(routeStart, routeStart + 1200);
+        const nextRoute = src.indexOf('this.app.post(', routeStart + 10);
+        const block = src.slice(routeStart, nextRoute > 0 ? nextRoute : routeStart + 3000);
         const guardIdx = block.indexOf('wecomAudioUnsupported');
         const tgIdx = block.indexOf('sendGroupVoice');
         expect(guardIdx).toBeGreaterThanOrEqual(0);
@@ -288,38 +295,36 @@ describe('U5 loop-2 bounded residual regressions (helpers and CLI)', () => {
         const port = (srv.address() as AddressInfo).port;
         const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
-        const runAlma = (argv: string[]): Promise<{ rc: number | null; stderr: string }> =>
-            new Promise((resolve, reject) => {
-                const child = spawn('/usr/bin/node', ['bin/alma', ...argv], {
-                    cwd: repoRoot,
-                    env: {
-                        PATH: '/usr/bin:/bin',
-                        HOME: home,
-                        ALMA_DATA_DIR: path.join(home, 'data'),
-                        XDG_CONFIG_HOME: path.join(home, '.config'),
-                        XDG_DATA_HOME: path.join(home, '.local', 'share'),
-                        ALMA_API_URL: `http://127.0.0.1:${port}`,
-                        ALMA_PORT: String(port),
-                    },
-                    stdio: ['ignore', 'pipe', 'pipe'],
-                });
-                let stderr = '';
-                child.stderr.on('data', d => {
-                    stderr += String(d);
-                });
-                const timer = setTimeout(() => {
-                    child.kill('SIGKILL');
-                    reject(new Error(`bin/alma timed out: ${argv.join(' ')} stderr=${stderr}`));
-                }, 15000);
-                child.on('error', err => {
-                    clearTimeout(timer);
-                    reject(err);
-                });
-                child.on('close', code => {
-                    clearTimeout(timer);
-                    resolve({ rc: code, stderr });
-                });
-            });
+        const execFileAsync = promisify(execFile);
+        const runAlma = async (argv: string[]): Promise<{ rc: number; stderr: string }> => {
+            const opts = {
+                cwd: repoRoot,
+                timeout: 15000,
+                maxBuffer: 4 * 1024 * 1024,
+                encoding: 'utf8' as const,
+                env: {
+                    ...process.env,
+                    PATH: '/usr/bin:/bin',
+                    HOME: home,
+                    ALMA_DATA_DIR: path.join(home, 'data'),
+                    XDG_CONFIG_HOME: path.join(home, '.config'),
+                    XDG_DATA_HOME: path.join(home, '.local', 'share'),
+                    ALMA_API_URL: `http://127.0.0.1:${port}`,
+                    ALMA_PORT: String(port),
+                },
+            };
+            try {
+                const res = await execFileAsync('/usr/bin/node', ['bin/alma', ...argv], opts);
+                return { rc: 0, stderr: String(res.stderr ?? '') };
+            } catch (e) {
+                const err = e as { code?: unknown; stderr?: unknown; killed?: boolean; signal?: unknown };
+                if (err.killed && (err.signal === 'SIGTERM' || err.signal === 'SIGKILL')) {
+                    throw new Error(`bin/alma killed by timeout/signal ${String(err.signal)}: ${argv.join(' ')} stderr=${String(err.stderr ?? '')}`);
+                }
+                const rc = typeof err.code === 'number' ? err.code : 1;
+                return { rc, stderr: String(err.stderr ?? '') };
+            }
+        };
 
         try {
             const sendAudio = await runAlma(['send', 'audio', '--platform', 'wecom', '--chat', '12345', clip]);

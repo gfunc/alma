@@ -163,7 +163,8 @@ func (b *Bot) groupMessage(ctx context.Context, u, msg any) {
 		go b.passive(obj("chatId", float64(chatID), "messageId", float64(messageID), "senderName", senderName, "text", text, "messageDate", get(msg, "date")))
 	}
 	uname := or2(username, senderName)
-	go b.ensureUserProfileForChat(strconv.FormatInt(chatID, 10), userID, senderName, username)
+	routingBotID := b.profileScopeBotID(chatID, text)
+	go b.ensureUserProfileForChat(strconv.FormatInt(chatID, 10), userID, senderName, username, routingBotID)
 	go b.cacheUserAvatar(userID, uname)
 	go b.enrichUserProfile(chatID, userID)
 
@@ -420,7 +421,14 @@ func (b *Bot) profileDB() *sql.DB {
 	return nil
 }
 
-func tgScopeBotID(chatID string) string {
+func tgScopeBotID(chatID string, resolvedBotID ...string) string {
+	if len(resolvedBotID) > 0 {
+		bid := strings.TrimSpace(resolvedBotID[0])
+		if bid == "alma" {
+			return ""
+		}
+		return bid
+	}
 	if PeopleScopeBotIDForChat != nil && chatID != "" {
 		bid := strings.TrimSpace(PeopleScopeBotIDForChat("telegram", chatID))
 		if bid != "" && bid != "alma" {
@@ -430,15 +438,44 @@ func tgScopeBotID(chatID string) string {
 	return ""
 }
 
-func tgProfileScope(chatID string) memscope.Scope {
-	if bid := tgScopeBotID(chatID); bid != "" {
+func tgProfileScope(chatID string, resolvedBotID ...string) memscope.Scope {
+	if bid := tgScopeBotID(chatID, resolvedBotID...); bid != "" {
 		return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
 	}
 	return memscope.Scope{Kind: memscope.ScopeDefault}
 }
 
-func tgPeopleDirForChat(home, chatID string) string {
-	return persona.PeopleMirrorDir(home, tgScopeBotID(chatID))
+func tgPeopleDirForChat(home, chatID string, resolvedBotID ...string) string {
+	return persona.PeopleMirrorDir(home, tgScopeBotID(chatID, resolvedBotID...))
+}
+
+func (b *Bot) profileScopeBotID(chatID int64, text string) string {
+	cid := strconv.FormatInt(chatID, 10)
+	botID := ""
+	routed := false
+	if b.s != nil {
+		if bd, ok := b.binding(cid); ok && bd.BotID != "" {
+			botID = bd.BotID
+			routed = true
+		}
+		if !routed && chatID < 0 && text != "" && b.s.cfg.ResolveGroupBot != nil {
+			ctx := b.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if id, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "telegram", cid, text); ok && id != "" {
+				botID = id
+				routed = true
+			}
+		}
+	}
+	if routed {
+		if botID == "alma" {
+			return ""
+		}
+		return botID
+	}
+	return tgScopeBotID(cid)
 }
 
 func (b *Bot) tgProfileOVStore(ctx context.Context, db *sql.DB) (*persona.ArchiveStore, string, error) {
@@ -458,13 +495,13 @@ func (b *Bot) ensureUserProfile(userID int64, displayName, username string) {
 	b.ensureUserProfileForChat("", userID, displayName, username)
 }
 
-func (b *Bot) ensureUserProfileForChat(chatID string, userID int64, displayName, username string) {
+func (b *Bot) ensureUserProfileForChat(chatID string, userID int64, displayName, username string, resolvedBotID ...string) {
 	dir := peopleDir()
 	db := b.profileDB()
 	ovActive := persona.MemorySourceFromDB(db) == "openviking"
 	if ovActive {
 		home, _ := os.UserHomeDir()
-		dir = tgPeopleDirForChat(home, chatID)
+		dir = tgPeopleDirForChat(home, chatID, resolvedBotID...)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
@@ -472,7 +509,7 @@ func (b *Bot) ensureUserProfileForChat(chatID string, userID int64, displayName,
 	slug := profileSlug(or2(username, displayName))
 	p := findProfile(dir, slug, slug+".md", jsLower(displayName)+".md")
 	if ovActive {
-		b.ensureUserProfileOV(db, chatID, dir, slug, p, userID, displayName, username)
+		b.ensureUserProfileOV(db, chatID, dir, slug, p, userID, displayName, username, resolvedBotID...)
 		return
 	}
 	existing, err := os.ReadFile(p)
@@ -549,7 +586,7 @@ func tgProfileMerge(cur string, found bool, dir, slug string, userID int64, disp
 	return cur, nil
 }
 
-func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userID int64, displayName, username string) {
+func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userID int64, displayName, username string, resolvedBotID ...string) {
 	baseCtx := b.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -562,7 +599,7 @@ func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userI
 		return
 	}
 	rel := "people/" + strings.TrimSuffix(filepath.Base(p), ".md") + ".md"
-	scope := tgProfileScope(chatID)
+	scope := tgProfileScope(chatID, resolvedBotID...)
 	_, err = st.Update(ctx, scope, rel, nil, func(cur string, found bool) (string, error) {
 		return tgProfileMerge(cur, found, dir, slug, userID, displayName, username)
 	})
