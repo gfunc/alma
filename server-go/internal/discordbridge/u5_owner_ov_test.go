@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
@@ -17,32 +20,65 @@ import (
 	"github.com/yetone/alma/server-go/internal/store"
 )
 
+var u5PkgOVOnce_u5dc sync.Once
+var u5PkgOVURL_u5dc, u5PkgOVKey_u5dc string
+var u5PkgOVErr_u5dc error
+
 func u5DcOVEnv(t *testing.T) (string, string) {
 	t.Helper()
-	rawURL, key := strings.TrimSpace(os.Getenv("ALMA_TEST_OV_URL")), strings.TrimSpace(os.Getenv("ALMA_TEST_OV_API_KEY"))
-	if envFile := strings.TrimSpace(os.Getenv("ALMA_TEST_OV_ENV_FILE")); envFile != "" && (rawURL == "" || key == "") {
-		if b, err := os.ReadFile(envFile); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
-				k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-				if !ok {
-					continue
-				}
-				if k == "ALMA_TEST_OV_URL" && rawURL == "" {
-					rawURL = v
-				}
-				if k == "ALMA_TEST_OV_API_KEY" && key == "" {
+	u5PkgOVOnce_u5dc.Do(func() {
+		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
+		if script == "" {
+			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+			if err != nil {
+				u5PkgOVErr_u5dc = err
+				return
+			}
+			script = abs
+		}
+		startOne := func() (string, error) {
+			cmd := exec.Command("/bin/bash", script, "start", "u5dc")
+			cmd.Env = append(os.Environ(), "OV_PORT=19452")
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		out, err := startOne()
+		if err != nil {
+			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5dc")
+			_ = cleanCmd.Run()
+			out, err = startOne()
+		}
+		if err != nil {
+			u5PkgOVErr_u5dc = fmt.Errorf("start u5dc: %v (%s)", err, strings.TrimSpace(out))
+			return
+		}
+		kv := map[string]string{}
+		for _, ln := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok {
+				kv[k] = v
+			}
+		}
+		rawURL := strings.TrimRight(strings.TrimSpace(kv["URL"]), "/")
+		clientEnv := kv["CLIENT_ENV"]
+		key := ""
+		if b, rerr := os.ReadFile(clientEnv); rerr == nil {
+			for _, ln := range strings.Split(string(b), "\n") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok && k == "ALMA_TEST_OV_API_KEY" {
 					key = v
 				}
 			}
 		}
+		key = strings.TrimSpace(key)
+		if rawURL == "" || key == "" || strings.HasSuffix(rawURL, ":1933") {
+			u5PkgOVErr_u5dc = fmt.Errorf("invalid or refused OV endpoint %q", rawURL)
+			return
+		}
+		u5PkgOVURL_u5dc, u5PkgOVKey_u5dc = rawURL, key
+	})
+	if u5PkgOVErr_u5dc != nil {
+		t.Fatalf("isolated OV container setup failed: %v", u5PkgOVErr_u5dc)
 	}
-	if rawURL == "" || key == "" {
-		t.Skip("set ALMA_TEST_OV_URL and ALMA_TEST_OV_API_KEY for real OV tests")
-	}
-	if strings.HasSuffix(strings.TrimRight(rawURL, "/"), ":1933") {
-		t.Fatalf("refusing production OV %s", rawURL)
-	}
-	return strings.TrimRight(rawURL, "/"), key
+	return u5PkgOVURL_u5dc, u5PkgOVKey_u5dc
 }
 
 func u5DcDB(t *testing.T, dataDir string) *sql.DB {

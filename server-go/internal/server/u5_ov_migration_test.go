@@ -3,9 +3,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,21 +16,65 @@ import (
 	"github.com/yetone/alma/server-go/internal/persona"
 )
 
+var u5PkgOVOnce_u5mig sync.Once
+var u5PkgOVURL_u5mig, u5PkgOVKey_u5mig string
+var u5PkgOVErr_u5mig error
+
 func u5MigrationOVEnv(t *testing.T) (string, string) {
 	t.Helper()
-	ovURL := strings.TrimSpace(os.Getenv("ALMA_TEST_OV2_URL"))
-	ovKey := strings.TrimSpace(os.Getenv("ALMA_TEST_OV2_API_KEY"))
-	if ovURL == "" || ovKey == "" {
-		ovURL = strings.TrimSpace(os.Getenv("ALMA_TEST_OV_B_URL"))
-		ovKey = strings.TrimSpace(os.Getenv("ALMA_TEST_OV_B_API_KEY"))
+	u5PkgOVOnce_u5mig.Do(func() {
+		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
+		if script == "" {
+			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+			if err != nil {
+				u5PkgOVErr_u5mig = err
+				return
+			}
+			script = abs
+		}
+		startOne := func() (string, error) {
+			cmd := exec.Command("/bin/bash", script, "start", "u5mig")
+			cmd.Env = append(os.Environ(), "OV_PORT=19455")
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		out, err := startOne()
+		if err != nil {
+			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5mig")
+			_ = cleanCmd.Run()
+			out, err = startOne()
+		}
+		if err != nil {
+			u5PkgOVErr_u5mig = fmt.Errorf("start u5mig: %v (%s)", err, strings.TrimSpace(out))
+			return
+		}
+		kv := map[string]string{}
+		for _, ln := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok {
+				kv[k] = v
+			}
+		}
+		rawURL := strings.TrimRight(strings.TrimSpace(kv["URL"]), "/")
+		clientEnv := kv["CLIENT_ENV"]
+		key := ""
+		if b, rerr := os.ReadFile(clientEnv); rerr == nil {
+			for _, ln := range strings.Split(string(b), "\n") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok && k == "ALMA_TEST_OV_API_KEY" {
+					key = v
+				}
+			}
+		}
+		key = strings.TrimSpace(key)
+		if rawURL == "" || key == "" || strings.HasSuffix(rawURL, ":1933") {
+			u5PkgOVErr_u5mig = fmt.Errorf("invalid or refused OV endpoint %q", rawURL)
+			return
+		}
+		u5PkgOVURL_u5mig, u5PkgOVKey_u5mig = rawURL, key
+	})
+	if u5PkgOVErr_u5mig != nil {
+		t.Fatalf("isolated OV container setup failed: %v", u5PkgOVErr_u5mig)
 	}
-	if ovURL == "" || ovKey == "" {
-		ovURL, ovKey = u5OVEnv(t)
-	}
-	if strings.HasSuffix(strings.TrimRight(ovURL, "/"), ":1933") {
-		t.Fatalf("refusing production OV %s", ovURL)
-	}
-	return strings.TrimRight(ovURL, "/"), ovKey
+	return u5PkgOVURL_u5mig, u5PkgOVKey_u5mig
 }
 
 func TestU5FirstSwitchToOpenVikingAutoMigratesAsyncAndIdempotently(t *testing.T) {

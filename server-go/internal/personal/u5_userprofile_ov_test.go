@@ -3,9 +3,12 @@ package personal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yetone/alma/server-go/internal/memscope"
@@ -14,18 +17,73 @@ import (
 	"github.com/yetone/alma/server-go/internal/store"
 )
 
+var u5PkgOVOnce_u5ps sync.Once
+var u5PkgOVURL_u5ps, u5PkgOVKey_u5ps string
+var u5PkgOVErr_u5ps error
+
+func u5PersonalOVEnv(t *testing.T) (string, string) {
+	t.Helper()
+	u5PkgOVOnce_u5ps.Do(func() {
+		script := os.Getenv("ALMA_OV_TEST_SCRIPT")
+		if script == "" {
+			abs, err := filepath.Abs(filepath.Join("..", "..", "..", "scripts", "ov-test-docker.sh"))
+			if err != nil {
+				u5PkgOVErr_u5ps = err
+				return
+			}
+			script = abs
+		}
+		startOne := func() (string, error) {
+			cmd := exec.Command("/bin/bash", script, "start", "u5ps")
+			cmd.Env = append(os.Environ(), "OV_PORT=19454")
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		out, err := startOne()
+		if err != nil {
+			cleanCmd := exec.Command("/bin/bash", script, "clean", "u5ps")
+			_ = cleanCmd.Run()
+			out, err = startOne()
+		}
+		if err != nil {
+			u5PkgOVErr_u5ps = fmt.Errorf("start u5ps: %v (%s)", err, strings.TrimSpace(out))
+			return
+		}
+		kv := map[string]string{}
+		for _, ln := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok {
+				kv[k] = v
+			}
+		}
+		rawURL := strings.TrimRight(strings.TrimSpace(kv["URL"]), "/")
+		clientEnv := kv["CLIENT_ENV"]
+		key := ""
+		if b, rerr := os.ReadFile(clientEnv); rerr == nil {
+			for _, ln := range strings.Split(string(b), "\n") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok && k == "ALMA_TEST_OV_API_KEY" {
+					key = v
+				}
+			}
+		}
+		key = strings.TrimSpace(key)
+		if rawURL == "" || key == "" || strings.HasSuffix(rawURL, ":1933") {
+			u5PkgOVErr_u5ps = fmt.Errorf("invalid or refused OV endpoint %q", rawURL)
+			return
+		}
+		u5PkgOVURL_u5ps, u5PkgOVKey_u5ps = rawURL, key
+	})
+	if u5PkgOVErr_u5ps != nil {
+		t.Fatalf("isolated OV container setup failed: %v", u5PkgOVErr_u5ps)
+	}
+	return u5PkgOVURL_u5ps, u5PkgOVKey_u5ps
+}
+
 func TestU5PersonalUserProfileOVOwnerGateAndSignature(t *testing.T) {
 	var profileFn func() string = UserProfile
 	if profileFn == nil {
 		t.Fatal("UserProfile must remain a non-nil func() string")
 	}
-	ovURL, ovKey := strings.TrimSpace(os.Getenv("ALMA_TEST_OV_URL")), strings.TrimSpace(os.Getenv("ALMA_TEST_OV_API_KEY"))
-	if ovURL == "" || ovKey == "" {
-		t.Skip("set ALMA_TEST_OV_URL and ALMA_TEST_OV_API_KEY for real OV tests")
-	}
-	if strings.HasSuffix(strings.TrimRight(ovURL, "/"), ":1933") {
-		t.Fatal("refusing production OV")
-	}
+	ovURL, ovKey := u5PersonalOVEnv(t)
 	home, dataDir := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("ALMA_DATA_DIR", dataDir)
