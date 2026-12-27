@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Create George's morning briefing and Bilibili harvest crons in Alma via HTTP with enabled=false.
-
-Uses HTTP directly because `alma cron add` ignores --disabled. Does not touch QwenPaw's jobs.
-"""
+"""Idempotently upsert two Alma cron jobs with enabled=false via HTTP and verify read-back."""
 import argparse
 import json
 import sys
 import urllib.request
-import urllib.error
 
 MORNING_NAME = "daily-morning-briefing"
 BILI_NAME = "bilibili-agentresearch-harvest"
@@ -19,33 +15,6 @@ def call(base, method, path, body=None):
     with urllib.request.urlopen(req, timeout=30) as r:
         raw = r.read().decode("utf-8")
         return json.loads(raw) if raw.strip() else {}
-
-
-def build_morning_prompt(src):
-    lines = [ln for ln in src.split("\n") if "10-24 至 10-26" not in ln]
-    text = "\n".join(lines)
-    text = text.replace("web_fetch https://github.com/trending", "WebFetch https://github.com/trending")
-    text = text.replace("web_search", "WebSearch").replace("web_fetch", "WebFetch")
-    old_mem = "- **不要调用 memory_store / memory 相关工具**——本任务是纯抓取+汇总，存记忆会耗尽时间预算（10-24 的失败 run 就是这样被砍的）。"
-    new_mem = "- **本轮严禁读写任何记忆工具、OpenViking 记忆或记忆文件目录**（禁止调用 `alma memory`、`alma people`、`alma user`，禁止读写 `MEMORY.md`、`memory/`、`people/`、`USER.md` 或 OpenViking 记忆）——本任务只做抓取与汇总。"
-    if old_mem in text:
-        text = text.replace(old_mem, new_mem)
-    text = text.replace("- 直接 deliver（delivery=announce 会自动推 wecom）", "- 直接输出最终早报正文（由 cron 统一投递到目标渠道），不要自己调用发送命令重复发送")
-    return text
-
-
-def build_bili_prompt(src):
-    text = src.replace("NO_REPLY", "(no output)")
-    old = "（用 ov write 全量重写，或追加当月小节）"
-    new = (
-        "（沙箱内不要调用 ov Python CLI（--clearenv 后缺 openviking_cli 包）；改用 `INCREMENTAL-HARVEST.md` 第 4 节的 `.ovkey` HTTP 鉴权"
-        "（`X-API-Key` 读 `~/.qwenpaw/workspaces/default/bilibili/agentresearch/.ovkey`，另加 `X-OpenViking-Account: default` 和 `X-OpenViking-User: george`）"
-        "向 `http://127.0.0.1:1933` 的 `/api/v1/content/write` 写入 `viking://user/george/memories/entities/项目/jiangzishui_dynamics_archive.md`："
-        "先 GET `/api/v1/content/read?uri=...` 读当前正文，合并新动态时间线后再全量覆盖写入）"
-    )
-    if old in text:
-        text = text.replace(old, new)
-    return text
 
 
 def job_payload(name, schedule, timeout_s, agent_turn, model_ref, owner_chat):
@@ -79,6 +48,8 @@ def upsert_disabled(base, body):
     chk = call(base, "GET", f"/api/cron/jobs/{jid}")
     if chk.get("enabled") is not False:
         raise RuntimeError(f"job {body['name']} not disabled after write: {chk.get('enabled')}")
+    if (chk.get("payload") or {}).get("deliverTo") != body["payload"]["deliverTo"]:
+        raise RuntimeError(f"job {body['name']} deliverTo mismatch after write")
     return jid
 
 
@@ -87,14 +58,20 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:23011")
     ap.add_argument("--model-ref", required=True, help="providerId:modelId, e.g. magpie:group/openclaw-auto")
     ap.add_argument("--owner-chat", required=True, help="WeCom target userid/chatId for delivery")
-    ap.add_argument("--source-prompts-json", required=True, help="JSON file with '<job-name>': {'prompt_text': ...}")
+    ap.add_argument("--morning-prompt-file", required=True)
+    ap.add_argument("--bili-prompt-file", required=True)
     args = ap.parse_args()
 
-    src = json.load(open(args.source_prompts_json, encoding="utf-8"))
+    health = call(args.base_url, "GET", "/api/health")
+    if health.get("status") != "ok":
+        raise RuntimeError(f"target Alma instance failed health check: {health}")
+
+    m_prompt = open(args.morning_prompt_file, encoding="utf-8").read()
+    b_prompt = open(args.bili_prompt_file, encoding="utf-8").read()
     out = {}
     for body in (
-        job_payload(MORNING_NAME, "48 8 * * *", 600, build_morning_prompt(src[MORNING_NAME]["prompt_text"]), args.model_ref, args.owner_chat),
-        job_payload(BILI_NAME, "0 6 * * *", 3600, build_bili_prompt(src[BILI_NAME]["prompt_text"]), args.model_ref, args.owner_chat),
+        job_payload(MORNING_NAME, "48 8 * * *", 600, m_prompt, args.model_ref, args.owner_chat),
+        job_payload(BILI_NAME, "0 6 * * *", 3600, b_prompt, args.model_ref, args.owner_chat),
     ):
         out[body["name"]] = {"id": upsert_disabled(args.base_url, body), "enabled": False}
     print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -732,7 +732,6 @@ func (s *ArchiveStore) PutIfVersion(ctx context.Context, scope memscope.Scope, r
 		}
 		var rb *openviking.WriteReadbackError
 		if errors.As(werr, &rb) {
-			// The write was acknowledged; only a single ReadFile reconcile is allowed.
 			rfc, rfound, rrerr := s.Client.ReadFile(ctx, uri)
 			if rrerr == nil && rfound && rfc.Content == content {
 				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)
@@ -750,7 +749,6 @@ func (s *ArchiveStore) PutIfVersion(ctx context.Context, scope memscope.Scope, r
 	if werr != nil {
 		var rb *openviking.WriteReadbackError
 		if errors.As(werr, &rb) {
-			// The write was acknowledged; only a single ReadFile reconcile is allowed.
 			rfc, rfound, rrerr := s.Client.ReadFile(ctx, uri)
 			if rrerr == nil && rfound && rfc.Content == content {
 				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)
@@ -866,7 +864,6 @@ func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel str
 		}
 		var rb *openviking.WriteReadbackError
 		if errors.As(werr, &rb) {
-			// The write was acknowledged; only a single ReadFile reconcile is allowed.
 			rfc, rfound, rerr := s.Client.ReadFile(ctx, uri)
 			if rerr == nil && rfound && rfc.Content == next {
 				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)
@@ -954,7 +951,6 @@ func (s *ArchiveStore) Append(ctx context.Context, scope memscope.Scope, rel, te
 		}
 		var rb *openviking.WriteReadbackError
 		if errors.As(werr, &rb) {
-			// The write was acknowledged; only a single ReadFile reconcile is allowed.
 			rfc, rfound, rrerr := s.Client.ReadFile(ctx, uri)
 			if rrerr == nil && rfound && rfc.Content == expectedNext {
 				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)

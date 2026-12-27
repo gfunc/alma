@@ -11,14 +11,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
-// GET  /api/wecom/status
-// POST /api/wecom/reconnect
-// POST /api/wecom/chats/:chatId/send   {text} | {filePath, caption?}
 // Register mounts the WeCom HTTP routes on the router.
-//
-//	GET  /api/wecom/status
-//	POST /api/wecom/reconnect
-//	POST /api/wecom/chats/:chatId/send   {text} | {filePath, caption?}
 func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodGet, "/api/wecom/status", Group, false, s.serveStatus)
 	r.Handle(http.MethodPost, "/api/wecom/reconnect", Group, false, s.serveReconnect)

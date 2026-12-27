@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -6,7 +6,17 @@ import path from 'node:path';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 
-import { TERMINAL_SANDBOX_ERROR, allowTerminalUpgradeRequest, isTerminalSocketAllowed, rejectSandboxTerminalRequest, terminalPeerGuard } from './sandboxPeer';
+import {
+    LOCAL_API_SANDBOX_ERROR,
+    TERMINAL_SANDBOX_ERROR,
+    allowLocalAPIUpgradeRequest,
+    allowTerminalUpgradeRequest,
+    isProtectedLocalApiPath,
+    isTerminalSocketAllowed,
+    localApiPeerGuard,
+    rejectSandboxTerminalRequest,
+    terminalPeerGuard,
+} from './sandboxPeer';
 
 const PY_PROBE = `
 import base64, http.client, json, socket, sys
@@ -254,5 +264,45 @@ describe.runIf(process.platform === 'linux')('P0-2 Node terminal peer namespace 
                 localPort: 9,
             })
         ).toBe(false);
+    });
+});
+
+describe('local API sandbox peer guard', () => {
+    it('protects settings, providers, bun and models paths and leaves ordinary routes open', () => {
+        expect(isProtectedLocalApiPath('GET', '/api/settings')).toBe(true);
+        expect(isProtectedLocalApiPath('PUT', '/api/settings')).toBe(true);
+        expect(isProtectedLocalApiPath('POST', '/api/settings/reset')).toBe(true);
+        expect(isProtectedLocalApiPath('GET', '/api/providers')).toBe(true);
+        expect(isProtectedLocalApiPath('PUT', '/api/providers/magpie')).toBe(true);
+        expect(isProtectedLocalApiPath('POST', '/api/bun/execute')).toBe(true);
+        expect(isProtectedLocalApiPath('GET', '/api/bun/status')).toBe(true);
+        expect(isProtectedLocalApiPath('GET', '/api/models')).toBe(true);
+        expect(isProtectedLocalApiPath('GET', '/api/settings-public')).toBe(false);
+        expect(isProtectedLocalApiPath('GET', '/api/health')).toBe(false);
+        expect(isProtectedLocalApiPath('POST', '/api/memories')).toBe(false);
+    });
+
+    it('passes non-protected requests through and fails closed on local namespace lookup failure for protected routes', () => {
+        const next = vi.fn();
+        type ReqArg = Parameters<typeof localApiPeerGuard>[0];
+        type ResArg = Parameters<typeof localApiPeerGuard>[1];
+        const res = { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() } as unknown as ResArg;
+        const sock = { remoteAddress: '127.0.0.1', remotePort: 1, localAddress: '127.0.0.1', localPort: 9 };
+        const mkReq = (method: string, url: string) => ({ method, url, originalUrl: url, socket: sock }) as unknown as ReqArg;
+
+        localApiPeerGuard(mkReq('POST', '/api/memories'), res, next);
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(res.status).not.toHaveBeenCalled();
+
+        next.mockClear();
+        localApiPeerGuard(mkReq('GET', '/api/settings'), res, next);
+        expect(next).not.toHaveBeenCalled();
+        expect(res.status).toHaveBeenCalledWith(403);
+        expect(res.json as unknown as ReturnType<typeof vi.fn>).toHaveBeenCalledWith({ error: LOCAL_API_SANDBOX_ERROR });
+
+        expect(allowLocalAPIUpgradeRequest({ url: '/ws/settings', socket: sock })).toBe(false);
+        expect(allowLocalAPIUpgradeRequest({ url: '/ws/providers', socket: sock })).toBe(false);
+        expect(allowLocalAPIUpgradeRequest({ url: '/ws/bun/abc', socket: sock })).toBe(false);
+        expect(allowLocalAPIUpgradeRequest({ url: '/ws/threads', socket: sock })).toBe(true);
     });
 });

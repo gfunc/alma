@@ -1746,7 +1746,7 @@ Usage:
   alma webhook listen <host:port>|off   Open the webhook listener (only POST /hooks/<name> is served there)
   alma webhook remove <name>            Remove a webhook
   alma cron list [--json]               List cron jobs (--json: every job whole, full ids)
-  alma cron add <name> <type> <sched>   Add a cron job (type: at|every|cron; --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|wecom, --deliver-to, --model, --reasoning-effort/--effort, --mcp, --timeout)
+  alma cron add <name> <type> <sched>   Add a cron job (type: at|every|cron; --disabled, --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|wecom, --deliver-to, --model, --reasoning-effort/--effort, --mcp, --timeout)
   alma cron update <id> [options]       Edit a cron job (--model, --reasoning-effort/--effort <lvl|auto>, --mcp a,b|none, --timeout 30m|0|default)
   alma cron remove <id>                 Remove a cron job (its run history is kept)
   alma cron run <id>                    Run a cron job now
@@ -2026,7 +2026,8 @@ Environment:
     // ── Status ──────────────────────────────────────────────
     if (cmd === 'status') {
         try {
-            await fetch(`${BASE_URL}/api/settings`);
+            const resp = await fetch(`${BASE_URL}/api/health`);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             console.log(`✅ Alma is running at ${BASE_URL}`);
         } catch (err) {
             console.log(`❌ ${describeConnectError(err).replace(/^Error: /, '')}`);
@@ -10954,13 +10955,13 @@ Without --squad: the squad of the project this folder is in.`;
         }
 
         if (subcmd === 'add') {
-            // alma cron add <name> <type> <schedule> [--mode main|isolated] [--prompt "..."] [--thread-id ID] [--deliver-to CHAT_ID] [--model MODEL] [--reasoning-effort LEVEL] [--timezone IANA_TZ] [--timeout 30m]
+            // alma cron add <name> <type> <schedule> [--mode main|isolated] [--disabled] [--prompt "..."] [--thread-id ID] [--deliver-to CHAT_ID] [--model MODEL] [--reasoning-effort LEVEL] [--timezone IANA_TZ] [--timeout 30m]
             const name = args[2];
             const scheduleType = args[3]; // at, every, cron
             const schedule = args[4];
             if (!name || !scheduleType || !schedule) {
                 console.error(
-                    'Usage: alma cron add <name> <at|every|cron> <schedule> [--mode main|isolated] [--prompt "..."] [--thread-id ID] [--bot SLUG] [--deliver-to CHAT_ID] [--model MODEL] [--reasoning-effort LEVEL] [--mcp SERVERS] [--timezone IANA_TZ] [--timeout 30m]'
+                    'Usage: alma cron add <name> <at|every|cron> <schedule> [--mode main|isolated] [--disabled] [--prompt "..."] [--thread-id ID] [--bot SLUG] [--deliver-to CHAT_ID] [--model MODEL] [--reasoning-effort LEVEL] [--mcp SERVERS] [--timezone IANA_TZ] [--timeout 30m]'
                 );
                 console.error('Options:');
                 console.error('  --mode main|isolated   main = run inside an existing Alma thread; isolated = fresh hidden thread per run (default)');
@@ -10998,6 +10999,7 @@ Without --squad: the squad of the project this folder is in.`;
             let explicitBot = false;
             for (let i = 5; i < args.length; i++) {
                 if (args[i] === '--mode' && args[i + 1]) body.executionMode = args[++i];
+                else if (args[i] === '--disabled') body.enabled = false;
                 else if (args[i] === '--prompt' && args[i + 1]) body.payload.agentTurn = args[++i];
                 else if (args[i] === '--event' && args[i + 1]) body.payload.systemEvent = args[++i];
                 else if (args[i] === '--thread-id' && args[i + 1]) body.payload.threadId = args[++i];

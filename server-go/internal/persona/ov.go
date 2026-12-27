@@ -928,8 +928,7 @@ func ResolveOVClientForValues(ctx context.Context, baseURL, account, user, apiKe
 	return resolveOVClientForValues(ctx, ovSettingsValues{baseURL: b, account: account, user: user, apiKey: apiKey, personaTimeout: defaultOVPersonaTimeout})
 }
 
-// NewArchiveStoreForDB binds client, paths, cache dir, and cfgHash to one settings snapshot so a
-// mid-request settings change cannot publish client A bytes under config B's cache identity.
+// NewArchiveStoreForDB binds client and cache identity to one settings snapshot.
 func NewArchiveStoreForDB(ctx context.Context, db *sql.DB, dataDir, home string) (*ArchiveStore, error) {
 	cfg := ovSettingsFromDB(db)
 	if strings.TrimSpace(dataDir) == "" {

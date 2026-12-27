@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Render systemd user units for a fork stage and (optionally) a dedicated Chrome CDP unit.
 set -euo pipefail
 
 PREFIX="$HOME/.local/opt/alma-fork"
@@ -45,6 +44,7 @@ Type=simple
 WorkingDirectory=%h
 ExecStart=$PREFIX/go/alma-server serve --port $PORT --data-dir $DATA_DIR
 Environment=ALMA_PORT=$PORT
+Environment=ALMA_STRICT_PORT=1
 Environment=ALMA_DATA_DIR=$DATA_DIR
 Environment=ALMA_NODE_BIN=$PREFIX/runtime/node
 Environment=ALMA_NODE_SERVER=$PREFIX/lib/server.mjs

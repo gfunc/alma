@@ -8,6 +8,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
 // subscriber is one /ws/bun/<id> socket: an unbounded queue, as ws.send
@@ -52,6 +53,10 @@ func (s *Sandbox) Owns(id string) bool {
 // exit, or a finished one's exit. The socket stays open until the client
 // closes it; what it sends is ignored.
 func (s *Sandbox) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
+	if !sandbox.LocalPeerAllowed(r) {
+		http.Error(w, sandbox.LocalAPIForbiddenMessage, http.StatusForbidden)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 		CompressionMode:    websocket.CompressionDisabled,

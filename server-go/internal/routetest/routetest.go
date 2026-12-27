@@ -3,7 +3,10 @@
 package routetest
 
 import (
+	"context"
 	"database/sql"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -36,6 +39,8 @@ func DB(t *testing.T, schema string) *sql.DB {
 func Do(t *testing.T, reg *router.Registry, method, target, body string) (*httptest.ResponseRecorder, error) {
 	t.Helper()
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 23001}))
+	req.RemoteAddr = "192.0.2.1:1234"
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import type { NextFunction, Request, Response } from 'express';
 
 export const TERMINAL_SANDBOX_ERROR = 'terminal endpoints are unavailable inside the sandbox';
+export const LOCAL_API_SANDBOX_ERROR = 'endpoint is unavailable inside the sandbox';
 
 export interface PeerSocketInfo {
     remoteAddress?: string | undefined;
@@ -258,4 +259,47 @@ export function allowTerminalUpgradeRequest(req: { url?: string | undefined; soc
     }
     if (!pathname.startsWith('/ws/terminal/')) return true;
     return isTerminalSocketAllowed(req.socket);
+}
+
+const PROTECTED_LOCAL_API_PREFIXES = ['/api/bun', '/api/settings', '/api/providers'];
+
+export function isProtectedLocalApiPath(method: string, pathname: string): boolean {
+    void method;
+    if (pathname === '/api/models') return true;
+    for (const p of PROTECTED_LOCAL_API_PREFIXES) {
+        if (pathname === p || pathname.startsWith(p + '/')) return true;
+    }
+    return false;
+}
+
+export function localApiPeerGuard(req: Request, res: Response, next: NextFunction): void {
+    let pathname = '';
+    try {
+        pathname = new URL(req.originalUrl || req.url || '/', 'http://localhost').pathname;
+    } catch {
+        res.status(403).json({ error: LOCAL_API_SANDBOX_ERROR });
+        return;
+    }
+    if (!isProtectedLocalApiPath(req.method || 'GET', pathname)) {
+        next();
+        return;
+    }
+    if (!isTerminalSocketAllowed(req.socket)) {
+        res.status(403).json({ error: LOCAL_API_SANDBOX_ERROR });
+        return;
+    }
+    next();
+}
+
+export function allowLocalAPIUpgradeRequest(req: { url?: string | undefined; socket: PeerSocketInfo }): boolean {
+    let pathname: string;
+    try {
+        pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+        return false;
+    }
+    if (pathname === '/ws/settings' || pathname === '/ws/providers' || pathname.startsWith('/ws/bun/')) {
+        return isTerminalSocketAllowed(req.socket);
+    }
+    return true;
 }

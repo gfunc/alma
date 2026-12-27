@@ -33,6 +33,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/modelcaps"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/visionmem"
 	"github.com/yetone/alma/server-go/internal/wshub"
 )
@@ -100,19 +101,19 @@ func (s *Service) Register(r *router.Registry) {
 	s.fetch = &netFetcher{DB: s.DB, ResolveSystemProxy: s.ResolveSystemProxy}
 	s.enabled = r.Enabled(Group)
 
-	r.Handle(http.MethodGet, "/api/providers", Group, false, s.List)
-	r.Handle(http.MethodPost, "/api/providers", Group, true, s.Create)
-	r.Handle(http.MethodPut, "/api/providers/:id", Group, true, s.Update)
-	r.Handle(http.MethodDelete, "/api/providers/:id", Group, false, s.Delete)
-	r.Handle(http.MethodGet, "/api/models", Group, false, s.Models)
-	r.Handle(http.MethodGet, "/api/providers/:id/models", Group, false, s.ProviderModels)
-	r.Handle(http.MethodPost, "/api/providers/:id/models/fetch", Group, false, s.FetchModels)
-	r.Handle(http.MethodPut, "/api/providers/:id/models", Group, true, s.PutModels)
-	r.Handle(http.MethodPost, "/api/providers/:id/test", Group, true, s.Test) // B43
-	r.Handle(http.MethodGet, "/api/providers/:id/gateway-quotas", Group, false, s.GatewayQuotas)
-	r.Handle(http.MethodPost, "/api/providers/:id/gateway-quotas/refresh", Group, false, s.GatewayQuotas)
+	r.Handle(http.MethodGet, "/api/providers", Group, false, sandbox.RequireLocalPeer(s.List))
+	r.Handle(http.MethodPost, "/api/providers", Group, true, sandbox.RequireLocalPeer(s.Create))
+	r.Handle(http.MethodPut, "/api/providers/:id", Group, true, sandbox.RequireLocalPeer(s.Update))
+	r.Handle(http.MethodDelete, "/api/providers/:id", Group, false, sandbox.RequireLocalPeer(s.Delete))
+	r.Handle(http.MethodGet, "/api/models", Group, false, sandbox.RequireLocalPeer(s.Models))
+	r.Handle(http.MethodGet, "/api/providers/:id/models", Group, false, sandbox.RequireLocalPeer(s.ProviderModels))
+	r.Handle(http.MethodPost, "/api/providers/:id/models/fetch", Group, false, sandbox.RequireLocalPeer(s.FetchModels))
+	r.Handle(http.MethodPut, "/api/providers/:id/models", Group, true, sandbox.RequireLocalPeer(s.PutModels))
+	r.Handle(http.MethodPost, "/api/providers/:id/test", Group, true, sandbox.RequireLocalPeer(s.Test)) // B43
+	r.Handle(http.MethodGet, "/api/providers/:id/gateway-quotas", Group, false, sandbox.RequireLocalPeer(s.GatewayQuotas))
+	r.Handle(http.MethodPost, "/api/providers/:id/gateway-quotas/refresh", Group, false, sandbox.RequireLocalPeer(s.GatewayQuotas))
 	s.registerPluginRoutes(r)
-	r.HandleWS("/ws/providers", Group, s.Channel)
+	r.HandleWS("/ws/providers", Group, sandbox.RequireLocalPeerHTTP(s.Channel))
 }
 
 // Run keeps the /ws/providers upstream to Node (Node's own broadcasts,

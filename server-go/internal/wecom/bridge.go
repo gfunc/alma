@@ -67,9 +67,6 @@ func (m *msg) chat() string {
 	return m.userID
 }
 
-// mentionEvidence checks optional explicit mention fields if a gateway or
-// future callback supplies them. SDK 1.0.6's BaseMessage defines no mention
-// field, so absence is normal and handled by mentionOnly's upstream rule.
 func mentionEvidence(body map[string]any) (present, mentioned bool) {
 	aibotid := str(body["aibotid"])
 	for _, k := range []string{"bot_mentioned", "mentioned", "is_mentioned"} {
@@ -883,8 +880,6 @@ func (l *link) inboxLoop() {
 
 func (l *link) logf(format string, args ...any) { l.s.logf(format, args...) }
 
-// str is v as a string ("" for anything else: jsonx.ToString would say
-// "null").
 func str(v any) string {
 	s, _ := v.(string)
 	return s
@@ -900,20 +895,6 @@ func (l *link) session() *session {
 	return c
 }
 
-// admit says whether the sender and the chat are welcome. WeCom delivers
-// a group message to the bot only when it mentions it, and takes the
-// mention out of the text; so under mentionOnly a group's text and mixed
-// messages are the mentions, and the rest is turned away. Under the
-// sender allowlist, allowedUserIds are checked for senders in both private and group chats.
-// mentionOnly gateway-mode assumption: WeCom AI Bot's documented long-link
-// delivery pushes a group message to the bot when the bot is @-mentioned (and
-// strips the @ token); plugin monitor.ts and SDK index.d.ts carry no mention
-// field. Under that mode non-quote text/mixed are mention deliveries. If a
-// callback DOES carry explicit mention metadata (bot_mentioned/mentioned/
-// is_mentioned or mentions/at_list) we require the bot to be mentioned. A
-// quote-only group frame with empty own text and no explicit mention proof is
-// ambiguous (its body came from quote context, which does not prove an @), so
-// mentionOnly conservatively drops it.
 func (l *link) admit(m *msg) bool {
 	set := l.settings()
 	if set.AllowlistOnly {

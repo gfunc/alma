@@ -1,11 +1,41 @@
 package sandbox
 
-import "net/http"
+import (
+	"net/http"
 
-const TerminalForbiddenMessage = "terminal endpoints are unavailable inside the sandbox"
+	"github.com/yetone/alma/server-go/internal/httpx"
+	"github.com/yetone/alma/server-go/internal/router"
+)
 
-// TerminalPeerAllowed reports whether a terminal HTTP or WebSocket request comes from
-// a process in this server's PID namespace, or a remote non-loopback peer not in local /proc.
-func TerminalPeerAllowed(r *http.Request) bool {
+const (
+	TerminalForbiddenMessage = "terminal endpoints are unavailable inside the sandbox"
+	LocalAPIForbiddenMessage = "endpoint is unavailable inside the sandbox"
+)
+
+func LocalPeerAllowed(r *http.Request) bool {
 	return terminalPeerAllowed(r)
+}
+
+func TerminalPeerAllowed(r *http.Request) bool {
+	return LocalPeerAllowed(r)
+}
+
+func RequireLocalPeer(h router.Handler) router.Handler {
+	return func(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+		if !LocalPeerAllowed(r) {
+			httpx.JSON(w, r, http.StatusForbidden, map[string]any{"error": LocalAPIForbiddenMessage})
+			return nil
+		}
+		return h(w, r, body, over)
+	}
+}
+
+func RequireLocalPeerHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !LocalPeerAllowed(r) {
+			httpx.JSON(w, r, http.StatusForbidden, map[string]any{"error": LocalAPIForbiddenMessage})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

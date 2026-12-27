@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Build a self-contained alma-server fork stage from an official base package layout.
-# Overlays freshly built Go binary, JS bundles, web UI and skills without rebuilding
-# prebuilt native modules (which belong to the base runtime/node ABI).
 set -euo pipefail
 
 REPO=""

@@ -640,9 +640,7 @@ func (c *session) handle(f *frame) (w why, over bool) {
 				c.authed = true
 				c.mu.Unlock()
 			}
-			if !c.ack(f) {
-				// Late subscribe ack after pending request settled: drop it.
-			}
+			c.ack(f)
 			return why{}, false
 		}
 		if c.ack(f) {

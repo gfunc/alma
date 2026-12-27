@@ -163,8 +163,7 @@ func mediaKind(name string, size int64) string {
 	return "file"
 }
 
-// decodeKey is the message's aeskey: Base64, padded or not (a real gateway
-// once sent it without), and 32 bytes.
+// decodeKey decodes the message aeskey (padded or raw base64).
 func decodeKey(aesKey string) ([]byte, error) {
 	key, err := base64.StdEncoding.DecodeString(aesKey)
 	if err != nil {
@@ -240,9 +239,7 @@ func openUploadFile(path string) (*os.File, int64, string, error) {
 	return f, size, mediaKind(path, size), nil
 }
 
-// uploadOpen runs chunked upload on an open file and finishes it,
-// and returns its media id. One chunk is on the wire at a time: the
-// gateway answers a crowd of them with system errors.
+// uploadOpen uploads chunks sequentially and returns the media id; the gateway rejects parallel chunk frames.
 func (l *link) uploadOpen(ctx context.Context, c *session, f *os.File, path string, size int64, kind string) (string, error) {
 	chunks, ok := chunkPlan(size)
 	if !ok || size > maxUploadBytes {

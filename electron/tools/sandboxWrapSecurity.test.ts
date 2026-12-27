@@ -321,3 +321,37 @@ describe.runIf(isLinux)('sandbox security regressions (real bwrap)', () => {
         expect(fs.existsSync(missingDataDir)).toBe(false);
     });
 });
+
+describe('herdr-core writable protection and SQLite sidecar masks', () => {
+    it('never binds herdr-core config dir writable and masks chat_threads.db-wal/-shm', () => {
+        const home = fs.mkdtempSync('/tmp/u6-wrap-herdr-');
+        const prevHome = process.env.HOME;
+        try {
+            process.env.HOME = home;
+            const herdrDir = path.join(home, '.config', 'herdr-core');
+            mkdirp(herdrDir);
+            fs.writeFileSync(path.join(herdrDir, 'config.toml'), 'x');
+            const dataDir = path.join(home, '.local', 'share', 'alma');
+            mkdirp(dataDir);
+            for (const f of ['chat_threads.db', 'chat_threads.db-wal', 'chat_threads.db-shm']) fs.writeFileSync(path.join(dataDir, f), 'x');
+            const cfg = defaultSandboxConfig('bwrap', home);
+            const res = wrapShellWithSandbox(cfg, {
+                shell: '/bin/bash',
+                shellArgs: ['-c', 'true'],
+                cwd: herdrDir,
+                extraRW: [herdrDir],
+                env: { HOME: home, PATH: '/usr/bin:/bin' },
+            });
+            expect(res.sandboxed).toBe(true);
+            for (let i = 0; i + 1 < res.args.length; i++) {
+                if (res.args[i] === '--bind') expect(res.args[i + 1]).not.toBe(herdrDir);
+            }
+            expect(res.args).toContain(path.join(dataDir, 'chat_threads.db-wal'));
+            expect(res.args).toContain(path.join(dataDir, 'chat_threads.db-shm'));
+        } finally {
+            if (prevHome === undefined) delete process.env.HOME;
+            else process.env.HOME = prevHome;
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+});

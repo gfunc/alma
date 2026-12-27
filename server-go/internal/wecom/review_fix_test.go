@@ -477,7 +477,6 @@ func TestSteerFollowUpDeliversBothAnswersAndDedupes(t *testing.T) {
 			r.th.Emit("generation_completed", map[string]any{"threadId": threadID, "assistantMessageId": "a-main-sf", "source": Platform})
 			r.th.Emit("generation_stopped", map[string]any{"threadId": threadID})
 
-			// Causal barrier: a new message on the chat starts a fresh turn on the same thread and completes.
 			if mode == "single" {
 				r.g.Push(t, dm(testOwner, "sf-m3", "next fresh question"))
 			} else {
@@ -558,7 +557,6 @@ func TestLateCompletedFromOldTurnDoesNotStealNewTurnRecord(t *testing.T) {
 
 	r.th.Emit("generation_completed", map[string]any{"threadId": threadID, "assistantMessageId": "a-t1-done", "source": Platform})
 
-	// Causal barrier: a third message steers turn 2 only if turn 2 is still the active record.
 	r.g.Push(t, dm(testOwner, "t3", "steer turn two"))
 	st := r.steered(t)
 	if st["threadId"] != threadID {

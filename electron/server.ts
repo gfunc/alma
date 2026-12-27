@@ -76,7 +76,16 @@ import { app, BrowserWindow, powerMonitor } from './headless/electron-shim';
 import { registerToolCookieGoBridge, toolCookieJar } from './toolCookieJar';
 import { captureComposedViaRenderer, defaultCaptureFileName, type HeadlessCaptureOptions } from './services/windowCaptureService';
 import { ORIGIN_REFUSED, checkRequest, originGuard } from './origin-guard';
-import { allowTerminalUpgradeRequest, isTerminalSocketAllowed, rejectSandboxTerminalRequest, terminalPeerGuard, TERMINAL_SANDBOX_ERROR } from './sandboxPeer';
+import {
+    allowLocalAPIUpgradeRequest,
+    allowTerminalUpgradeRequest,
+    isTerminalSocketAllowed,
+    localApiPeerGuard,
+    rejectSandboxTerminalRequest,
+    terminalPeerGuard,
+    LOCAL_API_SANDBOX_ERROR,
+    TERMINAL_SANDBOX_ERROR,
+} from './sandboxPeer';
 import { forwardToUpdateNativeHost, hasUpdateNativeHost, isLoopbackAddress, registerUpdateNativeHost } from './update-native-host';
 import { captureViaNativeHost, registerCaptureNativeHost } from './window-capture-native-host';
 import { resolveUvPath, resolvePythonPath, hasSystemPython, ensurePython, ensureVenv, hasVenvDeps } from './tts-python';
@@ -6209,6 +6218,7 @@ export class APIServer {
             res.type('html').send(html);
         });
 
+        this.app.use(localApiPeerGuard);
         // Provider configuration routes
         this.app.get('/api/providers', this.getProviders.bind(this));
         this.app.post('/api/providers', this.createProvider.bind(this));
@@ -24490,6 +24500,10 @@ Write it in the same language as the user's message (or the agent's reply if the
             verifyClient: ({ req }, done) => {
                 if (!allowTerminalUpgradeRequest(req)) {
                     done(false, 403, TERMINAL_SANDBOX_ERROR);
+                    return;
+                }
+                if (!allowLocalAPIUpgradeRequest(req)) {
+                    done(false, 403, LOCAL_API_SANDBOX_ERROR);
                     return;
                 }
                 done(checkRequest(req).ok, 403, ORIGIN_REFUSED);

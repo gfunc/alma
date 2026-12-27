@@ -292,7 +292,12 @@ describe('defaultSandboxConfig', () => {
             path.join(qwenpawDir, 'agent.json'),
         ];
         for (const d of [path.join(home, '.local', 'share', 'alma'), path.join(home, '.config', 'alma')]) {
-            expectedMasks.push(path.join(d, 'tool-cookies.json'), path.join(d, 'chat_threads.db'));
+            expectedMasks.push(
+                path.join(d, 'tool-cookies.json'),
+                path.join(d, 'chat_threads.db'),
+                path.join(d, 'chat_threads.db-wal'),
+                path.join(d, 'chat_threads.db-shm')
+            );
         }
         expect(defaultSandboxConfig('bwrap', home)).toEqual({
             mode: 'bwrap',

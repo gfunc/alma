@@ -341,7 +341,7 @@ func main() {
 		port int
 		err  error
 	)
-	if o.daemon {
+	if o.daemon || isTruthyEnv(os.Getenv("ALMA_STRICT_PORT")) {
 		l, err = listenDaemon(o.port, 3*time.Second)
 		port = o.port
 	} else {

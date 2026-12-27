@@ -138,6 +138,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/remotehosts"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/rtkstats"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/schema"
 	"github.com/yetone/alma/server-go/internal/screenlive"
 	"github.com/yetone/alma/server-go/internal/secrets"
@@ -684,11 +685,11 @@ func New(cfg Config) *Server {
 	r := s.Registry
 	r.Handle(http.MethodGet, "/api/health", health.Group, false, s.Health.Get)
 	debugsrv.Register(r, func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) }) // PM-510
-	r.Handle(http.MethodGet, "/api/settings", settings.Group, false, s.Settings.Get)
-	r.Handle(http.MethodPut, "/api/settings", settings.Group, true, s.Settings.Put)
-	r.Handle(http.MethodPost, "/api/settings/reset", settings.Group, false, s.Settings.Reset)
+	r.Handle(http.MethodGet, "/api/settings", settings.Group, false, sandbox.RequireLocalPeer(s.Settings.Get))
+	r.Handle(http.MethodPut, "/api/settings", settings.Group, true, sandbox.RequireLocalPeer(s.Settings.Put))
+	r.Handle(http.MethodPost, "/api/settings/reset", settings.Group, false, sandbox.RequireLocalPeer(s.Settings.Reset))
 	r.Handle(http.MethodPost, "/api/remote-launch", settings.RemoteLaunchGroup, true, s.Settings.RemoteLaunch)
-	r.HandleWS("/ws/settings", settings.Group, s.SettingsW)
+	r.HandleWS("/ws/settings", settings.Group, sandbox.RequireLocalPeerHTTP(s.SettingsW))
 	s.SmallWS = smallws.Register(r, smallws.Config{Addr: s.Child.Addr, WaitReady: s.waitReady, Admit: s.admitWS, Idle: s.nodeIdle})
 
 	s.Threads = threads.New(func() string { return "ws://" + s.Child.Addr() + "/ws/threads" }, s.Secret, s.waitReady, s.admitWS,
@@ -4592,7 +4593,6 @@ func (s *Server) wecomTranscribe(ctx context.Context, audioPath string) (string,
 		if err := c.Err(); err != nil {
 			return "", err
 		}
-		// Child.Addr() is set before the child passes health checks; dial TCP inside budget.
 		for {
 			dctx, dcancel := context.WithTimeout(c, 200*time.Millisecond)
 			conn, derr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(dctx, "tcp", addr)

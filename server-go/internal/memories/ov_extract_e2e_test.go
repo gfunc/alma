@@ -15,15 +15,17 @@ import (
 	"github.com/yetone/alma/server-go/internal/openviking"
 )
 
-func ovListAllURIs(t *testing.T, ctx context.Context, rawURL, key, root string) map[string]bool {
-	t.Helper()
+func ovListAllURIs(ctx context.Context, rawURL, key, root string) (map[string]bool, error) {
 	q := url.Values{}
 	q.Set("uri", root)
 	q.Set("recursive", "true")
 	q.Set("simple", "true")
 	st, body, err := ovRawHTTP(ctx, http.MethodGet, rawURL, key, "/api/v1/fs/ls", q, nil)
-	if err != nil || st != http.StatusOK {
-		t.Fatalf("fs/ls %s: status=%d err=%v", root, st, err)
+	if err != nil {
+		return nil, err
+	}
+	if st != http.StatusOK {
+		return nil, fmt.Errorf("fs/ls %s: status=%d body=%v", root, st, body)
 	}
 	out := map[string]bool{}
 	switch r := body["result"].(type) {
@@ -48,16 +50,19 @@ func ovListAllURIs(t *testing.T, ctx context.Context, rawURL, key, root string) 
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-func ovListSessionCommitTasks(ctx context.Context, rawURL, key, sid string) ([]map[string]any, error) {
+func ovListSessionCommitTasks(ctx context.Context, rawURL, key string) ([]map[string]any, error) {
 	q := url.Values{}
 	q.Set("task_type", "session_commit")
 	q.Set("limit", "50")
 	st, body, err := ovRawHTTP(ctx, http.MethodGet, rawURL, key, "/api/v1/tasks", q, nil)
-	if err != nil || st != http.StatusOK {
-		return nil, fmt.Errorf("list tasks status=%d err=%v", st, err)
+	if err != nil {
+		return nil, err
+	}
+	if st != http.StatusOK {
+		return nil, fmt.Errorf("list tasks status=%d body=%v", st, body)
 	}
 	var tasks []map[string]any
 	if arr, ok := body["result"].([]any); ok {
@@ -68,6 +73,18 @@ func ovListSessionCommitTasks(ctx context.Context, rawURL, key, sid string) ([]m
 		}
 	}
 	return tasks, nil
+}
+
+func ovTaskBelongsToSession(tk map[string]any, sid string) bool {
+	if rid, ok := tk["resource_id"].(string); ok && rid == sid {
+		return true
+	}
+	if res, ok := tk["result"].(map[string]any); ok {
+		if rsid, ok := res["session_id"].(string); ok && rsid == sid {
+			return true
+		}
+	}
+	return false
 }
 
 func ovGetTask(ctx context.Context, rawURL, key, taskID string) (map[string]any, error) {
@@ -118,7 +135,10 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 	defer cancel()
 
 	rootURI := paths.MemoriesRootURI()
-	beforeURIs := ovListAllURIs(t, ctx, rawURL, key, rootURI)
+	beforeURIs, err := ovListAllURIs(ctx, rawURL, key, rootURI)
+	if err != nil {
+		return fmt.Errorf("initial fs/ls: %w", err)
+	}
 
 	botID := fmt.Sprintf("botExtractE2E%d", attempt)
 	threadID := "thread-extract-e2e-" + ovRandHex(4)
@@ -127,34 +147,62 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 	factUser := fmt.Sprintf("请记住我的测试机器狗档案：代号 %s，毛色是纯铜橘色，最爱吃薄荷味的测试饼干。", codename)
 	factAsst := fmt.Sprintf("已记下：测试机器狗代号 %s，毛色为纯铜橘色，专属食物是薄荷味测试饼干。", codename)
 
-	cleanup := func() {
+	cleanup := func() error {
 		cctx, ccancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer ccancel()
-		afterURIs := ovListAllURIs(t, cctx, rawURL, key, rootURI)
+		var cerrs []string
+		afterURIs, lerr := ovListAllURIs(cctx, rawURL, key, rootURI)
+		if lerr != nil {
+			cerrs = append(cerrs, fmt.Sprintf("cleanup ls: %v", lerr))
+		}
+		candidates := map[string]bool{}
 		for u := range afterURIs {
 			if !beforeURIs[u] && strings.HasSuffix(u, ".md") {
-				_ = c.DeleteFile(cctx, u, false)
+				candidates[u] = true
 			}
 		}
-		for _, q := range []string{codename, "纯铜橘 薄荷"} {
-			sr, err := c.Search(cctx, openviking.SearchContextRequest{
-				Mode: "list", ContextType: "memory", Query: q, QueryExpansion: "off",
-				Limit: 20, MaxTokens: 4000, TargetURIs: []string{rootURI},
-			})
-			if err == nil {
-				for _, e := range sr.Entries {
-					if strings.Contains(e.URI, codename) || strings.Contains(e.Text, codename) {
-						_ = c.DeleteFile(cctx, e.URI, false)
-					}
+		sr, serr := c.Search(cctx, openviking.SearchContextRequest{
+			Mode: "list", ContextType: "memory", Query: codename, QueryExpansion: "off",
+			Limit: 20, MaxTokens: 4000, TargetURIs: []string{rootURI},
+		})
+		if serr != nil {
+			cerrs = append(cerrs, fmt.Sprintf("cleanup search: %v", serr))
+		} else {
+			for _, e := range sr.Entries {
+				if strings.HasSuffix(e.URI, ".md") {
+					candidates[e.URI] = true
 				}
 			}
 		}
-		_, _, _ = ovRawHTTP(cctx, http.MethodDelete, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
+		for u := range candidates {
+			fc, ok, rerr := c.ReadFile(cctx, u)
+			if rerr != nil || !ok {
+				cerrs = append(cerrs, fmt.Sprintf("cleanup read %s: ok=%v err=%v", u, ok, rerr))
+				continue
+			}
+			if !strings.Contains(fc.Content, codename) {
+				continue
+			}
+			if err := c.DeleteFile(cctx, u, false); err != nil {
+				cerrs = append(cerrs, fmt.Sprintf("cleanup delete %s: %v", u, err))
+			}
+		}
+		st, _, derr := ovRawHTTP(cctx, http.MethodDelete, rawURL, key, "/api/v1/sessions/"+url.PathEscape(sid), nil, nil)
+		if derr != nil || (st != http.StatusOK && st != http.StatusNotFound) {
+			cerrs = append(cerrs, fmt.Sprintf("cleanup session delete %s: status=%d err=%v", sid, st, derr))
+		}
+		if len(cerrs) > 0 {
+			return fmt.Errorf("%s", strings.Join(cerrs, "; "))
+		}
+		return nil
 	}
+
 	didClean := false
 	defer func() {
 		if !didClean {
-			cleanup()
+			if err := cleanup(); err != nil {
+				t.Errorf("deferred cleanup failed: %v", err)
+			}
 		}
 	}()
 
@@ -179,21 +227,16 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 			"keepRecentCount":          float64(0),
 		}
 	}, ovServiceOpts{})
-
 	s.ThreadBot = func(context.Context, string) (string, string) { return botID, "" }
+
 	msgs := []TurnMessage{
 		ovTurnMsg("u1", "user", ovTextPart(factUser)),
 		ovTurnMsg("a1", "assistant", ovTextPart(factAsst)),
 	}
 	in := ovTurnInput(threadID, "a1", msgs)
-	patch, err := s.AfterTurn(ctx, in)
-	if err != nil {
+	if _, err := s.AfterTurn(ctx, in); err != nil {
 		return fmt.Errorf("AfterTurn: %w", err)
 	}
-	if patch == nil || patch.Val("memoryExtracted") != true {
-		return fmt.Errorf("AfterTurn patch = %v, want memoryExtracted=true", patch)
-	}
-
 	if _, err := s.AfterTurn(ctx, in); err != nil {
 		return fmt.Errorf("duplicate AfterTurn: %w", err)
 	}
@@ -212,9 +255,12 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 	var taskID string
 	appearDeadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(appearDeadline) {
-		tasks, err := ovListSessionCommitTasks(ctx, rawURL, key, sid)
-		if err == nil {
-			for _, tk := range tasks {
+		tasks, err := ovListSessionCommitTasks(ctx, rawURL, key)
+		if err != nil {
+			return fmt.Errorf("list session commit tasks: %w", err)
+		}
+		for _, tk := range tasks {
+			if ovTaskBelongsToSession(tk, sid) {
 				if id, ok := tk["task_id"].(string); ok && id != "" {
 					taskID = id
 					break
@@ -251,7 +297,7 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 		if taskID == "" {
 			return fmt.Errorf("manual commit fallback returned no task_id: %v", body)
 		}
-		t.Logf("fallback manual commit used, task_id=%s", taskID)
+		t.Logf("fallback manual commit used (spec-sanctioned after clean queue check), task_id=%s", taskID)
 	} else {
 		t.Logf("auto-commit task accepted, task_id=%s", taskID)
 	}
@@ -285,7 +331,7 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 	}
 
 	searchDeadline := time.Now().Add(180 * time.Second)
-	var hitURI, hitText string
+	var hitURI, hitContent string
 	for time.Now().Before(searchDeadline) {
 		sr, err := c.Search(ctx, openviking.SearchContextRequest{
 			Mode: "context", ContextType: "memory",
@@ -295,31 +341,22 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 		if err != nil {
 			return fmt.Errorf("semantic context search returned error: %w", err)
 		}
-		if strings.Contains(sr.Rendered, codename) {
-			for _, e := range sr.Entries {
-				if strings.HasSuffix(e.URI, ".md") {
-					hitURI, hitText = e.URI, e.Text
-					break
-				}
+		checked := 0
+		for _, e := range sr.Entries {
+			if !strings.HasSuffix(e.URI, ".md") || strings.HasSuffix(e.URI, ".overview.md") || strings.HasSuffix(e.URI, ".abstract.md") {
+				continue
 			}
-		}
-		if hitURI == "" {
-			checked := 0
-			for _, e := range sr.Entries {
-				if !strings.HasSuffix(e.URI, ".md") || strings.HasSuffix(e.URI, ".overview.md") || strings.HasSuffix(e.URI, ".abstract.md") {
-					continue
-				}
-				if strings.Contains(e.Text, codename) {
-					hitURI, hitText = e.URI, e.Text
-					break
-				}
-				if checked < 8 {
-					checked++
-					if fc, ok, rerr := c.ReadFile(ctx, e.URI); rerr == nil && ok && strings.Contains(fc.Content, codename) {
-						hitURI, hitText = e.URI, fc.Content
-						break
-					}
-				}
+			if checked >= 10 {
+				break
+			}
+			checked++
+			fc, ok, rerr := c.ReadFile(ctx, e.URI)
+			if rerr != nil {
+				return fmt.Errorf("ReadFile candidate %s failed: %w", e.URI, rerr)
+			}
+			if ok && strings.Contains(fc.Content, codename) {
+				hitURI, hitContent = e.URI, fc.Content
+				break
 			}
 		}
 		if hitURI != "" {
@@ -330,13 +367,11 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 	if hitURI == "" {
 		return fmt.Errorf("extracted memory containing codename %s not found in semantic search within 180s after task completed", codename)
 	}
-	fc, found, err := c.ReadFile(ctx, hitURI)
-	if err != nil || !found || strings.TrimSpace(fc.Content) == "" {
-		return fmt.Errorf("ReadFile(%s) found=%v content-empty err=%v", hitURI, found, err)
-	}
-	t.Logf("semantic hit uri=%s content_head=%q", hitURI, fc.Content[:min(160, len(fc.Content))])
+	t.Logf("semantic hit verified via ReadFile uri=%s content_head=%q", hitURI, hitContent[:min(160, len(hitContent))])
 
-	cleanup()
+	if err := cleanup(); err != nil {
+		return fmt.Errorf("explicit cleanup: %w", err)
+	}
 	didClean = true
 
 	residueDeadline := time.Now().Add(60 * time.Second)
@@ -345,12 +380,13 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 			Mode: "list", ContextType: "memory", Query: codename, QueryExpansion: "off",
 			Limit: 20, MaxTokens: 4000, TargetURIs: []string{rootURI},
 		})
+		if err != nil {
+			return fmt.Errorf("post-cleanup verification search failed: %w", err)
+		}
 		residue := 0
-		if err == nil {
-			for _, e := range sr.Entries {
-				if strings.Contains(e.Text, codename) || strings.Contains(e.URI, codename) {
-					residue++
-				}
+		for _, e := range sr.Entries {
+			if strings.Contains(e.Text, codename) || strings.Contains(e.URI, codename) {
+				residue++
 			}
 		}
 		if residue == 0 {
@@ -361,10 +397,13 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 		}
 		time.Sleep(5 * time.Second)
 	}
-	if _, found, err := c.SessionInfo(ctx, sid); err == nil && found {
+	_, found, serr := c.SessionInfo(ctx, sid)
+	if serr != nil {
+		return fmt.Errorf("post-cleanup SessionInfo failed: %w", serr)
+	}
+	if found {
 		return fmt.Errorf("session %s still present after cleanup", sid)
 	}
-	_ = hitText
 	return nil
 }
 

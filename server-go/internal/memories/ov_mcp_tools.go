@@ -2,7 +2,6 @@ package memories
 
 import "github.com/yetone/alma/server-go/internal/mcpclient"
 
-// OpenViking v0.5.10 exposes session_history with only search/read/overview actions.
 var ovReadOnlyToolAllowlist = map[string]bool{
 	"read":            true,
 	"find":            true,

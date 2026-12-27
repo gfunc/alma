@@ -123,7 +123,7 @@ func (s *Service) text(w http.ResponseWriter, r *http.Request, raw []byte, over 
 		platform = "weixin"
 	}
 	if platform != "" && !platforms[platform] {
-		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin or dingtalk")
+		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or wecom")
 		return nil
 	}
 	if platform == "" {
@@ -244,7 +244,7 @@ func (s *Service) platformSend(w http.ResponseWriter, r *http.Request, raw []byt
 		explicit = "weixin"
 	}
 	if explicit != "" && !platforms[explicit] {
-		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin or dingtalk")
+		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or wecom")
 		return nil
 	}
 	platform := explicit

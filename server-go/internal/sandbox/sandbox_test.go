@@ -658,7 +658,7 @@ func TestDefaultConfig(t *testing.T) {
 		filepath.Join(qwenpawDir, "credentials.yaml"), filepath.Join(qwenpawDir, "agent.json"),
 	)
 	for _, d := range []string{filepath.Join(home, ".local", "share", "alma"), filepath.Join(home, ".config", "alma")} {
-		wantMasks = append(wantMasks, filepath.Join(d, "tool-cookies.json"), filepath.Join(d, "chat_threads.db"))
+		wantMasks = append(wantMasks, filepath.Join(d, "tool-cookies.json"), filepath.Join(d, "chat_threads.db"), filepath.Join(d, "chat_threads.db-wal"), filepath.Join(d, "chat_threads.db-shm"))
 	}
 	cfg := DefaultConfig(ModeBwrap, home)
 	if cfg.BwrapPath != DefaultBwrapPath ||

@@ -1,6 +1,6 @@
 export const OPENVIKING_SERVER_NAME = 'openviking';
 
-/** The only OpenViking v0.5.10 MCP tools exposed to models (matches Go memories.OpenVikingReadOnlyToolFilter). */
+/** Read-only OpenViking MCP tools exposed to models; matches Go OpenVikingReadOnlyToolFilter. */
 export const OPENVIKING_READ_ONLY_TOOLS: readonly string[] = ['read', 'find', 'search', 'grep', 'list', 'tree', 'glob', 'download', 'session_history'];
 
 const ALLOWED: ReadonlySet<string> = new Set(OPENVIKING_READ_ONLY_TOOLS);

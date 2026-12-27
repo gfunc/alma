@@ -44,7 +44,7 @@ is_protected_phys() {
 		[ "$phys" = "$HOME_PHYS/.config" ] && return 0
 		[ "$phys" = "$HOME_PHYS/.local" ] && return 0
 		local sub
-		for sub in .ssh .gnupg .aws .openclaw .openviking .local/share/keyrings .qwenpaw.secret; do
+		for sub in .ssh .gnupg .aws .openclaw .openviking .local/share/keyrings .qwenpaw.secret .config/herdr-core; do
 			if [[ "$phys" == "$HOME_PHYS/$sub" || "$phys" == "$HOME_PHYS/$sub/"* ]]; then
 				return 0
 			fi
@@ -127,7 +127,7 @@ add_data_dir "$HOME_DIR/.local/share/alma"
 case "${XDG_CONFIG_HOME:-}" in /*) add_data_dir "$XDG_CONFIG_HOME/alma" ;; esac
 add_data_dir "$HOME_DIR/.config/alma"
 for d in "${data_dirs[@]}"; do
-	mask_files+=("$d/tool-cookies.json" "$d/chat_threads.db")
+	mask_files+=("$d/tool-cookies.json" "$d/chat_threads.db" "$d/chat_threads.db-wal" "$d/chat_threads.db-shm")
 done
 
 declare -A seen_mf=()

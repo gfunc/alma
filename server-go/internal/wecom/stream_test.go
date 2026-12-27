@@ -326,8 +326,6 @@ func TestGroupPolicies(t *testing.T) {
 			r.start(t)
 			r.g.Push(t, groupMsg(c.chatID, c.from, "g1", c.tp, "hey bot"))
 			if !c.wantTurn {
-				// Causal barrier: an allowed DM sent after the group frame
-				// only starts after the group frame was fully processed.
 				r.g.Push(t, dm(testOwner, "dm-barrier-g1", "control dm"))
 				d := r.gen(t)
 				parts := d["userMessage"].(map[string]any)["parts"].([]any)

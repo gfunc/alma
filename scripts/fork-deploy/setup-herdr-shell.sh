@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Configure herdr-core's global `shell` to run new shells through alma-sandbox-shell.
-# Never restarts herdr-core; writes a restore script and (when a prior file exists) a backup.
 set -euo pipefail
 
 WRAPPER=""
@@ -28,13 +26,19 @@ case "$WRAPPER" in /*) ;; *) echo "--wrapper must be an absolute path" >&2; exit
 
 mkdir -p "$(dirname "$CFG")" "$BACKUP_DIR" "$(dirname "$RESTORE")"
 
+STATE="$BACKUP_DIR/state.env"
 BAK="$BACKUP_DIR/config.toml.before"
-if [ -f "$CFG" ]; then
-  cp -p "$CFG" "$BAK"
-  HAD_FILE=1
-else
-  HAD_FILE=0
+if [ ! -f "$STATE" ]; then
+  if [ -f "$CFG" ]; then
+    cp -p "$CFG" "$BAK"
+    HAD_FILE=1
+  else
+    HAD_FILE=0
+  fi
+  printf 'HAD_FILE=%s\n' "$HAD_FILE" > "$STATE"
+  chmod 0600 "$STATE"
 fi
+. "$STATE"
 
 cat > "$RESTORE" <<EOF
 #!/usr/bin/env bash
@@ -44,7 +48,7 @@ BAK="$BAK"
 HAD_FILE=$HAD_FILE
 if [ "\$HAD_FILE" = 1 ] && [ -f "\$BAK" ]; then
   cp -p "\$BAK" "\$CFG"
-  echo "restored herdr config.toml from backup"
+  echo "restored herdr config.toml from original backup"
 else
   rm -f "\$CFG"
   echo "removed fork-added herdr config.toml (no prior config existed)"
@@ -57,16 +61,27 @@ chmod 0755 "$RESTORE"
 import sys, re, os
 cfg, wrapper = sys.argv[1], sys.argv[2]
 line = f'shell = ["{wrapper}", "/bin/bash", "--login"]'
-text = open(cfg).read() if os.path.exists(cfg) else ""
-if re.search(r'(?m)^shell\s*=', text):
-    text = re.sub(r'(?m)^shell\s*=.*$', line, text, count=1)
+raw = open(cfg).read() if os.path.exists(cfg) else ""
+lines = raw.split("\n")
+if lines and lines[-1] == "":
+    lines.pop()
+table_idx = next((i for i, ln in enumerate(lines) if re.match(r"^\s*\[", ln)), len(lines))
+root = lines[:table_idx]
+rest = lines[table_idx:]
+shell_re = re.compile(r"^\s*shell\s*=")
+matches = [i for i, ln in enumerate(root) if shell_re.match(ln)]
+if matches:
+    root[matches[0]] = line
+    for extra in reversed(matches[1:]):
+        root.pop(extra)
 else:
-    if text and not text.endswith('\n'):
-        text += '\n'
-    text += line + '\n'
+    while root and not root[-1].strip():
+        root.pop()
+    root.append(line)
+out = "\n".join(root + rest) + "\n"
 tmp = cfg + ".tmp"
 with open(tmp, "w") as f:
-    f.write(text)
+    f.write(out)
 os.chmod(tmp, 0o600)
 os.replace(tmp, cfg)
 print(open(cfg).read(), end="")

@@ -148,6 +148,15 @@ describe('U5 alma CLI wecom send and cron delivery flags', () => {
         expect(payload.deliverTo).toBe('A205820');
     });
 
+    it('cron add --disabled passes enabled:false in create body', async () => {
+        reqs.length = 0;
+        const r = await runAlma(home, base, ['cron', 'add', 'u6disabled', 'cron', '0 6 * * *', '--prompt', 'harvest later', '--disabled']);
+        expect(r.code, `stderr=${r.stderr}`).toBe(0);
+        const post = reqs.find(q => q.url === '/api/cron/jobs' && q.method === 'POST');
+        expect(post, `no POST /api/cron/jobs, got ${JSON.stringify(reqs)}`).toBeTruthy();
+        expect(post!.body.enabled).toBe(false);
+    });
+
     it('send and cron usage strings list wecom', async () => {
         const t = await runAlma(home, base, ['send', 'text', '--help']);
         expect(`${t.stdout}\n${t.stderr}`).toContain('wecom');

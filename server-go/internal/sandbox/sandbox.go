@@ -112,7 +112,7 @@ func DefaultConfig(mode Mode, home string) Config {
 		filepath.Join(qwenpawDir, "credentials.yaml"), filepath.Join(qwenpawDir, "agent.json"),
 	)
 	for _, d := range almaDataDirs(home) {
-		for _, name := range []string{"tool-cookies.json", "chat_threads.db"} {
+		for _, name := range []string{"tool-cookies.json", "chat_threads.db", "chat_threads.db-wal", "chat_threads.db-shm"} {
 			p := filepath.Join(d, name)
 			if withinDir(p, d) {
 				c.MaskFiles = append(c.MaskFiles, p)
@@ -311,7 +311,7 @@ func protectedWritable(phys, homePhys, biliPhys, launcherDir string) bool {
 		case homePhys, filepath.Join(homePhys, ".config"), filepath.Join(homePhys, ".local"):
 			return true
 		}
-		for _, sub := range []string{".ssh", ".gnupg", ".aws", ".openclaw", ".openviking", filepath.Join(".local", "share", "keyrings"), ".qwenpaw.secret"} {
+		for _, sub := range []string{".ssh", ".gnupg", ".aws", ".openclaw", ".openviking", filepath.Join(".local", "share", "keyrings"), ".qwenpaw.secret", filepath.Join(".config", "herdr-core")} {
 			if pathInTree(phys, filepath.Join(homePhys, sub)) {
 				return true
 			}

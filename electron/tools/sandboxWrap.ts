@@ -105,7 +105,16 @@ function protectedWritable(phys: string, homePhys: string, biliPhys: string, lau
     }
     if (homePhys) {
         if (phys === homePhys || phys === path.join(homePhys, '.config') || phys === path.join(homePhys, '.local')) return true;
-        for (const sub of ['.ssh', '.gnupg', '.aws', '.openclaw', '.openviking', path.join('.local', 'share', 'keyrings'), '.qwenpaw.secret']) {
+        for (const sub of [
+            '.ssh',
+            '.gnupg',
+            '.aws',
+            '.openclaw',
+            '.openviking',
+            path.join('.local', 'share', 'keyrings'),
+            '.qwenpaw.secret',
+            path.join('.config', 'herdr-core'),
+        ]) {
             if (pathInTree(phys, path.join(homePhys, sub))) return true;
         }
         if (pathInTree(phys, path.join(homePhys, '.qwenpaw')) && !pathInTree(phys, biliPhys)) return true;
@@ -179,7 +188,7 @@ export function defaultSandboxConfig(mode: SandboxMode, home: string): SandboxCo
         path.join(qwenpawDir, 'agent.json')
     );
     for (const d of almaDataDirs(home)) {
-        for (const name of ['tool-cookies.json', 'chat_threads.db']) {
+        for (const name of ['tool-cookies.json', 'chat_threads.db', 'chat_threads.db-wal', 'chat_threads.db-shm']) {
             const p = path.join(d, name);
             if (withinDir(p, d)) cfg.maskFiles.push(p);
         }
