@@ -86,7 +86,9 @@ func (s *Service) resolvePeopleScope(w http.ResponseWriter, r *http.Request, in 
 		ThreadID:   threadID,
 		BotID:      botIDRaw,
 		BotIDSet:   botSet,
-	}, turnauth.Verify, nil)
+	}, turnauth.Verify, func(tid string) (string, bool, bool) {
+		return s.threadBotForPlainChat(r.Context(), tid)
+	})
 	if !dec.OK {
 		httpx.JSON(w, r, dec.Status, map[string]any{"error": dec.Err})
 		return memscope.Scope{}, "", false
@@ -106,6 +108,32 @@ func (s *Service) resolvePeopleScope(w http.ResponseWriter, r *http.Request, in 
 		return scope, "", false
 	}
 	return scope, dir, true
+}
+
+func (s *Service) threadBotForPlainChat(ctx context.Context, threadID string) (string, bool, bool) {
+	if threadID == "" {
+		return "", false, false
+	}
+	botID, hasFn := persona.ThreadBotFor(ctx, threadID)
+	if !hasFn {
+		return "", false, false
+	}
+	db := s.dbForOV()
+	if db == nil {
+		return "", false, false
+	}
+	var one int
+	roomErr := db.QueryRowContext(ctx, `SELECT 1 FROM bot_rooms WHERE thread_id = ? LIMIT 1`, threadID).Scan(&one)
+	if roomErr == nil {
+		return "", true, false
+	}
+	if !errors.Is(roomErr, sql.ErrNoRows) {
+		return "", false, false
+	}
+	if err := db.QueryRowContext(ctx, `SELECT 1 FROM chat_threads WHERE id = ? LIMIT 1`, threadID).Scan(&one); err != nil {
+		return "", false, false
+	}
+	return botID, false, true
 }
 
 func (s *Service) dirForScope(scope memscope.Scope) (string, error) {

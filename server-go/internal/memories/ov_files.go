@@ -24,6 +24,13 @@ func (s *Service) registerOVArchive(r *router.Registry) {
 	if s.DB != nil {
 		persona.SetDBFunc(s.DB)
 	}
+	persona.SetThreadBotFunc(func(ctx context.Context, tid string) string {
+		if s.ThreadBot == nil {
+			return ""
+		}
+		b, _ := s.ThreadBot(ctx, tid)
+		return b
+	})
 	r.Handle(http.MethodGet, "/api/memories/ov-user", Group, false, s.ovUserGet)
 	r.Handle(http.MethodPut, "/api/memories/ov-user", Group, true, s.ovUserPut)
 	r.Handle(http.MethodPost, "/api/memories/ov-user/append", Group, true, s.ovUserAppend)
