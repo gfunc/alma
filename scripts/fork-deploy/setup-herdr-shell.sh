@@ -4,7 +4,7 @@ set -euo pipefail
 WRAPPER=""
 CFG="$HOME/.config/herdr-core/config.toml"
 BACKUP_DIR="$HOME/.local/state/alma-fork/herdr-shell-backup"
-RESTORE="$HOME/.local/opt/alma-fork/bin/restore-herdr-shell.sh"
+RESTORE="$HOME/.local/bin/restore-herdr-shell.sh"
 
 usage() {
   echo "usage: $0 --wrapper <abs path to alma-sandbox-shell> [--config <path>] [--backup-dir <dir>] [--restore-script <path>]" >&2
