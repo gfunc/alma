@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
@@ -78,6 +79,80 @@ func (d *RoutesDeps) readTurnAuth(r *http.Request, body map[string]any) (isToolC
 	}
 	isToolCall = toolCall != "" || tok != ""
 	return isToolCall, id
+}
+
+func normalizeArchiveBotID(b *BotProfile) string {
+	if b == nil || b.IsDefault {
+		return ""
+	}
+	s := strings.TrimSpace(b.ID)
+	if s == "alma" {
+		return ""
+	}
+	return s
+}
+
+func normalizeTokenBotID(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "alma" {
+		return ""
+	}
+	return s
+}
+
+// guardBotArchive authenticates turn tokens before scope or user-only checks on bot archive routes.
+func (d *RoutesDeps) guardBotArchive(r *http.Request, body map[string]any, bot *BotProfile, write, userOnly bool) error {
+	tok := r.Header.Get("X-Alma-Turn-Token")
+	if tok == "" && body != nil {
+		if s, ok := body["turnToken"].(string); ok {
+			tok = s
+		}
+	}
+	if tok != "" && (d.Orchestrator == nil || d.Orchestrator.Tokens == nil) {
+		return berr(401, "Missing or invalid turn token for bot tool call")
+	}
+	isTool, id := d.readTurnAuth(r, body)
+	if tok != "" && id == nil {
+		return berr(401, "Missing or invalid turn token for bot tool call")
+	}
+	if write && userOnly {
+		if err := d.requireUserAction(r, body); err != nil {
+			return err
+		}
+	}
+	if !isTool {
+		return nil
+	}
+	callerBot := ""
+	if id != nil {
+		callerBot = id.BotID
+	} else if d.plainChatCall(r, body) {
+		callerBot = DefaultBotID
+	} else {
+		return berr(401, "Missing or invalid turn token for bot tool call")
+	}
+	if normalizeTokenBotID(callerBot) != normalizeArchiveBotID(bot) {
+		if write {
+			return berr(403, "A bot may only update its own memory")
+		}
+		return berr(403, "A bot may only read its own user and memory")
+	}
+	return nil
+}
+
+func (d *RoutesDeps) filterBotDetailForCaller(r *http.Request, payload map[string]any, bot *BotProfile) error {
+	isTool, _ := d.readTurnAuth(r, nil)
+	if !isTool {
+		return nil
+	}
+	callerBot, err := d.resolveCallerBotID(r, nil)
+	if err != nil {
+		return err
+	}
+	if normalizeTokenBotID(callerBot) != normalizeArchiveBotID(bot) {
+		delete(payload, "user")
+	}
+	return nil
 }
 
 func (d *RoutesDeps) requireUserAction(r *http.Request, body map[string]any) error {
@@ -308,7 +383,11 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		if bot == nil {
 			return writeErr(w, r, berr(404, "Bot not found"))
 		}
-		httpx.JSON(w, r, http.StatusOK, botDetailPayload(bots, r.Context(), bot))
+		payload := botDetailPayload(bots, r.Context(), bot)
+		if err := deps.filterBotDetailForCaller(r, payload, bot); err != nil {
+			return writeErr(w, r, err)
+		}
+		httpx.JSON(w, r, http.StatusOK, payload)
 		return nil
 	})
 
@@ -389,13 +468,7 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		return nil
 	})
 
-	// A bot's own USER.md: who it talks with, when that isn't the owner.
-	// Saved blank, it reads the shared one again.
-	reg.Handle("PUT", "/api/bots/:id/user", Group, true, func(w http.ResponseWriter, r *http.Request, body []byte, _ bool) error {
-		m := parseMap(body)
-		if err := deps.requireUserAction(r, m); err != nil {
-			return writeErr(w, r, err)
-		}
+	reg.Handle("GET", "/api/bots/:id/user", Group, false, func(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 		bot, err := bots.GetBot(r.Context(), router.Param(r, "id"))
 		if err != nil {
 			return writeErr(w, r, err)
@@ -403,9 +476,69 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		if bot == nil {
 			return writeErr(w, r, berr(404, "Bot not found"))
 		}
+		if err := deps.guardBotArchive(r, nil, bot, false, false); err != nil {
+			return writeErr(w, r, err)
+		}
+		if botOVActive(bots) {
+			content, found, rerr := readBotUserContent(r.Context(), bots, bot)
+			if rerr != nil {
+				return writeBotOVError(w, r, rerr)
+			}
+			if !found {
+				content = ""
+			}
+			httpx.JSON(w, r, http.StatusOK, map[string]any{"botId": bot.ID, "content": content})
+			return nil
+		}
+		httpx.JSON(w, r, http.StatusOK, map[string]any{"botId": bot.ID, "content": bots.ReadUser(bot)})
+		return nil
+	})
+
+	// A bot's own USER.md: who it talks with, when that isn't the owner.
+	// Saved blank, it reads the shared one again.
+	reg.Handle("PUT", "/api/bots/:id/user", Group, true, func(w http.ResponseWriter, r *http.Request, body []byte, _ bool) error {
+		m := parseMap(body)
+		bot, err := bots.GetBot(r.Context(), router.Param(r, "id"))
+		if err != nil {
+			return writeErr(w, r, err)
+		}
+		if bot == nil {
+			if tokErr := deps.guardBotArchive(r, m, nil, true, true); tokErr != nil {
+				return writeErr(w, r, tokErr)
+			}
+			return writeErr(w, r, berr(404, "Bot not found"))
+		}
+		if err := deps.guardBotArchive(r, m, bot, true, true); err != nil {
+			return writeErr(w, r, err)
+		}
 		content, ok := m["content"].(string)
 		if !ok {
 			return writeErr(w, r, berr(400, "content is required"))
+		}
+		if botOVActive(bots) {
+			if bot.IsDefault || bot.ID == DefaultBotID {
+				return writeErr(w, r, berr(400, "This bot reads the shared USER.md"))
+			}
+			scope := botArchiveScope(bot)
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			st, err := botArchiveStore(ctx, bots)
+			if err != nil {
+				return writeBotOVError(w, r, err)
+			}
+			outContent := ""
+			if strings.TrimSpace(content) != "" {
+				res, werr := st.Write(ctx, scope, "USER.md", content, nil)
+				if werr != nil {
+					return writeBotOVError(w, r, werr)
+				}
+				outContent = res.Content
+			} else if derr := st.Delete(ctx, scope, "USER.md"); derr != nil {
+				return writeBotOVError(w, r, derr)
+			}
+			bots.emitChange()
+			httpx.JSON(w, r, http.StatusOK, map[string]any{"botId": bot.ID, "content": outContent})
+			return nil
 		}
 		if err := bots.WriteUser(bot, content); err != nil {
 			return writeErr(w, r, err)
@@ -984,7 +1117,14 @@ func botDetailPayload(reg *Registry, ctx context.Context, bot *BotProfile) map[s
 	_ = json.Unmarshal(b, &out)
 	out["soul"] = reg.ReadSoul(bot)
 	if !bot.IsDefault {
-		out["user"] = reg.ReadUser(bot) // absent: nothing to edit
+		content, found, uerr := readBotUserContent(ctx, reg, bot)
+		if uerr != nil || !found {
+			content = ""
+		}
+		out["user"] = content
+		if botOVActive(reg) {
+			out["userSynced"] = uerr == nil && found
+		}
 	}
 	out["groups"] = groups
 	return out

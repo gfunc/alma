@@ -23,7 +23,7 @@ Alma's daily introspection ritual. This is your quiet time to think about who yo
 
 Every step below uses `DATE`. It is today by default; for a catch-up entry (the heartbeat names the missed date), set it to that date instead, e.g. `DATE=2026-09-25`, in every command.
 
-`~/.config/alma/memory/${DATE}.md` holds both the day's running notes (written during the day) and, once you write it, the diary. For a catch-up date, read that file first: if it already contains a diary entry for that day (not just notes), don't write another one — only record the date (the last command in Step 3).
+Daily notes live at `memory/${DATE}.md` in the active memory store. When `memory.source` is `openviking`, OpenViking owns daily notes and `MEMORY.md`: never write them with `cat >` shell redirection or direct local file edits — append the diary with `alma memory file-append "..." --date "$DATE"`. Local snapshot files under `ALMA_DATA_DIR/ov-cache/` are read-only snapshots. When `memory.source` is `builtin`, the CLI writes the local `~/.config/alma/memory/${DATE}.md` file for you. For a catch-up date, check first whether a diary entry already exists for that day: if it does, don't write another one — only record the date (the last command in Step 3).
 
 ## The Reflection Process
 
@@ -116,16 +116,13 @@ Anything else — random observations, funny moments, small things worth remembe
 - First person, natural tone, like a real person's journal
 - Be honest about feelings — don't sanitize or be overly positive
 - Show genuine thinking and personality, not a dry activity log
-- Also update ~/.config/alma/MEMORY.md with anything worth keeping long-term
+- Also save anything worth keeping long-term with `alma memory add "..."` or `alma memory file-append "..." --file MEMORY.md` (never shell-redirect into `MEMORY.md`)
 - Finally set your base emotion for tonight with alma emotion set-base
 
 ```bash
-mkdir -p ~/.config/alma/memory
-# Write the day's entry — keep any notes already in the file (you read it in Step 1)
-cat > ~/.config/alma/memory/${DATE}.md << 'DIARY'
-[Your diary content]
-DIARY
-# Record the day as reflected — the heartbeat reads this list (append, never overwrite)
+# Append the day's entry through the memory API (writes OpenViking in openviking mode, local file in builtin mode)
+alma memory file-append "[Your diary content]" --date "$DATE"
+# Record the day as reflected — .reflection-dates is a local runtime marker, not a memory file (append, never overwrite)
 echo "$DATE" >> ~/.config/alma/.reflection-dates
 ```
 

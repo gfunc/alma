@@ -14,7 +14,9 @@
 package people
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"io/fs"
@@ -29,6 +31,8 @@ import (
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
@@ -44,6 +48,7 @@ type Service struct {
 	// Fetch is a bare fetch(url) GET: the body of a 2xx answer, ok=false
 	// for anything else (nil: no avatar is fetched).
 	Fetch func(ctx context.Context, url string) ([]byte, bool)
+	DB    func() *sql.DB
 }
 
 // DefaultDir is Node's getPeopleDir().
@@ -64,10 +69,11 @@ func Register(r *router.Registry, team TeamReadFunc, fetch func(ctx context.Cont
 func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodGet, "/api/people", Group, false, s.list)
 	r.Handle(http.MethodPost, "/api/people/from-team", Group, true, s.fromTeam)
+	r.Handle(http.MethodPost, "/api/people/:name/append", Group, true, s.appendRoute)
 	r.Handle(http.MethodGet, "/api/people/:name", Group, false, s.get)
 	r.Handle(http.MethodPut, "/api/people/:name", Group, true, s.put)
 	r.Handle(http.MethodDelete, "/api/people/:name/avatar", Group, false, s.deleteAvatar)
-	r.Handle(http.MethodDelete, "/api/people/:name", Group, false, s.delete)
+	r.Handle(http.MethodDelete, "/api/people/:name", Group, true, s.delete)
 	r.Handle(http.MethodGet, "/api/people/:name/avatar", Group, false, s.getAvatar)
 	r.Handle(http.MethodPost, "/api/people/:name/avatar", Group, true, s.uploadAvatar)
 }
@@ -179,6 +185,93 @@ func BuildFrontmatter(fm *jsonx.Object) (string, bool) {
 	return strings.Join(append(lines, "---"), "\n") + "\n", true
 }
 
+// mergeFrontmatterFields updates only named top-level key: value lines so YAML lists, comments, and body bytes survive.
+func mergeFrontmatterFields(raw string, updates map[string]string) string {
+	if len(updates) == 0 {
+		return raw
+	}
+	lines := strings.SplitAfter(raw, "\n")
+	lineEnding := func(s string) string {
+		if strings.HasSuffix(s, "\r\n") {
+			return "\r\n"
+		}
+		return "\n"
+	}
+	nl := "\n"
+	trimEol := func(s string) string { return strings.TrimRight(s, "\r\n") }
+	formatLine := func(k, v, ending string) string { return k + ": " + jsonx.MarshalString(v) + ending }
+
+	remaining := make(map[string]string, len(updates))
+	for k, v := range updates {
+		remaining[k] = v
+	}
+	applyLine := func(l string) string {
+		end := lineEnding(l)
+		trimmed := trimEol(l)
+		if trimmed == "" || strings.HasPrefix(trimmed, " ") || strings.HasPrefix(trimmed, "\t") || strings.HasPrefix(trimmed, "#") {
+			return l
+		}
+		idx := strings.Index(trimmed, ":")
+		if idx <= 0 {
+			return l
+		}
+		key := trimmed[:idx]
+		if strings.TrimSpace(key) != key {
+			return l
+		}
+		v, ok := remaining[key]
+		if !ok {
+			return l
+		}
+		delete(remaining, key)
+		return formatLine(key, v, end)
+	}
+
+	if len(lines) > 0 && trimEol(lines[0]) == "---" {
+		closeIdx := -1
+		for i := 1; i < len(lines); i++ {
+			if trimEol(lines[i]) == "---" {
+				closeIdx = i
+				break
+			}
+		}
+		if closeIdx > 0 {
+			nl = lineEnding(lines[closeIdx])
+			var b strings.Builder
+			b.WriteString(lines[0])
+			for i := 1; i < closeIdx; i++ {
+				b.WriteString(applyLine(lines[i]))
+			}
+			keys := make([]string, 0, len(remaining))
+			for k := range remaining {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				b.WriteString(formatLine(k, remaining[k], nl))
+			}
+			for i := closeIdx; i < len(lines); i++ {
+				b.WriteString(lines[i])
+			}
+			return b.String()
+		}
+	}
+
+	keys := make([]string, 0, len(remaining))
+	for k := range remaining {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var head strings.Builder
+	head.WriteString("---\n")
+	for _, k := range keys {
+		head.WriteString(formatLine(k, remaining[k], nl))
+	}
+	head.WriteString("---\n")
+	head.WriteString(raw)
+	return head.String()
+}
+
 // readPerson is readPersonFile: (nil, nil) when there is no <name>.md.
 func readPerson(dir, name string) (*jsonx.Object, error) {
 	p := filepath.Join(dir, name+".md")
@@ -228,9 +321,12 @@ func readDirNames(dir string) ([]string, error) {
 }
 
 func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	if s.ovActive() {
+		return s.ovList(w, r)
+	}
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
 	}
 	st, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -269,9 +365,12 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	if !ok {
 		return nil
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	if s.ovActive() {
+		return s.ovGet(w, r, name)
+	}
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
 	}
 	p, err := readPerson(dir, name)
 	if err != nil {
@@ -280,6 +379,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	if p == nil {
 		httpx.Error(w, r, 404, "Person not found")
 		return nil
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, name+".md")); rerr == nil {
+		p.Set("raw", string(b))
 	}
 	httpx.JSON(w, r, 200, p)
 	return nil
@@ -290,13 +392,30 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 	if !ok {
 		return nil
 	}
+	if s.ovActive() {
+		return s.ovPut(w, r, name, body, over)
+	}
 	in, ok := httpx.JSONBody(r, body, over)
 	if !ok {
 		return httpx.ErrDefer
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	scope, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	p := filepath.Join(dir, name+".md")
+	if !persona.PathWithinRoot(dir, p) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
+	if appendText, hasAppend := in.Val("append").(string); hasAppend && appendText != "" {
+		next, aerr := persona.UpdateLocalFile(p, personAppendMerge(appendText))
+		if aerr != nil {
+			httpx.Error(w, r, 500, "Failed to save person: "+safePeopleOVError(aerr))
+			return nil
+		}
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, next, false))
+		return nil
 	}
 	fm := jsonx.NewObject()
 	if v := in.Val("frontmatter"); jsonx.Truthy(v) {
@@ -316,15 +435,26 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 			return httpx.ErrDefer
 		}
 	}
-	p := filepath.Join(dir, name+".md")
 	if _, ok := regular(p); !ok {
 		return httpx.ErrDefer
 	}
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return httpx.ErrDefer
 	}
-	if err := os.WriteFile(p, []byte(fmStr+content), 0o666); err != nil {
+	payload := fmStr + content
+	rawVal, hasRaw := in.Val("raw").(string)
+	if hasRaw {
+		payload = rawVal
+	}
+	unlock := persona.LockLocalPath(p)
+	werr := persona.AtomicWriteFile(p, payload)
+	unlock()
+	if werr != nil {
 		return httpx.ErrDefer // nothing written (a name the OS refuses): Node's 500
+	}
+	if hasRaw || scope.Kind == memscope.ScopeBot {
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, payload, false))
+		return nil
 	}
 	out, err := readPerson(dir, name)
 	if err != nil {
@@ -367,16 +497,31 @@ func success(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, r, 200, o)
 }
 
-func (s *Service) delete(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+func (s *Service) delete(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	name, ok := param(w, r)
 	if !ok {
 		return nil
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	var in *jsonx.Object
+	if len(bytes.TrimSpace(body)) > 0 {
+		parsed, ok := httpx.JSONBody(r, body, over)
+		if !ok {
+			httpx.Error(w, r, 400, "Invalid JSON body")
+			return nil
+		}
+		in = parsed
 	}
-	paths := append([]string{filepath.Join(dir, name+".md")}, avatarPaths(dir, name)...)
+	if s.ovActive() {
+		return s.ovDelete(w, r, name, in)
+	}
+	_, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	mdPath := filepath.Join(dir, name+".md")
+	unlock := persona.LockLocalPath(mdPath)
+	defer unlock()
+	paths := append([]string{mdPath}, avatarPaths(dir, name)...)
 	if err := removeAll(paths); err != nil {
 		if errors.Is(err, httpx.ErrDefer) {
 			return err

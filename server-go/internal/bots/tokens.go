@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"sync"
 	"time"
+
+	"github.com/yetone/alma/server-go/internal/turnauth"
 )
 
 // TurnTokenIdentity binds a bash tool call's X-Alma-Turn-Token to the exact
@@ -26,7 +28,15 @@ type TurnTokenStore struct {
 
 // NewTurnTokenStore creates an empty token store.
 func NewTurnTokenStore() *TurnTokenStore {
-	return &TurnTokenStore{tokens: make(map[string]TurnTokenIdentity)}
+	s := &TurnTokenStore{tokens: make(map[string]TurnTokenIdentity)}
+	turnauth.Register(s, func(tok string) (turnauth.Identity, bool) {
+		id, ok := s.Verify(tok)
+		if !ok {
+			return turnauth.Identity{}, false
+		}
+		return turnauth.Identity{BotID: id.BotID, ThreadID: id.ThreadID}, true
+	})
+	return s
 }
 
 // Issue mints a 24-byte random hex token bound to identity.

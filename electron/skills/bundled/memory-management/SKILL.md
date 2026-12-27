@@ -30,6 +30,13 @@ alma memory delete <id>
 
 # View memory stats
 alma memory stats
+
+# Append to today's daily note (or --date YYYY-MM-DD / --file MEMORY.md)
+alma memory file-append "<note>"
+
+# Show or update USER.md
+alma user show
+alma user set "<content>"
 ```
 
 ## When to Use
@@ -115,7 +122,7 @@ alma people delete <name>
 - They mention relationships with other people
 - Any fact you'd want to remember next time you talk to them
 
-Profiles are stored at `~/.config/alma/people/<name>.md` and automatically loaded into group chat context.
+When `memory.source` is `builtin`, profiles live at `~/.config/alma/people/<name>.md` and are loaded into group chat context. When `memory.source` is `openviking`, profile Markdown lives in OpenViking and local files are server-synced mirrors — always read and write them through `alma people` CLI, never shell redirection or direct file edits.
 
 ## Tips
 
@@ -124,3 +131,15 @@ Profiles are stored at `~/.config/alma/people/<name>.md` and automatically loade
 - Memories are automatically injected into conversations via semantic search — you don't need to manually recall them every time
 - Use `alma memory grep` to search through conversation history when vector search doesn't find what you need
 - **For per-person facts, prefer `alma people` over `alma memory`** — structured and won't get mixed up
+
+## OpenViking Memory Source (`memory.source = "openviking"`)
+
+When `memory.source` is `openviking`, OpenViking is the single authority for `USER.md`, `people/<name>.md`, `MEMORY.md`, and daily notes `memory/YYYY-MM-DD.md`. Local `.md` files for `USER.md` and `people/` are write-through mirrors updated only after OpenViking confirms the write, so writing local paths yourself desynchronizes owner checks and profiles.
+
+Never write those files with shell redirection (`cat >`, `cat >>`, `echo >`) or local file edits. Use the CLI:
+- Explicit long-term fact: `alma memory add "<fact>"` and verify with `alma memory search "<query>"`.
+- Daily note or `MEMORY.md` append: `alma memory file-append "<text>"`, `alma memory file-append "<text>" --date YYYY-MM-DD`, or `alma memory file-append "<text>" --file MEMORY.md`.
+- User profile: `alma user show`, `alma user set "<content>"`, `alma user append "<text>"`.
+- People profile: `alma people add <name> "<content>"`, `alma people append <name> "<fact>"`, `alma people show <name>`.
+
+In `builtin` mode these CLI commands go through Alma's HTTP API and update the local store too.

@@ -4358,7 +4358,42 @@ Environment:
             return;
         }
 
-        console.error('Usage: alma memory <list|search|add|delete|grep|stats|archive>');
+        if (subcmd === 'file-append') {
+            const proc = globalThis.process;
+            const rest = args.slice(2);
+            let fileDate = '';
+            let fileRel = '';
+            const textParts = [];
+            for (let i = 0; i < rest.length; i++) {
+                if (rest[i] === '--date' && i + 1 < rest.length) {
+                    fileDate = rest[++i];
+                    continue;
+                }
+                if (rest[i] === '--file' && i + 1 < rest.length) {
+                    fileRel = rest[++i];
+                    continue;
+                }
+                textParts.push(rest[i]);
+            }
+            const text = textParts.join(' ');
+            if (!text) {
+                console.error('Usage: alma memory file-append "<text>" [--date YYYY-MM-DD] [--file MEMORY.md]');
+                proc.exit(1);
+            }
+            if (proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' && !/^[A-Za-z0-9_-]{1,64}$/.test(proc.env.ALMA_BOT_ID)) {
+                console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+                proc.exit(1);
+            }
+            const body = { text };
+            if (fileDate) body.date = fileDate;
+            if (fileRel) body.file = fileRel;
+            if (proc.env.ALMA_BOT_ID) body.botId = proc.env.ALMA_BOT_ID;
+            const res = await api('POST', '/api/memories/ov-file-append', body);
+            console.log(`✅ Appended to ${res?.rel || fileRel || fileDate || 'archive'}`);
+            return;
+        }
+
+        console.error('Usage: alma memory <list|search|add|delete|grep|stats|archive|file-append>');
         process.exit(1);
     }
 
@@ -5283,14 +5318,22 @@ Environment:
 
     // ── User Profile ──────────────────────────────────────────
     if (cmd === 'user') {
-        const almaDataDir = _path.join(_os.homedir(), '.config', 'alma');
-        const userPath = _path.join(almaDataDir, 'USER.md');
+        const proc = globalThis.process;
         const sub = args[1];
-        if (!sub || sub === 'show') {
-            try {
-                const content = _fs.readFileSync(userPath, 'utf-8');
-                console.log(content);
-            } catch {
+        const globalFlag = args.includes('--global');
+        const isShow = !sub || sub === 'show';
+        const rawBotId = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' ? proc.env.ALMA_BOT_ID : '';
+        if (rawBotId && !/^[A-Za-z0-9_-]{1,64}$/.test(rawBotId)) {
+            console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+            proc.exit(1);
+        }
+        const botId = globalFlag && isShow ? '' : rawBotId;
+        const qs = globalFlag && isShow ? '?global=1' : botId ? '?botId=' + encodeURIComponent(botId) : '';
+        if (isShow) {
+            const res = await api('GET', '/api/memories/ov-user' + qs);
+            if (res && typeof res.content === 'string' && res.content !== '' && (res.found !== false || res.localUnsynced === true)) {
+                console.log(res.content);
+            } else {
                 console.log('No USER.md found. Create one with: alma user set "<content>"');
                 console.log('Or let Alma create it for you by telling her about yourself.');
             }
@@ -5298,19 +5341,26 @@ Environment:
             const content = args.slice(2).join(' ');
             if (!content) {
                 console.error('Usage: alma user set "<content>"');
-                process.exit(1);
+                proc.exit(1);
             }
-            _fs.mkdirSync(_path.dirname(userPath), { recursive: true });
-            _fs.writeFileSync(userPath, content, 'utf-8');
+            await api('PUT', '/api/memories/ov-user' + qs, botId ? { content, botId } : { content });
+            console.log('✅ USER.md updated');
+        } else if (sub === 'append') {
+            const text = args.slice(2).join(' ');
+            if (!text) {
+                console.error('Usage: alma user append "<text>"');
+                proc.exit(1);
+            }
+            await api('POST', '/api/memories/ov-user/append' + qs, botId ? { text, botId } : { text });
             console.log('✅ USER.md updated');
         } else if (sub === 'edit') {
-            console.log(`USER.md path: ${userPath}`);
-            console.log('Edit this file directly or use: alma user set "<content>"');
+            console.log('Edit USER.md with: alma user set "<content>"');
+            console.log('Or append a note with: alma user append "<text>"');
         } else {
-            console.error('Usage: alma user [show|set|edit]');
-            process.exit(1);
+            console.error('Usage: alma user [show|set|append|edit]');
+            proc.exit(1);
         }
-        process.exit(0);
+        proc.exit(0);
     }
 
     // ── Voices ──────────────────────────────────────────────
@@ -13170,29 +13220,61 @@ Without --squad: the squad of the project this folder is in.`;
 
     // ── People (per-user profiles) ────────────────────────────────────
     if (cmd === 'people') {
+        const proc = globalThis.process;
         const fs = await import('fs');
         const pathMod = await import('path');
-        // A bot keeps its own people profiles next to its SOUL.md
-        // (~/.config/alma/bots/<id>/people), never in the default agent's.
-        const peopleBot = process.env.ALMA_BOT_ID && process.env.ALMA_BOT_ID !== 'alma' && /^[\w-]+$/.test(process.env.ALMA_BOT_ID) ? process.env.ALMA_BOT_ID : '';
+        const rawPeopleBot = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' ? proc.env.ALMA_BOT_ID : '';
+        if (rawPeopleBot && !/^[A-Za-z0-9_-]{1,64}$/.test(rawPeopleBot)) {
+            console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+            proc.exit(1);
+        }
+        const peopleBot = rawPeopleBot;
         const profileDir =
-            process.env.ALMA_PEOPLE_DIR ||
+            proc.env.ALMA_PEOPLE_DIR ||
             (peopleBot
                 ? pathMod.default.join(_os.homedir(), '.config', 'alma', 'bots', peopleBot, 'people')
                 : pathMod.default.join(_os.homedir(), '.config', 'alma', 'people'));
-        if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
-
-        const subcmd = args[1]; // list | show | set | delete
+        const qs = peopleBot ? '?botId=' + encodeURIComponent(peopleBot) : '';
+        const headers = { 'Content-Type': 'application/json' };
+        if (proc.env.ALMA_TURN_TOKEN) headers['X-Alma-Turn-Token'] = proc.env.ALMA_TURN_TOKEN;
+        if (proc.env.ALMA_TOOL_CALL_ID) headers['X-Alma-Tool-Call-Id'] = proc.env.ALMA_TOOL_CALL_ID;
+        if (proc.env.ALMA_THREAD_ID) headers['X-Alma-Thread-Id'] = proc.env.ALMA_THREAD_ID;
+        const call = async (method, p, body) => {
+            const opts = { method, headers };
+            if (body !== undefined) opts.body = JSON.stringify(body);
+            let resp;
+            try {
+                resp = await fetch(`${BASE_URL}${p}`, opts);
+            } catch (err) {
+                console.error(describeConnectError(err));
+                proc.exit(1);
+            }
+            const text = await resp.text().catch(() => '');
+            let data = null;
+            try {
+                data = text ? JSON.parse(text) : null;
+            } catch {
+                data = text;
+            }
+            return { status: resp.status, ok: resp.ok, data, text };
+        };
+        const failHTTP = r => {
+            console.error(`Error: HTTP ${r.status}${r.text ? ' — ' + r.text : ''}`);
+            proc.exit(1);
+        };
+        const subcmd = args[1];
 
         if (!subcmd || subcmd === 'list') {
-            const files = fs.readdirSync(profileDir).filter(f => f.endsWith('.md'));
-            if (files.length === 0) {
+            const r = await call('GET', '/api/people' + qs);
+            if (!r.ok) failHTTP(r);
+            const list = Array.isArray(r.data) ? r.data : Array.isArray(r.data?.items) ? r.data.items : [];
+            if (list.length === 0) {
                 console.log('No people profiles yet.');
             } else {
-                for (const f of files) {
-                    const name = f.replace('.md', '');
-                    const content = fs.readFileSync(pathMod.default.join(profileDir, f), 'utf-8');
-                    const lines = content.split('\n').filter(l => l.trim()).length;
+                for (const item of list) {
+                    const name = item?.name || '';
+                    const raw = typeof item?.raw === 'string' ? item.raw : item?.content || '';
+                    const lines = raw.split('\n').filter(l => l.trim()).length;
                     console.log(`  ${name} (${lines} lines)`);
                 }
             }
@@ -13201,52 +13283,51 @@ Without --squad: the squad of the project this folder is in.`;
 
         if (subcmd === 'show' && args[2]) {
             const name = args[2].replace('@', '').toLowerCase();
-            const file = pathMod.default.join(profileDir, `${name}.md`);
-            if (fs.existsSync(file)) {
-                console.log(fs.readFileSync(file, 'utf-8'));
-            } else {
+            const r = await call('GET', `/api/people/${encodeURIComponent(name)}${qs}`);
+            if (r.status === 404) {
                 console.log(`No profile for "${name}" yet.`);
+                return;
             }
+            if (!r.ok) failHTTP(r);
+            const out = typeof r.data?.raw === 'string' ? r.data.raw : r.data?.content || '';
+            if (out) proc.stdout.write(out.endsWith('\n') ? out : out + '\n');
             return;
         }
 
-        if (subcmd === 'set' && args[2]) {
+        if ((subcmd === 'set' || subcmd === 'add') && args[2]) {
             const name = args[2].replace('@', '').toLowerCase();
-            const file = pathMod.default.join(profileDir, `${name}.md`);
-            // Read from stdin if no inline content
             const content = args.slice(3).join(' ');
-            if (content) {
-                fs.writeFileSync(file, content + '\n', 'utf-8');
-                console.log(`✅ Profile for "${name}" saved.`);
-            } else {
-                // Append mode - read from stdin
-                const data = fs.readFileSync(0, 'utf-8');
-                fs.writeFileSync(file, data, 'utf-8');
-                console.log(`✅ Profile for "${name}" saved from stdin.`);
+            const rawBody = content ? content + '\n' : fs.readFileSync(0, 'utf-8');
+            if (!rawBody) {
+                console.error(`Usage: alma people ${subcmd} <name> <content>`);
+                proc.exit(1);
             }
+            const body = peopleBot ? { raw: rawBody, botId: peopleBot } : { raw: rawBody };
+            const r = await call('PUT', `/api/people/${encodeURIComponent(name)}${qs}`, body);
+            if (!r.ok) failHTTP(r);
+            console.log(`✅ Profile for "${name}" saved.`);
             return;
         }
 
         if (subcmd === 'append' && args[2]) {
             const name = args[2].replace('@', '').toLowerCase();
-            const file = pathMod.default.join(profileDir, `${name}.md`);
             const content = args.slice(3).join(' ');
-            if (content) {
-                fs.appendFileSync(file, content + '\n', 'utf-8');
-                console.log(`✅ Appended to "${name}" profile.`);
+            if (!content) {
+                console.error('Usage: alma people append <name> <content>');
+                proc.exit(1);
             }
+            const body = peopleBot ? { append: content, botId: peopleBot } : { append: content };
+            const r = await call('PUT', `/api/people/${encodeURIComponent(name)}${qs}`, body);
+            if (!r.ok) failHTTP(r);
+            console.log(`✅ Appended to "${name}" profile.`);
             return;
         }
 
         if (subcmd === 'delete' && args[2]) {
             const name = args[2].replace('@', '').toLowerCase();
-            const file = pathMod.default.join(profileDir, `${name}.md`);
-            if (fs.existsSync(file)) {
-                fs.unlinkSync(file);
-                console.log(`✅ Profile for "${name}" deleted.`);
-            } else {
-                console.log(`No profile for "${name}".`);
-            }
+            const r = await call('DELETE', `/api/people/${encodeURIComponent(name)}${qs}`);
+            if (!r.ok) failHTTP(r);
+            console.log(`✅ Profile for "${name}" deleted.`);
             return;
         }
 
@@ -13255,8 +13336,8 @@ Without --squad: the squad of the project this folder is in.`;
             return;
         }
 
-        console.error('Usage: alma people <list|show|set|append|delete|dir> [name] [content]');
-        process.exit(1);
+        console.error('Usage: alma people <list|show|add|set|append|delete|dir> [name] [content]');
+        proc.exit(1);
     }
 
     if (cmd === 'calendar') {

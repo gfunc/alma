@@ -99,6 +99,7 @@ export interface BasePromptFacts {
      * room draws no stocking for the marker, and nobody greets a headless run.
      */
     christmasOff?: boolean;
+    memorySource?: string;
 }
 
 export interface BasePrompt {
@@ -118,6 +119,9 @@ export interface BasePromptRequest {
     acp?: boolean;
     /** Isolated blind-review context (BasePromptFacts.isolated). */
     isolated?: boolean;
+    botId?: string | null;
+    memoryDir?: string | null;
+    soulPath?: string | null;
 }
 
 let goServer: { base: string; secret: string } | null = null;
@@ -155,6 +159,9 @@ export function basePromptGoBody(req: BasePromptRequest): Record<string, unknown
         headless: req.headless === true,
         acp: req.acp === true,
         ...(req.isolated ? { isolated: true } : {}),
+        ...(req.botId ? { botId: req.botId } : {}),
+        ...(req.memoryDir ? { memoryDir: req.memoryDir } : {}),
+        ...(req.soulPath ? { soulPath: req.soulPath } : {}),
     };
 }
 
@@ -191,6 +198,25 @@ function shellFact(): BasePromptFacts['shell'] {
     return { type: sh.type, path: sh.path, pwsh: isPwsh(sh.path) };
 }
 
+export function threadBotIDForPrompt(threadId: string): string | null {
+    if (!threadId) return null;
+    try {
+        const sqlite = databaseService.getSqlite?.();
+        if (!sqlite) return null;
+        const row = sqlite.prepare('SELECT id FROM bots WHERE dm_thread_id = ? LIMIT 1').get(threadId) as { id?: unknown } | undefined;
+        if (row && typeof row.id === 'string' && row.id) return row.id;
+        const trow = sqlite.prepare('SELECT metadata FROM chat_threads WHERE id = ? LIMIT 1').get(threadId) as { metadata?: unknown } | undefined;
+        if (trow && typeof trow.metadata === 'string' && trow.metadata) {
+            const meta = JSON.parse(trow.metadata) as { botChat?: { botId?: unknown } } | null;
+            const bid = meta?.botChat?.botId;
+            if (typeof bid === 'string' && bid) return bid;
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
 export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<BasePromptFacts> {
     const workspacePath = req.workspacePath || null;
     const sessionScaffold = Boolean(
@@ -201,7 +227,16 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
     );
     const host = req.workspaceHostId ? databaseService.getRemoteHostById(req.workspaceHostId) : null;
     const isolated = req.isolated === true;
-    const loadedPersona = await loadPersonaContext(req.now, req.workspacePath);
+    const settings = databaseService.getSettings();
+    const parsed = settings ? JSON.parse(settings.settingsData) : null;
+    const memorySource = typeof parsed?.memory?.source === 'string' ? parsed.memory.source : undefined;
+    const botId = isolated ? null : req.botId || threadBotIDForPrompt(req.threadId);
+    const loadedPersona = await loadPersonaContext(
+        req.now,
+        req.workspacePath,
+        memorySource,
+        isolated ? { isolated: true } : { botId: botId || undefined, memoryDir: req.memoryDir || undefined, soulPath: req.soulPath || undefined }
+    );
     const persona: PersonaContext = isolated
         ? {
               userContext: '',
@@ -216,8 +251,6 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
           }
         : loadedPersona;
     const mood: MoodContext = isolated ? { parentThreadPrompt: '', emotionPrompt: '', fatiguePrompt: '' } : await loadMoodContext(req.threadId);
-    const settings = databaseService.getSettings();
-    const parsed = settings ? JSON.parse(settings.settingsData) : null;
     const channelBindingPrompt = isolated ? '' : resolveChannelBindingPrompt(req.threadId, parsed);
     return {
         threadId: req.threadId,
@@ -236,6 +269,7 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
         poweredByAlma: isolated ? false : parsed?.git?.poweredByAlma === true,
         acp: req.acp === true,
         ...(channelBindingPrompt ? { channelBindingPrompt } : {}),
+        ...(memorySource === 'openviking' ? { memorySource: 'openviking' } : {}),
         ...(isolated ? { isolated: true } : {}),
         ...(req.headless === true || drawsNoStocking(req.threadId) ? { christmasOff: true } : {}),
     };
@@ -279,6 +313,12 @@ function formatChannelBindingPrompt(prompt: string | undefined): string {
     const trimmed = typeof prompt === 'string' ? prompt.trim() : '';
     return trimmed ? `\n\nCHANNEL WORKSPACE PROMPT - Follow these additional instructions configured for this channel workspace binding:\n${trimmed}` : '';
 }
+
+export const GLOBAL_CONFIG_OV_PROMPT =
+    '\n\nGLOBAL CONFIG DIRECTORY — Runtime files live at ~/.config/alma/, while USER.md, MEMORY.md, daily notes (memory/YYYY-MM-DD.md) and people profile Markdown bodies live in OpenViking as the single authority:\n- SOUL.md — your personality and self-identity (local, update with alma soul set or alma soul append-trait)\n- USER.md — user/owner profile in OpenViking (read with `alma user show`, replace with `alma user set "<content>"`, append with `alma user append "<text>"`)\n- MEMORY.md — curated long-term memory in OpenViking (append with `alma memory file-append "<text>" --file MEMORY.md`; save discrete facts with `alma memory add "<fact>"`)\n- HEARTBEAT.md — periodic heartbeat task checklist (local, editable)\n- memory/ — daily notes in OpenViking (append today\'s note with `alma memory file-append "<text>"`)\n- people/ — per-person profiles in OpenViking (read with `alma people show <name>`, create with `alma people add <name> "<content>"`, append facts with `alma people append <name> "<fact>"`; avatar images stay local)\n- groups/ — group chat logs and README.md index (local logs)\n- chats/ — private chat logs (local logs)\n- selfies/ — your selfie album for face consistency (managed via `alma selfie` command)\n- skills/ — personal skills (override bundled ones)\n- plugins/ — installed plugins\n- reports/ — auto-generated reports (e.g. people profile summaries)\nUse `alma memory search "<query>"` to search long-term memory semantically and `alma memory add "<fact>"` to save explicit long-term facts. Never use shell redirection to write USER.md, MEMORY.md, daily notes or people Markdown files; write only through the `alma` CLI commands above so OpenViking stays authoritative and local mirrors stay in sync.\n\nPEOPLE PROFILE FORMAT — When creating/updating people profiles with `alma people add` or `alma people append`, use YAML frontmatter with platform IDs as quoted strings:\n---\ntelegram_id: "123456789"\ndiscord_id: "987654321"\ndiscord_username: "someone"\nfeishu_id: "ou_xxxxx"\nusername: someone\n---\nProfile content here...\n\nALL IDs must be quoted strings. Include whichever platform IDs you know for the person. This enables cross-platform identity matching.';
+
+export const SETUP_NEEDED_OV_PROMPT =
+    "\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:\n1. Ask their name and how they'd like to be called\n2. Ask their preferred language\n3. Ask for their Telegram/Discord/Feishu username or ID (whichever platform they're on)\n4. Then save the profile with YAML frontmatter using the alma CLI:\n```\nalma user set \"---\nname: <their name>\ntelegram_id: <their telegram id if known>\ndiscord_id: <their discord id if known>\n---\n# About My Human\n- Name: <name>\n- Language: <language>\"\n```\nKeep it casual and warm — you're getting to know your new user, not running an onboarding wizard. Never create or edit USER.md with shell redirection. Once USER.md exists, this prompt won't appear again.";
 
 /** soulContext without the PERSONALITY EVOLUTION note persona-context appends after SOUL.md. */
 export function withoutEvolution(soulContext: string): string {
@@ -572,7 +612,7 @@ WEB LINKS — When you cite a web page, weave it into the sentence as a markdown
         securityContext +
         (f.companionOff === true ? withoutEvolution(soulContext) : soulContext) +
         userContext +
-        (headless ? '' : globalConfigPrompt) +
+        (headless ? '' : f.memorySource === 'openviking' ? GLOBAL_CONFIG_OV_PROMPT : globalConfigPrompt) +
         skillsFirstPrompt +
         (headless ? '' : deepLinksPrompt);
 
@@ -607,7 +647,10 @@ ${managedCrewCatalog}
 
     // Prompt user to set up USER.md if missing
     if (userMdMissing && !headless) {
-        systemPrompt += `\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:
+        const setupPrompt =
+            f.memorySource === 'openviking'
+                ? SETUP_NEEDED_OV_PROMPT
+                : `\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:
 1. Ask their name and how they'd like to be called
 2. Ask their preferred language
 3. Ask for their Telegram/Discord/Feishu username or ID (whichever platform they're on)
@@ -625,6 +668,7 @@ discord_id: "<their discord id if known>"
 EOF
 \`\`\`
 Keep it casual and warm — you're getting to know your new owner, not running an onboarding wizard. Once USER.md exists, this prompt won't appear again.`;
+        systemPrompt += setupPrompt;
     }
 
     // Dynamic context (date, emotion, fatigue) — injected as a separate system message
