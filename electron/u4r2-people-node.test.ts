@@ -10,6 +10,8 @@ import {
     OV_PEOPLE_GO_SERVED_MSG,
     applyPeoplePutBody,
     forwardOpenVikingPeopleToGo,
+    isPeopleBadRequestError,
+    nodePeopleDirForRequest,
     openVikingPeopleNodeGuard,
 } from './people-openviking';
 
@@ -73,8 +75,7 @@ function buildPeopleHarness(opts: { home: string; ovMode: () => boolean; fetchIm
 
     const osShim = { ...os, homedir: () => opts.home };
     const goBridgeBase = 'http://127.0.0.1:39019';
-    const forwarder = (fo: Record<string, unknown>) =>
-        forwardOpenVikingPeopleToGo({ ...(fo as Parameters<typeof forwardOpenVikingPeopleToGo>[0]), fetchImpl: opts.fetchImpl });
+    const forwarder = (fo: Parameters<typeof forwardOpenVikingPeopleToGo>[0]) => forwardOpenVikingPeopleToGo({ ...fo, fetchImpl: opts.fetchImpl });
     const bridgeBaseFn = () => goBridgeBase;
 
     const fn = new Function(
@@ -84,6 +85,8 @@ function buildPeopleHarness(opts: { home: string; ovMode: () => boolean; fetchIm
         'path',
         'os',
         'isSafePathSegment',
+        'isPeopleBadRequestError',
+        'nodePeopleDirForRequest',
         'openVikingPeopleNodeGuard',
         'forwardOpenVikingPeopleToGo',
         'applyPeoplePutBody',
@@ -103,6 +106,8 @@ function buildPeopleHarness(opts: { home: string; ovMode: () => boolean; fetchIm
         path,
         osShim,
         isSafePathSegment,
+        isPeopleBadRequestError,
+        nodePeopleDirForRequest,
         openVikingPeopleNodeGuard,
         forwarder,
         applyPeoplePutBody,

@@ -133,7 +133,7 @@ import { databaseService, type Provider, type ThreadSearchResult } from './datab
 import { placeTurnContexts } from './turnContext';
 import { useGoMood } from './mood-context';
 import { useGoPersona } from './persona-context';
-import { basePromptGoBody, buildBasePrompt, useGoTurnPrompt } from './turn-prompt';
+import { basePromptGoBody, buildBasePrompt, threadBotIDForPrompt, useGoTurnPrompt } from './turn-prompt';
 import { buildTurnChannel, turnChannelGoBody, useGoTurnChannel } from './turn-channel';
 import { buildTurnSkills, turnSkillsGoBody, useGoTurnSkills } from './turn-skills';
 import { buildTurnGuide, turnGuideGoBody, useGoTurnGuide } from './turn-guide';
@@ -621,6 +621,8 @@ import { goMemoryRetrievalOn, retrieveMemoriesInGo, useGoMemoryRetrieval, type M
 import { handoffOpenVikingTurnToGo, openVikingGoBridgeBaseUrl, openVikingLocalActionRefusal, runNodeOpenVikingTurnMemory } from './memory-openviking-guards';
 import {
     applyPeoplePutBody,
+    isPeopleBadRequestError,
+    nodePeopleDirForRequest,
     OV_PEOPLE_FORWARD_HEADER,
     OV_PEOPLE_GO_SERVED_MSG,
     forwardOpenVikingPeopleToGo,
@@ -29575,6 +29577,7 @@ ${memoryList}`;
         const currentThread = databaseService.getThreadById(threadId);
         // The head of the system prompt and the dynamic context: identity, system
         // info, persona files, parent thread, emotion, fatigue, … (Go in go mode).
+        const promptBotId = isolatedRun ? null : threadBotIDForPrompt(threadId);
         const basePromptRequest = {
             threadId,
             workspacePath: turn.workspacePath,
@@ -29585,6 +29588,7 @@ ${memoryList}`;
             // An ACP agent brings its own tools and persona: a short head (turn-prompt.ts).
             acp: provider?.type === 'acp',
             ...(isolatedRun ? { isolated: true } : {}),
+            ...(promptBotId ? { botId: promptBotId } : {}),
         };
         const sentAtTimeZone = opts?.userMessageMetadata?.sentAtTimeZone;
         const guideRequest = () => ({
@@ -36558,8 +36562,8 @@ ${memoryList}`;
     /**
      * Find avatar file for a person. Priority: manual upload > platform-specific auto-cached.
      */
-    private findPersonAvatarPath(name: string): string | null {
-        const dir = this.getPeopleDir();
+    private findPersonAvatarPath(name: string, dirOverride?: string): string | null {
+        const dir = dirOverride ?? this.getPeopleDir();
         // Manual upload (highest priority)
         const manualPath = path.join(dir, `${name}.avatar.jpg`);
         if (fs.existsSync(manualPath)) return manualPath;
@@ -36571,13 +36575,16 @@ ${memoryList}`;
         return null;
     }
 
-    private readPersonFile(name: string): { name: string; content: string; frontmatter: Record<string, string>; hasAvatar: boolean } | null {
-        const dir = this.getPeopleDir();
+    private readPersonFile(
+        name: string,
+        dirOverride?: string
+    ): { name: string; content: string; frontmatter: Record<string, string>; hasAvatar: boolean } | null {
+        const dir = dirOverride ?? this.getPeopleDir();
         const filePath = path.join(dir, `${name}.md`);
         if (!fs.existsSync(filePath)) return null;
         const raw = fs.readFileSync(filePath, 'utf-8');
         const { frontmatter, content } = this.parseFrontmatter(raw);
-        const hasAvatar = !!this.findPersonAvatarPath(name);
+        const hasAvatar = !!this.findPersonAvatarPath(name, dir);
         return { name, content, frontmatter, hasAvatar };
     }
 
@@ -36599,7 +36606,8 @@ ${memoryList}`;
             return;
         }
         try {
-            const dir = this.getPeopleDir();
+            const rawBotId: unknown = req.query?.botId ?? (req.body as { botId?: unknown } | undefined)?.botId;
+            const dir = nodePeopleDirForRequest(() => this.getPeopleDir(), rawBotId);
             if (!fs.existsSync(dir)) {
                 return res.json([]);
             }
@@ -36607,11 +36615,15 @@ ${memoryList}`;
             const people = files
                 .map(f => {
                     const name = f.replace(/\.md$/, '');
-                    return this.readPersonFile(name);
+                    return this.readPersonFile(name, dir);
                 })
                 .filter(Boolean);
             res.json(people);
         } catch (error) {
+            if (isPeopleBadRequestError(error)) {
+                res.status(400).json({ error: 'Invalid botId' });
+                return;
+            }
             console.error('Error getting people:', error);
             res.status(500).json({ error: `Failed to get people: ${error instanceof Error ? error.message : String(error)}` });
         }
@@ -36635,12 +36647,18 @@ ${memoryList}`;
             return;
         }
         try {
+            const rawBotId: unknown = req.query?.botId ?? (req.body as { botId?: unknown } | undefined)?.botId;
+            const dir = nodePeopleDirForRequest(() => this.getPeopleDir(), rawBotId);
             const name = this.personNameParam(req, res);
             if (name === null) return;
-            const person = this.readPersonFile(name);
+            const person = this.readPersonFile(name, dir);
             if (!person) return res.status(404).json({ error: 'Person not found' });
             res.json(person);
         } catch (error) {
+            if (isPeopleBadRequestError(error)) {
+                res.status(400).json({ error: 'Invalid botId' });
+                return;
+            }
             console.error('Error getting person:', error);
             res.status(500).json({ error: `Failed to get person: ${error instanceof Error ? error.message : String(error)}` });
         }
@@ -36665,16 +36683,21 @@ ${memoryList}`;
             return;
         }
         try {
+            const rawBotId: unknown = req.query?.botId ?? (req.body as { botId?: unknown } | undefined)?.botId;
+            const dir = nodePeopleDirForRequest(() => this.getPeopleDir(), rawBotId);
             const name = this.personNameParam(req, res);
             if (name === null) return;
-            const dir = this.getPeopleDir();
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
             const mdPath = path.join(dir, `${name}.md`);
             const existingRaw = fs.existsSync(mdPath) ? fs.readFileSync(mdPath, 'utf-8') : null;
             const payload = applyPeoplePutBody(existingRaw, req.body, this.buildFrontmatter.bind(this));
             fs.writeFileSync(mdPath, payload, 'utf-8');
-            res.json(this.readPersonFile(name));
+            res.json(this.readPersonFile(name, dir));
         } catch (error) {
+            if (isPeopleBadRequestError(error)) {
+                res.status(400).json({ error: 'Invalid botId' });
+                return;
+            }
             console.error('Error saving person:', error);
             res.status(500).json({ error: `Failed to save person: ${error instanceof Error ? error.message : String(error)}` });
         }
@@ -36696,9 +36719,11 @@ ${memoryList}`;
                 if (mode !== 'forward') {
                     return res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
                 }
+                const teamBotId = typeof req.query?.botId === 'string' ? req.query.botId : '';
+                const teamPath = teamBotId ? `/api/people/from-team?botId=${encodeURIComponent(teamBotId)}` : '/api/people/from-team';
                 const forwarded = await forwardOpenVikingPeopleToGo({
                     goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
-                    path: '/api/people/from-team',
+                    path: teamPath,
                     method: 'POST',
                     body: req.body,
                     secret: GO_BRIDGE_SECRET,
@@ -36727,14 +36752,15 @@ ${memoryList}`;
                 .replace(/\s+/g, ' ')
                 .trim();
             if (!name || name === '.' || name === '..') return res.status(400).json({ error: 'The member has no usable name' });
-            const dir = this.getPeopleDir();
+            const rawBotId: unknown = req.query?.botId ?? (req.body as { botId?: unknown } | undefined)?.botId;
+            const dir = nodePeopleDirForRequest(() => this.getPeopleDir(), rawBotId);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            const existing = this.readPersonFile(name);
+            const existing = this.readPersonFile(name, dir);
             const frontmatter: Record<string, string> = { ...(existing?.frontmatter ?? {}), team_member_id: entry.id };
             if (teamName) frontmatter.team = teamName;
             const content = existing?.content ?? (teamName ? `Member of the "${teamName}" team.\n` : 'Team member.\n');
             fs.writeFileSync(path.join(dir, `${name}.md`), this.buildFrontmatter(frontmatter) + content, 'utf-8');
-            if (entry.avatar && /^[a-f0-9]{64}$/.test(entry.avatar) && !this.findPersonAvatarPath(name)) {
+            if (entry.avatar && /^[a-f0-9]{64}$/.test(entry.avatar) && !this.findPersonAvatarPath(name, dir)) {
                 try {
                     const r = await fetch(`https://gravatar.com/avatar/${entry.avatar}?s=256&d=404`, { signal: AbortSignal.timeout(8000) });
                     if (r.ok) await fs.promises.writeFile(path.join(dir, `${name}.avatar.team.jpg`), Buffer.from(await r.arrayBuffer()));
@@ -36742,8 +36768,12 @@ ${memoryList}`;
                     // No avatar is fine; the record stands on its own.
                 }
             }
-            res.json({ person: this.readPersonFile(name), created: !existing });
+            res.json({ person: this.readPersonFile(name, dir), created: !existing });
         } catch (error) {
+            if (isPeopleBadRequestError(error)) {
+                res.status(400).json({ error: 'Invalid botId' });
+                return;
+            }
             console.error('Error creating person from team member:', error);
             res.status(500).json({ error: `Failed to create person: ${error instanceof Error ? error.message : String(error)}` });
         }
@@ -36767,9 +36797,10 @@ ${memoryList}`;
             return;
         }
         try {
+            const rawBotId: unknown = req.query?.botId ?? (req.body as { botId?: unknown } | undefined)?.botId;
+            const dir = nodePeopleDirForRequest(() => this.getPeopleDir(), rawBotId);
             const name = this.personNameParam(req, res);
             if (name === null) return;
-            const dir = this.getPeopleDir();
             const mdPath = path.join(dir, `${name}.md`);
             if (fs.existsSync(mdPath)) fs.unlinkSync(mdPath);
             // Clean up all avatar files (manual + platform-specific)
@@ -36779,6 +36810,10 @@ ${memoryList}`;
             }
             res.json({ success: true });
         } catch (error) {
+            if (isPeopleBadRequestError(error)) {
+                res.status(400).json({ error: 'Invalid botId' });
+                return;
+            }
             console.error('Error deleting person:', error);
             res.status(500).json({ error: `Failed to delete person: ${error instanceof Error ? error.message : String(error)}` });
         }

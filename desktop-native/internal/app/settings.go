@@ -34,12 +34,13 @@ type settingsWindow struct {
 	pageTop     float32  // the page scroll area's top last frame: the header (or a retro look's tab strip) above it
 	glide       navGlide // the nav's sliding selection
 
-	base   uintptr        // the settingsTree local was copied from
-	local  map[string]any // the edited copy of the settings
-	saved  map[string]any // what the backend has, as local started from
-	saving bool
-	search string
-	tab    string
+	base                 uintptr        // the settingsTree local was copied from
+	local                map[string]any // the edited copy of the settings
+	saved                map[string]any // what the backend has, as local started from
+	saving               bool
+	pendingSourceRefresh *memState // refresh after memory.source PUT is acknowledged
+	search               string
+	tab                  string
 
 	// settingsAutosave: local as last seen changed, and when; the copy
 	// whose save failed (not retried until it changes again).
@@ -477,7 +478,7 @@ var settingsDefaults = map[string]any{
 	"general.appIcon":      "default",
 	"general.windowsShell": "auto",
 
-	"general.herdrNewWorkspacesOnTui": false, // send-skill.ts newWorkspacesOnTui: Herdr Core first
+	"general.herdrNewWorkspacesOnTui": false,   // send-skill.ts newWorkspacesOnTui: Herdr Core first
 	hiddenFeaturesPath:                []any{}, // features_shown.go: everything shows
 
 	"general.chatNotifications":   true,   // d1_herdr_notify.go: default on (Discord: watsonldac)
@@ -521,6 +522,10 @@ func (a *App) saveSettings() {
 	}
 	s.saving = true
 	s.failed = nil
+	hasMemSource := false
+	if memMap, ok := patch["memory"].(map[string]any); ok && memMap != nil {
+		_, hasMemSource = memMap["source"]
+	}
 	write := a.settingsWrite(patch)
 	go func() {
 		var err error
@@ -535,11 +540,17 @@ func (a *App) saveSettings() {
 			if err != nil {
 				log.Printf("settings: save: %v", err)
 				s.failed = sent
+				s.pendingSourceRefresh = nil
 				a.a2SaveFailed(err) // a2_settings.go: alert() over the Settings window
 				return
 			}
 			s.saved = sent
 			a.applySettings(sent)
+			if hasMemSource && s.pendingSourceRefresh != nil {
+				refreshTarget := s.pendingSourceRefresh
+				s.pendingSourceRefresh = nil
+				a.memRefresh(refreshTarget)
+			}
 		})
 	}()
 }

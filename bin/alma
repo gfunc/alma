@@ -5328,7 +5328,7 @@ Environment:
             proc.exit(1);
         }
         const botId = globalFlag && isShow ? '' : rawBotId;
-        const qs = botId ? '?botId=' + encodeURIComponent(botId) : '';
+        const qs = globalFlag && isShow ? '?global=1' : botId ? '?botId=' + encodeURIComponent(botId) : '';
         if (isShow) {
             const res = await api('GET', '/api/memories/ov-user' + qs);
             if (res && typeof res.content === 'string' && res.content !== '' && (res.found !== false || res.localUnsynced === true)) {

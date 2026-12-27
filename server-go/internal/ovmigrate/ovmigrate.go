@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -133,6 +134,43 @@ type moveRecord struct {
 	Dst    string `json:"dst"`
 	SHA256 string `json:"sha256"`
 	Done   bool   `json:"done"`
+}
+
+type movesJournalDoc struct {
+	BackupDir string       `json:"backupDir"`
+	Moves     []moveRecord `json:"moves"`
+}
+
+func loadMovesJournal(path string) (movesJournalDoc, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return movesJournalDoc{}, nil
+		}
+		return movesJournalDoc{}, err
+	}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return movesJournalDoc{}, errors.New("ovmigrate: empty .moves.json journal")
+	}
+	var doc movesJournalDoc
+	if trimmed[0] == '[' {
+		var arr []moveRecord
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return movesJournalDoc{}, fmt.Errorf("ovmigrate: corrupt .moves.json journal: %w", err)
+		}
+		doc.Moves = arr
+	} else if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return movesJournalDoc{}, fmt.Errorf("ovmigrate: corrupt .moves.json journal: %w", err)
+	}
+	return doc, nil
+}
+
+func writeMovesJournal(path, backupDir string, journal []moveRecord) error {
+	if journal == nil {
+		journal = []moveRecord{}
+	}
+	return writeJSONAtomic(path, movesJournalDoc{BackupDir: backupDir, Moves: journal})
 }
 
 func isSafeStateSegment(s string) bool {
@@ -596,7 +634,7 @@ func mirrorHomeForMigrate(opts Options) string {
 }
 
 func migrateCfgHash(opts Options) string {
-	return persona.ConfigHash(opts.BaseURL, opts.Account, opts.User)
+	return persona.ConfigHashForSettings(opts.BaseURL, opts.Account, opts.User, opts.APIKey)
 }
 
 func sha256HexBytes(b []byte) string {
@@ -604,32 +642,51 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func rollbackMoves(journal []moveRecord, completedThrough int, journalPath string) error {
-	var firstErr error
+func rollbackMoves(journal []moveRecord, completedThrough int, journalPath, backupDir string) error {
+	var errs []error
 	for j := completedThrough; j >= 0; j-- {
 		if !journal[j].Done {
 			continue
 		}
 		rec := journal[j]
-		if rerr := moveFileVerify(rec.Dst, rec.Src); rerr != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("rollback move %s back failed: %w", rec.Rel, rerr)
+		if _, lerr := os.Lstat(rec.Src); lerr == nil {
+			// A new local edit reappeared at src: never overwrite it; preserve both copies.
+			base := rec.Src + ".restored-" + time.Now().UTC().Format("20060102T150405Z")
+			restored := base
+			for n := 1; ; n++ {
+				if _, e := os.Lstat(restored); errors.Is(e, fs.ErrNotExist) {
+					break
+				}
+				restored = base + "-" + strconv.Itoa(n)
 			}
+			if rerr := moveFileVerify(rec.Dst, restored); rerr != nil {
+				errs = append(errs, fmt.Errorf("rollback preserved move %s failed: %w", rec.Rel, rerr))
+				continue
+			}
+			if back, rerr := os.ReadFile(restored); rerr != nil || sha256HexBytes(back) != rec.SHA256 {
+				errs = append(errs, fmt.Errorf("rollback preserved byte verification failed for %s at %s", rec.Rel, restored))
+				continue
+			}
+			journal[j].Done = false
+			log.Printf("[ovmigrate] rollback conflict: %s reappeared, left untouched and preserved moved bytes at %s", rec.Src, restored)
+			errs = append(errs, fmt.Errorf("rollback source %s reappeared; moved original preserved at %s", rec.Src, restored))
+			continue
+		}
+		if rerr := moveFileVerify(rec.Dst, rec.Src); rerr != nil {
+			errs = append(errs, fmt.Errorf("rollback move %s back failed: %w", rec.Rel, rerr))
 			continue
 		}
 		back, rerr := os.ReadFile(rec.Src)
 		if rerr != nil || sha256HexBytes(back) != rec.SHA256 {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("rollback byte verification failed for %s", rec.Rel)
-			}
+			errs = append(errs, fmt.Errorf("rollback byte verification failed for %s", rec.Rel))
 			continue
 		}
 		journal[j].Done = false
 	}
-	if werr := writeJSONAtomic(journalPath, journal); werr != nil && firstErr == nil {
-		firstErr = werr
+	if werr := writeMovesJournal(journalPath, backupDir, journal); werr != nil {
+		errs = append(errs, werr)
 	}
-	return firstErr
+	return errors.Join(errs...)
 }
 
 func Migrate(ctx context.Context, opts Options) (Result, error) {
@@ -647,21 +704,12 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	defer mu.Unlock()
 
 	if d, ok := readDone(donePath); ok {
-		p, _ := loadProgress(progressPath)
-		if p.Files == nil {
-			p.Files = map[string]fileProgress{}
-		}
-		uris := make([]string, 0, len(p.Memories))
-		for _, u := range p.Memories {
-			uris = append(uris, u)
-		}
-		sort.Strings(uris)
 		res.Done = true
 		res.Skipped = true
-		res.MemoryURIs = uris
 		res.BackupDir = d.BackupDir
-		res.ImportedMemories = d.Memories
-		res.UploadedFiles = len(p.Files)
+		res.MemoryURIs = []string{}
+		res.ImportedMemories = 0
+		res.UploadedFiles = 0
 		return res, nil
 	}
 
@@ -677,14 +725,93 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	}
 	saveProgress := func() error { return writeJSONAtomic(progressPath, p) }
 
+	journalPath := movesJournalPath(opts)
+	priorJournal, jerr := loadMovesJournal(journalPath)
+	if jerr != nil {
+		setLastError(donePath, safeErr(jerr))
+		return res, jerr
+	}
+
+	var adopted []moveRecord
+	adoptedDstByRel := map[string]string{}
+	priorBackupDir := ""
+	backupRoot := filepath.Join(opts.DataDir, "ov-backup")
+	for _, rec := range priorJournal.Moves {
+		if !rec.Done {
+			continue
+		}
+		if rec.Rel != "MEMORY.md" && !strings.HasPrefix(rec.Rel, "memory/") {
+			err := fmt.Errorf("ovmigrate: journal move rel not a movable legacy file: %s", rec.Rel)
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		if !persona.ValidateArchiveRel(rec.Rel) {
+			err := fmt.Errorf("ovmigrate: journal move rel invalid: %s", rec.Rel)
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		src := filepath.Clean(rec.Src)
+		wantSrc := filepath.Clean(filepath.Join(opts.LocalDir, filepath.FromSlash(rec.Rel)))
+		if src != wantSrc || !persona.PathWithinRoot(opts.LocalDir, src) {
+			err := fmt.Errorf("ovmigrate: journal move src outside LocalDir: %s", rec.Src)
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		if _, serr := os.Lstat(src); serr == nil {
+			continue
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			err := serr
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		dst := filepath.Clean(rec.Dst)
+		pb := priorJournal.BackupDir
+		if pb == "" {
+			pb = strings.TrimSuffix(dst, string(filepath.Separator)+filepath.FromSlash(rec.Rel))
+		}
+		pb = filepath.Clean(pb)
+		if !persona.PathWithinRoot(backupRoot, dst) || !persona.PathWithinRoot(pb, dst) || !persona.PathWithinRoot(backupRoot, pb) {
+			err := fmt.Errorf("ovmigrate: journal move dst outside backup root: %s", dst)
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		dstB, rerr := os.ReadFile(dst)
+		if rerr != nil || sha256HexBytes(dstB) != rec.SHA256 {
+			err := fmt.Errorf("ovmigrate: journal completed move verification failed for %s (err=%v)", dst, rerr)
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		if priorBackupDir == "" {
+			priorBackupDir = pb
+		}
+		recCopy := rec
+		recCopy.Src = src
+		recCopy.Dst = dst
+		adopted = append(adopted, recCopy)
+		adoptedDstByRel[rec.Rel] = dst
+	}
+
 	allRels, legacyMoveRels, err := collectLocalArchiveRels(opts)
 	if err != nil {
 		setLastError(donePath, safeErr(err))
 		return res, err
 	}
+	if len(adopted) > 0 {
+		seenRel := map[string]bool{}
+		for _, r := range allRels {
+			seenRel[r] = true
+		}
+		for _, a := range adopted {
+			if !seenRel[a.Rel] {
+				allRels = append(allRels, a.Rel)
+				seenRel[a.Rel] = true
+			}
+		}
+		sort.Strings(allRels)
+	}
 
 	cfgHash := migrateCfgHash(opts)
-	cacheDir := persona.SnapshotCacheDirForConfig(opts.DataDir, opts.BaseURL, opts.Account, opts.User)
+	cacheDir := persona.SnapshotCacheDirForConfig(opts.DataDir, opts.BaseURL, opts.Account, opts.User, opts.APIKey)
 	ast := &persona.ArchiveStore{
 		Client:    opts.Store,
 		Paths:     opts.Paths,
@@ -708,8 +835,13 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 		}
 		b, rerr := os.ReadFile(src)
 		if rerr != nil {
-			setLastError(donePath, safeErr(rerr))
-			return res, rerr
+			if dstBackup, ok := adoptedDstByRel[rel]; ok && errors.Is(rerr, fs.ErrNotExist) {
+				b, rerr = os.ReadFile(dstBackup)
+			}
+			if rerr != nil {
+				setLastError(donePath, safeErr(rerr))
+				return res, rerr
+			}
 		}
 		hash := sha256HexBytes(b)
 		uri, uerr := opts.Paths.ArchiveFileURI(opts.Scope, rel)
@@ -718,45 +850,54 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 			return res, uerr
 		}
 
-		if fp, ok := p.Files[rel]; ok && fp.SHA256 == hash && (fp.Status == "uploaded" || fp.Status == "exists") {
-			_, found, verr := opts.Store.ReadFile(ctx, uri)
-			if verr != nil {
-				setLastError(donePath, safeErr(verr))
-				return res, verr
-			}
-			if found {
-				res.SkippedExistingFiles++
-				continue
-			}
-		}
+		isMirrorRel := rel == "USER.md" || strings.HasPrefix(rel, "people/")
+		skippedProgress, didCreate, conflict := false, false, false
+		uerr = func() error {
+			unlock := persona.LockArchiveURI(uri)
+			defer unlock()
 
-		created, fc, werr := writeIfAbsentStore(ctx, opts.Store, rootURIFromRel(uri, rel), uri, string(b), []string{"source=alma-migrated"}, true)
-		if werr != nil {
-			setLastError(donePath, safeErr(werr))
-			return res, werr
+			if fp, ok := p.Files[rel]; ok && fp.SHA256 == hash && (fp.Status == "uploaded" || fp.Status == "exists") {
+				_, found, verr := opts.Store.ReadFile(ctx, uri)
+				if verr != nil {
+					return verr
+				}
+				if found {
+					skippedProgress = true
+					return nil
+				}
+			}
+			created, fc, werr := writeIfAbsentStore(ctx, opts.Store, rootURIFromRel(uri, rel), uri, string(b), []string{"source=alma-migrated"}, true)
+			if werr != nil {
+				return werr
+			}
+			mirror := isMirrorRel
+			isConflict := !created && isMirrorRel && fc.Content != string(b)
+			if isConflict {
+				mirror = false
+				conflict = true
+			}
+			if cerr := ast.PublishConfirmedUnlocked(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri, mirror); cerr != nil {
+				return cerr
+			}
+			didCreate = created
+			return nil
+		}()
+		if uerr != nil {
+			setLastError(donePath, safeErr(uerr))
+			return res, uerr
 		}
-		if created {
+		if skippedProgress {
+			res.SkippedExistingFiles++
+			continue
+		}
+		if didCreate {
 			res.UploadedFiles++
 			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "uploaded"}
-			if cerr := ast.ConfirmLocal(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
-				setLastError(donePath, safeErr(cerr))
-				return res, cerr
-			}
 		} else {
 			res.SkippedExistingFiles++
 			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "exists"}
-			isMirrorRel := rel == "USER.md" || strings.HasPrefix(rel, "people/")
-			if isMirrorRel && fc.Content != string(b) {
+			if conflict {
 				res.ConflictFiles++
-				if cerr := ast.RecordSnapshot(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
-					setLastError(donePath, safeErr(cerr))
-					return res, cerr
-				}
-			} else {
-				if cerr := ast.ConfirmLocal(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
-					setLastError(donePath, safeErr(cerr))
-					return res, cerr
-				}
 			}
 		}
 		if serr := saveProgress(); serr != nil {
@@ -879,46 +1020,51 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 			moves = append(moves, rel)
 		}
 	}
-	if len(moves) > 0 {
-		backupRoot := filepath.Join(opts.DataDir, "ov-backup")
+	hasMovesWork := len(moves) > 0 || len(adopted) > 0
+	var rollbackAll func(cause error) (Result, error)
+	if hasMovesWork {
 		if err := os.MkdirAll(backupRoot, 0o755); err != nil {
 			setLastError(donePath, safeErr(err))
 			return res, err
 		}
-		base := filepath.Join(backupRoot, now)
-		backupDir := base
-		for n := 1; ; n++ {
-			err := os.Mkdir(backupDir, 0o755)
-			if err == nil {
-				break
+		backupDir := priorBackupDir
+		if backupDir == "" {
+			base := filepath.Join(backupRoot, now)
+			backupDir = base
+			for n := 1; ; n++ {
+				err := os.Mkdir(backupDir, 0o755)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, fs.ErrExist) {
+					setLastError(donePath, safeErr(err))
+					return res, err
+				}
+				backupDir = base + "-" + strconv.Itoa(n)
 			}
-			if !errors.Is(err, fs.ErrExist) {
-				setLastError(donePath, safeErr(err))
-				return res, err
-			}
-			backupDir = base + "-" + strconv.Itoa(n)
+		} else if err := os.MkdirAll(backupDir, 0o755); err != nil {
+			setLastError(donePath, safeErr(err))
+			return res, err
 		}
-		journalPath := movesJournalPath(opts)
-		journal := make([]moveRecord, len(moves))
-		for i, rel := range moves {
+		journal := make([]moveRecord, 0, len(adopted)+len(moves))
+		journal = append(journal, adopted...)
+		for _, rel := range moves {
 			src := filepath.Join(opts.LocalDir, filepath.FromSlash(rel))
 			dst := filepath.Join(backupDir, filepath.FromSlash(rel))
 			b, rerr := os.ReadFile(src)
 			if rerr != nil {
-				_ = os.Remove(backupDir)
 				setLastError(donePath, safeErr(rerr))
 				return res, rerr
 			}
-			journal[i] = moveRecord{Rel: rel, Src: src, Dst: dst, SHA256: sha256HexBytes(b), Done: false}
+			journal = append(journal, moveRecord{Rel: rel, Src: src, Dst: dst, SHA256: sha256HexBytes(b), Done: false})
 		}
-		if err := writeJSONAtomic(journalPath, journal); err != nil {
+		if err := writeMovesJournal(journalPath, backupDir, journal); err != nil {
 			setLastError(donePath, safeErr(err))
 			return res, err
 		}
-		rollbackThrough := func(through int, cause error) (Result, error) {
-			rbErr := rollbackMoves(journal, through, journalPath)
-			_ = os.Remove(filepath.Join(backupDir, "memory"))
-			_ = os.Remove(backupDir)
+		res.BackupDir = backupDir
+		rollbackAll = func(cause error) (Result, error) {
+			rbErr := rollbackMoves(journal, len(journal)-1, journalPath, backupDir)
 			err := cause
 			if rbErr != nil {
 				err = errors.Join(cause, rbErr)
@@ -927,20 +1073,22 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 			return res, err
 		}
 		for i := range journal {
+			if journal[i].Done {
+				continue
+			}
 			dst := journal[i].Dst
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return rollbackThrough(i-1, err)
+				return rollbackAll(err)
 			}
 			if err := moveFn(journal[i].Src, dst); err != nil {
 				_ = os.Remove(dst)
-				return rollbackThrough(i-1, err)
+				return rollbackAll(err)
 			}
 			journal[i].Done = true
-			if err := writeJSONAtomic(journalPath, journal); err != nil {
-				return rollbackThrough(i, err)
+			if err := writeMovesJournal(journalPath, backupDir, journal); err != nil {
+				return rollbackAll(err)
 			}
 		}
-		res.BackupDir = backupDir
 	}
 
 	d := doneDoc{
@@ -952,8 +1100,16 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 		Memories:    len(p.Memories),
 	}
 	if err := writeJSONAtomic(donePath, d); err != nil {
+		if rollbackAll != nil {
+			return rollbackAll(err)
+		}
 		setLastError(donePath, safeErr(err))
 		return res, err
+	}
+	if hasMovesWork {
+		if rerr := os.Remove(journalPath); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			log.Printf("[ovmigrate] warning: completed migration but could not remove .moves.json journal %s: %v", journalPath, rerr)
+		}
 	}
 	res.Done = true
 	return res, nil
@@ -1077,6 +1233,39 @@ func ensureSafeExportParents(absDir, parentDir, realRoot string) error {
 	return nil
 }
 
+func writeExportCanonical(realRoot, rel string, data []byte) error {
+	lexParent := filepath.Join(realRoot, filepath.FromSlash(filepath.Dir(rel)))
+	if err := ensureSafeExportParents(realRoot, lexParent, realRoot); err != nil {
+		return err
+	}
+	realParent, err := filepath.EvalSymlinks(lexParent)
+	if err != nil {
+		return err
+	}
+	if !persona.PathWithinRoot(realRoot, realParent) {
+		return errors.New("ovmigrate export: resolved parent escaped real export root")
+	}
+	// I/O below touches only realParent (zero symlink components) after final containment verification.
+	f, err := os.CreateTemp(realParent, ".ov-export-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(realParent, filepath.Base(filepath.FromSlash(rel))))
+}
+
 func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 	out := ExportResult{Files: []string{}}
 	if opts.Store == nil || strings.TrimSpace(opts.Dir) == "" || strings.TrimSpace(opts.BaseURL) == "" {
@@ -1085,6 +1274,9 @@ func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 	absDir, err := filepath.Abs(opts.Dir)
 	if err != nil {
 		return out, err
+	}
+	if st, lerr := os.Lstat(absDir); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+		return out, errors.New("ovmigrate export: export dir itself is a symlink")
 	}
 	if err := os.MkdirAll(absDir, 0o755); err != nil {
 		return out, err
@@ -1106,13 +1298,9 @@ func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 		if _, verr := opts.Paths.ArchiveFileURI(opts.Scope, rel); verr != nil {
 			return out, verr
 		}
-		dst := filepath.Join(absDir, filepath.FromSlash(rel))
-		if !persona.PathWithinRoot(absDir, dst) {
+		dst := filepath.Join(realRoot, filepath.FromSlash(rel))
+		if !persona.PathWithinRoot(realRoot, dst) {
 			return out, errors.New("ovmigrate export: target path outside export dir")
-		}
-		parentDir := filepath.Dir(dst)
-		if err := ensureSafeExportParents(absDir, parentDir, realRoot); err != nil {
-			return out, err
 		}
 		uri := rootURI + "/" + rel
 		fc, found, rerr := opts.Store.ReadFile(ctx, uri)
@@ -1122,7 +1310,7 @@ func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 		if !found {
 			continue
 		}
-		if werr := writeBytesAtomic(dst, []byte(fc.Content)); werr != nil {
+		if werr := writeExportCanonical(realRoot, rel, []byte(fc.Content)); werr != nil {
 			return out, werr
 		}
 		out.Files = append(out.Files, rel)

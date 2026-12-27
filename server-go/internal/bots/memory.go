@@ -250,6 +250,9 @@ func registerMemoryRoutes(reg *router.Registry, deps RoutesDeps) {
 		if bot == nil {
 			return nil
 		}
+		if err := deps.guardBotArchive(r, nil, bot, false, false); err != nil {
+			return writeErr(w, r, err)
+		}
 		if botOVActive(bots) {
 			scope := botArchiveScope(bot)
 			res, err := readBotArchiveFile(r.Context(), bots, scope, "MEMORY.md")
@@ -278,9 +281,8 @@ func registerMemoryRoutes(reg *router.Registry, deps RoutesDeps) {
 		if bot == nil {
 			return nil
 		}
-		isTool, id := deps.readTurnAuth(r, m)
-		if isTool && (id == nil || id.BotID != bot.ID) && !(bot.IsDefault && deps.plainChatCall(r, m)) {
-			return writeErr(w, r, berr(403, "A bot may only update its own memory"))
+		if err := deps.guardBotArchive(r, m, bot, true, false); err != nil {
+			return writeErr(w, r, err)
 		}
 		content, ok := m["content"].(string)
 		if !ok {
@@ -427,21 +429,8 @@ func botArchiveStore(ctx context.Context, r *Registry) (*persona.ArchiveStore, e
 	if db == nil {
 		return nil, errors.New("bots openviking: database is not available")
 	}
-	c, paths, ns, err := persona.ResolveOVClient(ctx, db)
-	if err != nil {
-		return nil, err
-	}
 	home, _ := os.UserHomeDir()
-	dataDir := persona.ResolveDataDir()
-	return &persona.ArchiveStore{
-		Client:    c,
-		Paths:     paths,
-		Namespace: ns,
-		DataDir:   dataDir,
-		Home:      home,
-		CacheDir:  persona.ConfigCacheDirForDB(dataDir, db),
-		CfgHash:   persona.ConfigHashForDB(db),
-	}, nil
+	return persona.NewArchiveStoreForDB(ctx, db, persona.ResolveDataDir(), home)
 }
 
 func readBotArchiveFile(ctx context.Context, r *Registry, scope memscope.Scope, rel string) (persona.ArchiveReadResult, error) {
@@ -481,16 +470,19 @@ func writeBotOVError(w http.ResponseWriter, r *http.Request, err error) error {
 	return writeErr(w, r, berr(502, safeBotOVErrorText(err)))
 }
 
-func readBotUserContent(ctx context.Context, reg *Registry, bot *BotProfile) string {
-	if bot == nil || bot.IsDefault || !botOVActive(reg) {
-		if bot == nil {
-			return ""
-		}
-		return reg.ReadUser(bot)
+func readBotUserContent(ctx context.Context, reg *Registry, bot *BotProfile) (string, bool, error) {
+	if bot == nil {
+		return "", false, nil
+	}
+	if !botOVActive(reg) {
+		return reg.ReadUser(bot), true, nil
 	}
 	res, err := readBotArchiveFile(ctx, reg, botArchiveScope(bot), "USER.md")
 	if err != nil {
-		return reg.ReadUser(bot)
+		return "", false, err
 	}
-	return res.Content
+	if !res.Found {
+		return "", false, nil
+	}
+	return res.Content, true, nil
 }

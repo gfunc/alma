@@ -505,15 +505,14 @@ func (b *Bridge) GatherContext(ctx context.Context, req Request) (*Facts, error)
 	var pc *persona.Context
 	if memSource == "openviking" {
 		pReq := persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir, Isolated: req.Isolated, BotID: req.BotID}
-		cacheDir := persona.ConfigCacheDirForDB(persona.ResolveDataDir(), db)
 		if req.Isolated {
-			res, lerr := persona.LoadOV(ctx, pReq, persona.IsolatedOVDeps(cacheDir))
+			res, lerr := persona.LoadOV(ctx, pReq, persona.IsolatedOVDeps(""))
 			if lerr != nil {
 				return nil, lerr
 			}
 			pc = res.Context
 		} else {
-			deps, derr := persona.OVDepsForDB(ctx, db, cacheDir)
+			deps, derr := persona.OVDepsForDB(ctx, db, "")
 			if derr != nil {
 				return nil, derr
 			}

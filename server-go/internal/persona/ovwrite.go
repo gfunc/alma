@@ -175,8 +175,12 @@ func AtomicWriteFile(path, content string) error {
 	return writeFileAtomic(path, []byte(content), 0o644)
 }
 
+func LockLocalPath(path string) func() {
+	return lockArchiveKey("local\n" + filepath.Clean(path))
+}
+
 func UpdateLocalFile(path string, fn func(cur string, found bool) (string, error)) (string, error) {
-	unlock := lockArchiveKey("local\n" + filepath.Clean(path))
+	unlock := LockLocalPath(path)
 	defer unlock()
 	b, err := os.ReadFile(path)
 	found := true
@@ -312,13 +316,6 @@ func (s *ArchiveStore) cacheDirFor(scope memscope.Scope) string {
 	return ArchiveScopeCacheDir(s.dataDir(), scope)
 }
 
-func (s *ArchiveStore) lockNamespace() string {
-	if s.Namespace != "" {
-		return s.Namespace
-	}
-	return s.Paths.UserID
-}
-
 func (s *ArchiveStore) uriFor(scope memscope.Scope, rel string) (string, error) {
 	if scope.Kind == memscope.ScopeBot && (scope.BotID == "" || !turnauth.ValidateBotID(scope.BotID)) {
 		return "", &ArchiveBadRequestError{Msg: "invalid botId"}
@@ -331,7 +328,12 @@ func (s *ArchiveStore) uriFor(scope memscope.Scope, rel string) (string, error) 
 }
 
 func (s *ArchiveStore) uriLockKey(uri string) string {
-	return "ov-uri\n" + s.lockNamespace() + "\n" + uri
+	return "ov-uri\n" + uri
+}
+
+// LockArchiveURI shares ArchiveStore's process-local per-URI mutex so migration serializes with API writes on one key.
+func LockArchiveURI(uri string) func() {
+	return lockArchiveKey("ov-uri\n" + uri)
 }
 
 func (s *ArchiveStore) ConfirmLocal(scope memscope.Scope, rel, content string, version int64, uri string) error {
@@ -360,6 +362,14 @@ func (s *ArchiveStore) RecordSnapshot(scope memscope.Scope, rel, content string,
 	return s.persistSnapshotOnly(scope, rel, content, version, uri)
 }
 
+// PublishConfirmedUnlocked persists a confirmed snapshot/mirror while caller holds LockArchiveURI(uri).
+func (s *ArchiveStore) PublishConfirmedUnlocked(scope memscope.Scope, rel, content string, version int64, uri string, mirror bool) error {
+	if mirror {
+		return s.persistConfirmedWithPrefix(scope, rel, content, version, uri, "pre-preserve-")
+	}
+	return s.persistSnapshotOnly(scope, rel, content, version, uri)
+}
+
 func (s *ArchiveStore) persistSnapshotOnly(scope memscope.Scope, rel, content string, version int64, uri string) error {
 	cacheDir := s.cacheDirFor(scope)
 	manifestMu.Lock()
@@ -370,15 +380,26 @@ func (s *ArchiveStore) persistSnapshotOnly(scope memscope.Scope, rel, content st
 		entries = map[string]ovSnapEntry{}
 	}
 	if rel == "MEMORY.md" || strings.HasPrefix(rel, "memory/") {
-		if err := writeFileAtomic(filepath.Join(cacheDir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+		if err := writeFileAtomic(SnapshotFilePath(cacheDir, uri, rel), []byte(content), 0o644); err != nil {
 			return err
 		}
 	}
+	bumpSnapshotGenLocked(cacheDir, uri)
 	entries[uri] = ovSnapEntry{Content: content, Found: true, Version: version}
 	return writeOVSnapManifest(cacheDir, entries)
 }
 
 func (s *ArchiveStore) persistConfirmed(scope memscope.Scope, rel, content string, version int64, uri string) error {
+	return s.persistConfirmedWithPrefix(scope, rel, content, version, uri, "pre-preserve-")
+}
+
+func (s *ArchiveStore) persistConfirmedWithPrefix(scope memscope.Scope, rel, content string, version int64, uri, backupPrefix string) error {
+	mp, isMirror := archiveMirrorPath(s.homeDir(), scope, rel)
+	if isMirror {
+		if err := checkMirrorManagedDirs(s.homeDir(), scope, mp); err != nil {
+			return err
+		}
+	}
 	if err := s.persistSnapshotOnly(scope, rel, content, version, uri); err != nil {
 		return err
 	}
@@ -387,9 +408,17 @@ func (s *ArchiveStore) persistConfirmed(scope memscope.Scope, rel, content strin
 		_ = writeLastPathsUserIDUnlocked(s.cacheDirFor(scope), s.Paths.UserID)
 		lastPathsMu.Unlock()
 	}
-	mp, isMirror := archiveMirrorPath(s.homeDir(), scope, rel)
 	if !isMirror {
 		return nil
+	}
+	if localB, lerr := os.ReadFile(mp); lerr == nil {
+		if entry, hasEntry := readSidecarEntry(s.dataDir(), mp); !hasEntry || entry.SHA256 != sha256HexBytes(localB) {
+			if berr := backupLocalMirrorBeforeSync(s.dataDir(), rel, localB, backupPrefix); berr != nil {
+				return berr
+			}
+		}
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return lerr
 	}
 	if err := writeFileAtomic(mp, []byte(content), 0o644); err != nil {
 		return err
@@ -410,6 +439,39 @@ func (s *ArchiveStore) persistConfirmedRetry(scope memscope.Scope, rel, content 
 		perr = s.persistConfirmed(scope, rel, content, version, uri)
 	}
 	return perr
+}
+
+func checkMirrorManagedDirs(home string, scope memscope.Scope, mp string) error {
+	cfgRoot := filepath.Join(home, ".config", "alma")
+	dirs := []string{}
+	switch scope.Kind {
+	case memscope.ScopeBot:
+		botsDir := filepath.Join(cfgRoot, "bots")
+		dirs = append(dirs, botsDir, filepath.Join(botsDir, scope.BotID))
+		if filepath.Base(filepath.Dir(mp)) == "people" {
+			dirs = append(dirs, filepath.Join(botsDir, scope.BotID, "people"))
+		}
+	default:
+		if filepath.Base(filepath.Dir(mp)) == "people" {
+			dirs = append(dirs, filepath.Join(cfgRoot, "people"))
+		}
+	}
+	for _, d := range dirs {
+		st, err := os.Lstat(d)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("mirror managed directory is a symlink: " + d)
+		}
+		if !st.IsDir() {
+			return errors.New("mirror managed directory is not a directory: " + d)
+		}
+	}
+	return nil
 }
 
 func writeSidecarEntry(dataDir, mirrorPath string, entry userMirrorSyncEntry) error {
@@ -539,7 +601,7 @@ func OwnerMirrorValid(mirrorPath, dataDir string) bool {
 	}
 	db := openRODBCached(filepath.Join(dataDir, store.DBFile))
 	if db == nil {
-		return true
+		return false
 	}
 	src, err := MemorySourceFromDBE(db)
 	if err != nil {
@@ -666,6 +728,34 @@ func (s *ArchiveStore) PutIfVersion(ctx context.Context, scope memscope.Scope, r
 	return archiveWriteResultFrom(rel, uri, fc.Content, fc.TimestampVersion, perr), nil
 }
 
+func (s *ArchiveStore) unsyncedLocalBase(scope memscope.Scope, rel string) (string, bool) {
+	mp, ok := archiveMirrorPath(s.homeDir(), scope, rel)
+	if !ok {
+		return "", false
+	}
+	st, err := os.Lstat(mp)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", false
+	}
+	b, err := os.ReadFile(mp)
+	if err != nil || strings.TrimSpace(string(b)) == "" {
+		return "", false
+	}
+	if entry, hasEntry := readSidecarEntry(s.dataDir(), mp); hasEntry && entry.SHA256 == sha256HexBytes(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
+func archiveRetryWait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(archiveConflictBackoff):
+		return nil
+	}
+}
+
 func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel string, tags []string, fn func(cur string, found bool) (string, error)) (ArchiveWriteResult, error) {
 	if s.Client == nil || fn == nil {
 		return ArchiveWriteResult{}, errors.New("archive store client and update function are required")
@@ -684,19 +774,38 @@ func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel str
 			return ArchiveWriteResult{}, rerr
 		}
 		base := ""
+		mergeFound := found
 		if found {
 			base = cur.Content
+		} else if attempt == 0 {
+			if lb, ok := s.unsyncedLocalBase(scope, rel); ok {
+				base = lb
+				mergeFound = true
+			}
 		}
-		next, ferr := fn(base, found)
+		next, ferr := fn(base, mergeFound)
 		if ferr != nil {
 			return ArchiveWriteResult{}, &ArchiveBadRequestError{Msg: ferr.Error()}
 		}
-		var exp *int64
+		var wfc openviking.FileContent
+		var werr error
 		if found {
 			v := cur.TimestampVersion
-			exp = &v
+			wfc, werr = s.Client.WriteFile(ctx, uri, next, "replace", tags, true, &v)
+		} else {
+			var created bool
+			created, wfc, werr = writeIfAbsentViaClient(ctx, s.Client, uri, rel, next, tags)
+			if werr == nil && !created {
+				lastErr = errors.New("archive file created concurrently during update")
+				if attempt < archiveMaxConflictRetries {
+					if werr := archiveRetryWait(ctx); werr != nil {
+						return ArchiveWriteResult{}, werr
+					}
+					continue
+				}
+				return ArchiveWriteResult{}, &ArchiveConflictError{Err: lastErr}
+			}
 		}
-		wfc, werr := s.Client.WriteFile(ctx, uri, next, "replace", tags, true, exp)
 		if werr == nil {
 			perr := s.persistConfirmedRetry(scope, rel, wfc.Content, wfc.TimestampVersion, uri)
 			return archiveWriteResultFrom(rel, uri, wfc.Content, wfc.TimestampVersion, perr), nil
@@ -705,10 +814,8 @@ func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel str
 		var vc *openviking.VersionConflictError
 		if errors.As(werr, &vc) {
 			if attempt < archiveMaxConflictRetries {
-				select {
-				case <-ctx.Done():
-					return ArchiveWriteResult{}, ctx.Err()
-				case <-time.After(archiveConflictBackoff):
+				if werr := archiveRetryWait(ctx); werr != nil {
+					return ArchiveWriteResult{}, werr
 				}
 				continue
 			}
@@ -752,6 +859,10 @@ func (s *ArchiveStore) Append(ctx context.Context, scope memscope.Scope, rel, te
 		base := ""
 		if found {
 			base = cur.Content
+		} else if attempt == 0 {
+			if lb, ok := s.unsyncedLocalBase(scope, rel); ok {
+				base = lb
+			}
 		}
 		chunk := text
 		if !strings.HasSuffix(chunk, "\n") {
@@ -768,8 +879,12 @@ func (s *ArchiveStore) Append(ctx context.Context, scope memscope.Scope, rel, te
 			exp := cur.TimestampVersion
 			wfc, werr = s.Client.WriteFile(ctx, uri, chunk, "append", tags, true, &exp)
 		} else {
+			createContent := expectedNext
+			if createContent == "" {
+				createContent = chunk
+			}
 			var created bool
-			created, wfc, werr = writeIfAbsentViaClient(ctx, s.Client, uri, rel, chunk, tags)
+			created, wfc, werr = writeIfAbsentViaClient(ctx, s.Client, uri, rel, createContent, tags)
 			if werr == nil && !created {
 				if attempt < archiveMaxConflictRetries {
 					continue
@@ -843,23 +958,12 @@ func (s *ArchiveStore) SyncMirror(ctx context.Context, scope memscope.Scope, rel
 	}
 
 	if found {
-		mp, isMirror := archiveMirrorPath(s.homeDir(), scope, rel)
-		if isMirror {
-			localB, lerr := os.ReadFile(mp)
-			if lerr == nil {
-				localSHA := sha256HexBytes(localB)
-				entry, hasEntry := readSidecarEntry(s.dataDir(), mp)
-				if !hasEntry || entry.SHA256 != localSHA {
-					if berr := backupLocalMirrorBeforeSync(s.dataDir(), rel, localB); berr != nil {
-						return ArchiveReadResult{}, berr
-					}
-				}
-			} else if !errors.Is(lerr, fs.ErrNotExist) {
-				return ArchiveReadResult{}, lerr
-			}
-		}
 		res := ArchiveReadResult{Rel: rel, URI: uri, Content: fc.Content, Found: true, Version: fc.TimestampVersion}
-		return res, s.persistConfirmedRetry(scope, rel, fc.Content, fc.TimestampVersion, uri)
+		perr := s.persistConfirmedWithPrefix(scope, rel, fc.Content, fc.TimestampVersion, uri, "pre-sync-preserve-")
+		if perr != nil {
+			perr = s.persistConfirmedWithPrefix(scope, rel, fc.Content, fc.TimestampVersion, uri, "pre-sync-preserve-")
+		}
+		return res, perr
 	}
 
 	if err := s.markLocalAbsent(scope, rel, uri, false); err != nil {
@@ -874,12 +978,16 @@ func (s *ArchiveStore) SyncMirror(ctx context.Context, scope memscope.Scope, rel
 	return ArchiveReadResult{Rel: rel, URI: uri, Content: content, Found: false, Version: 0}, nil
 }
 
-func backupLocalMirrorBeforeSync(dataDir, rel string, localB []byte) error {
+func backupLocalMirrorBeforeSync(dataDir, rel string, localB []byte, prefix ...string) error {
+	pfx := "pre-sync-preserve-"
+	if len(prefix) > 0 && prefix[0] != "" {
+		pfx = prefix[0]
+	}
 	backupRoot := filepath.Join(dataDir, "ov-backup")
 	if err := os.MkdirAll(backupRoot, 0o755); err != nil {
 		return fmt.Errorf("pre-sync local backup failed: %w", err)
 	}
-	baseName := "pre-sync-preserve-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	baseName := pfx + time.Now().UTC().Format("20060102T150405.000000000Z")
 	var backupDir string
 	for n := 0; ; n++ {
 		name := baseName
@@ -924,13 +1032,14 @@ func (s *ArchiveStore) markLocalAbsent(scope memscope.Scope, rel, uri string, re
 		entries = map[string]ovSnapEntry{}
 	}
 	delete(entries, uri)
+	bumpSnapshotGenLocked(cacheDir, uri)
 	err = writeOVSnapManifest(cacheDir, entries)
 	manifestMu.Unlock()
 	if err != nil {
 		return err
 	}
 	if rel == "MEMORY.md" || strings.HasPrefix(rel, "memory/") {
-		if rerr := os.Remove(filepath.Join(cacheDir, filepath.FromSlash(rel))); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		if rerr := os.Remove(SnapshotFilePath(cacheDir, uri, rel)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			return rerr
 		}
 	}

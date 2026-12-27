@@ -22,6 +22,55 @@ import (
 	"github.com/yetone/alma/server-go/internal/store"
 )
 
+func createOwnerTestDB(t *testing.T, dataDir string) {
+	t.Helper()
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(dataDir, store.DBFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, settings_data TEXT NOT NULL)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+}
+
+func TestU4R2MirrorManagedDirSymlinkRefused(t *testing.T) {
+	home, dataDir := setupOVIsolatedHome(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	outside := t.TempDir()
+	peopleLink := filepath.Join(home, ".config", "alma", "people")
+	if err := os.MkdirAll(filepath.Dir(peopleLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, peopleLink); err != nil {
+		t.Fatal(err)
+	}
+	st := &ArchiveStore{
+		Client:   newU4r2MemStore(),
+		Paths:    memscope.Paths{UserID: "u4r2symuser"},
+		DataDir:  dataDir,
+		Home:     home,
+		CacheDir: filepath.Join(dataDir, "ov-cache", "u4r2sym16"),
+		CfgHash:  "cfgsym",
+	}
+	res, err := st.Write(ctx, memscope.Scope{Kind: memscope.ScopeDefault}, "people/symperson.md", "MUST_NOT_LAND_IN_TARGET_DIR", nil)
+	if err != nil && !res.Committed {
+		t.Fatalf("unexpected pre-commit error before OV write: %v", err)
+	}
+	if res.Synced {
+		t.Errorf("mirror write into symlinked people dir must report synced=false, got %+v", res)
+	}
+	ents, rerr := os.ReadDir(outside)
+	if rerr != nil || len(ents) != 0 {
+		t.Errorf("symlink target dir received bytes despite managed-dir symlink refusal: ents=%v err=%v", ents, rerr)
+	}
+}
+
 type u4r2MemStore struct {
 	mu    sync.Mutex
 	files map[string]openviking.FileContent

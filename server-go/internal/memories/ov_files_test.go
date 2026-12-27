@@ -237,7 +237,7 @@ func TestOVUserAndArchiveHTTPWriteThroughRealOV(t *testing.T) {
 	if _, err := os.Stat(legacyLocalMem); !os.IsNotExist(err) {
 		t.Fatalf("MEMORY.md snapshot write must not clobber or create legacy ~/.config/alma/MEMORY.md: %v", err)
 	}
-	snapMem := filepath.Join(persona.ConfigCacheDirForDB(f.dataDir, f.db), "MEMORY.md")
+	snapMem := persona.SnapshotFilePath(persona.ConfigCacheDirForDB(f.dataDir, f.db), memURI, "MEMORY.md")
 	if b, err := os.ReadFile(snapMem); err != nil || string(b) != mfc.Content {
 		t.Fatalf("MEMORY.md snapshot in ov-cache missing or bytes differ: %q err=%v", b, err)
 	}
@@ -344,7 +344,7 @@ func TestOVArchiveHTTPFailureMirrorUnchangedAnd503Readback(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("daily append healthy seed = %d %s, want 200", st, raw)
 	}
-	snapDaily := filepath.Join(persona.ConfigCacheDirForDB(f.dataDir, f.db), dailyRel)
+	snapDaily := persona.SnapshotFilePath(persona.ConfigCacheDirForDB(f.dataDir, f.db), dailyURI, dailyRel)
 	beforeSnap, err := os.ReadFile(snapDaily)
 	if err != nil {
 		t.Fatalf("daily snapshot must exist after confirmed append: %v", err)

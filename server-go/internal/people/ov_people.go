@@ -173,24 +173,11 @@ func (s *Service) ovArchiveStore(ctx context.Context, scope memscope.Scope, dir 
 	if db == nil {
 		return nil, errors.New("people openviking: database is not available")
 	}
-	c, paths, ns, err := persona.ResolveOVClient(ctx, db)
-	if err != nil {
-		return nil, err
-	}
 	home := archiveHomeForDir(dir)
 	if scope.Kind == memscope.ScopeBot {
 		home, _ = os.UserHomeDir()
 	}
-	dataDir := persona.ResolveDataDir()
-	return &persona.ArchiveStore{
-		Client:    c,
-		Paths:     paths,
-		Namespace: ns,
-		DataDir:   dataDir,
-		Home:      home,
-		CacheDir:  persona.ConfigCacheDirForDB(dataDir, db),
-		CfgHash:   persona.ConfigHashForDB(db),
-	}, nil
+	return persona.NewArchiveStoreForDB(ctx, db, persona.ResolveDataDir(), home)
 }
 
 func safePeopleOVError(err error) string {
@@ -371,8 +358,8 @@ func (s *Service) ovPut(w http.ResponseWriter, r *http.Request, name string, bod
 	return nil
 }
 
-func (s *Service) ovDelete(w http.ResponseWriter, r *http.Request, name string) error {
-	scope, dir, ok := s.resolvePeopleScope(w, r, nil)
+func (s *Service) ovDelete(w http.ResponseWriter, r *http.Request, name string, in *jsonx.Object) error {
+	scope, dir, ok := s.resolvePeopleScope(w, r, in)
 	if !ok {
 		return nil
 	}

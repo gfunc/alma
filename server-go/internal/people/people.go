@@ -14,6 +14,7 @@
 package people
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -72,7 +73,7 @@ func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodGet, "/api/people/:name", Group, false, s.get)
 	r.Handle(http.MethodPut, "/api/people/:name", Group, true, s.put)
 	r.Handle(http.MethodDelete, "/api/people/:name/avatar", Group, false, s.deleteAvatar)
-	r.Handle(http.MethodDelete, "/api/people/:name", Group, false, s.delete)
+	r.Handle(http.MethodDelete, "/api/people/:name", Group, true, s.delete)
 	r.Handle(http.MethodGet, "/api/people/:name/avatar", Group, false, s.getAvatar)
 	r.Handle(http.MethodPost, "/api/people/:name/avatar", Group, true, s.uploadAvatar)
 }
@@ -182,6 +183,93 @@ func BuildFrontmatter(fm *jsonx.Object) (string, bool) {
 		return "", true
 	}
 	return strings.Join(append(lines, "---"), "\n") + "\n", true
+}
+
+// mergeFrontmatterFields updates only named top-level key: value lines so YAML lists, comments, and body bytes survive.
+func mergeFrontmatterFields(raw string, updates map[string]string) string {
+	if len(updates) == 0 {
+		return raw
+	}
+	lines := strings.SplitAfter(raw, "\n")
+	lineEnding := func(s string) string {
+		if strings.HasSuffix(s, "\r\n") {
+			return "\r\n"
+		}
+		return "\n"
+	}
+	nl := "\n"
+	trimEol := func(s string) string { return strings.TrimRight(s, "\r\n") }
+	formatLine := func(k, v, ending string) string { return k + ": " + jsonx.MarshalString(v) + ending }
+
+	remaining := make(map[string]string, len(updates))
+	for k, v := range updates {
+		remaining[k] = v
+	}
+	applyLine := func(l string) string {
+		end := lineEnding(l)
+		trimmed := trimEol(l)
+		if trimmed == "" || strings.HasPrefix(trimmed, " ") || strings.HasPrefix(trimmed, "\t") || strings.HasPrefix(trimmed, "#") {
+			return l
+		}
+		idx := strings.Index(trimmed, ":")
+		if idx <= 0 {
+			return l
+		}
+		key := trimmed[:idx]
+		if strings.TrimSpace(key) != key {
+			return l
+		}
+		v, ok := remaining[key]
+		if !ok {
+			return l
+		}
+		delete(remaining, key)
+		return formatLine(key, v, end)
+	}
+
+	if len(lines) > 0 && trimEol(lines[0]) == "---" {
+		closeIdx := -1
+		for i := 1; i < len(lines); i++ {
+			if trimEol(lines[i]) == "---" {
+				closeIdx = i
+				break
+			}
+		}
+		if closeIdx > 0 {
+			nl = lineEnding(lines[closeIdx])
+			var b strings.Builder
+			b.WriteString(lines[0])
+			for i := 1; i < closeIdx; i++ {
+				b.WriteString(applyLine(lines[i]))
+			}
+			keys := make([]string, 0, len(remaining))
+			for k := range remaining {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				b.WriteString(formatLine(k, remaining[k], nl))
+			}
+			for i := closeIdx; i < len(lines); i++ {
+				b.WriteString(lines[i])
+			}
+			return b.String()
+		}
+	}
+
+	keys := make([]string, 0, len(remaining))
+	for k := range remaining {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var head strings.Builder
+	head.WriteString("---\n")
+	for _, k := range keys {
+		head.WriteString(formatLine(k, remaining[k], nl))
+	}
+	head.WriteString("---\n")
+	head.WriteString(raw)
+	return head.String()
 }
 
 // readPerson is readPersonFile: (nil, nil) when there is no <name>.md.
@@ -358,7 +446,10 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 	if hasRaw {
 		payload = rawVal
 	}
-	if err := os.WriteFile(p, []byte(payload), 0o666); err != nil {
+	unlock := persona.LockLocalPath(p)
+	werr := persona.AtomicWriteFile(p, payload)
+	unlock()
+	if werr != nil {
 		return httpx.ErrDefer // nothing written (a name the OS refuses): Node's 500
 	}
 	if hasRaw || scope.Kind == memscope.ScopeBot {
@@ -406,19 +497,31 @@ func success(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, r, 200, o)
 }
 
-func (s *Service) delete(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+func (s *Service) delete(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	name, ok := param(w, r)
 	if !ok {
 		return nil
 	}
-	if s.ovActive() {
-		return s.ovDelete(w, r, name)
+	var in *jsonx.Object
+	if len(bytes.TrimSpace(body)) > 0 {
+		parsed, ok := httpx.JSONBody(r, body, over)
+		if !ok {
+			httpx.Error(w, r, 400, "Invalid JSON body")
+			return nil
+		}
+		in = parsed
 	}
-	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if s.ovActive() {
+		return s.ovDelete(w, r, name, in)
+	}
+	_, dir, ok := s.resolvePeopleScope(w, r, in)
 	if !ok {
 		return nil
 	}
-	paths := append([]string{filepath.Join(dir, name+".md")}, avatarPaths(dir, name)...)
+	mdPath := filepath.Join(dir, name+".md")
+	unlock := persona.LockLocalPath(mdPath)
+	defer unlock()
+	paths := append([]string{mdPath}, avatarPaths(dir, name)...)
 	if err := removeAll(paths); err != nil {
 		if errors.Is(err, httpx.ErrDefer) {
 			return err

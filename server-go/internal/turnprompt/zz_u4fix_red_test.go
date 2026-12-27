@@ -3,9 +3,7 @@ package turnprompt
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -376,8 +374,7 @@ func TestU4FixOVDepsBudgetFloorRemovalAndConfigErrorDegrade(t *testing.T) {
 		_, _ = c.WriteFile(ctx, memURI, "CFG_ERR_MEM_MARKER body line\n", "replace", nil, true, nil)
 
 		baseTrim := strings.TrimRight(p.srv.URL, "/")
-		sum := sha256.Sum256([]byte(baseTrim + "\n\n"))
-		cfgDir := filepath.Join(dataDir, "ov-cache", hex.EncodeToString(sum[:])[:16])
+		cfgDir := persona.SnapshotCacheDirForConfig(dataDir, baseTrim, "", "", "")
 		warm, werr := persona.LoadOV(ctx, persona.Request{Today: "2026-12-27", Yesterday: "2026-12-26"}, persona.OVDeps{
 			Reader: persona.NewOVBatchReader(c), Paths: paths, Timeout: 3 * time.Second, CacheDir: cfgDir,
 		})

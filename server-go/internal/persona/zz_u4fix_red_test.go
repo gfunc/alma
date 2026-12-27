@@ -180,8 +180,9 @@ func TestU4FixOwnerMirrorSidecarBindingLocalChecks(t *testing.T) {
 		"rel":     "USER.md",
 		"cfgHash": "cfg-bind-1",
 	})
+	createOwnerTestDB(t, dataDir)
 	if !OwnerMirrorValid(mirror, dataDir) {
-		t.Fatal("control: well-formed sidecar with cfgHash and matching scope/URI/hash must be valid when no DB overrides")
+		t.Fatal("control: well-formed sidecar with cfgHash and matching scope/URI/hash must be valid when DB source has no OV override")
 	}
 
 	writeSidecar(map[string]any{

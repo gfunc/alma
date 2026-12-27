@@ -372,7 +372,8 @@ func TestLoadOVThreeTierUserTable(t *testing.T) {
 				t.Fatalf("UserMdMissing = %v, want %v", res.Context.UserMdMissing, tc.wantMiss)
 			}
 			if tc.files[memURI] != "" {
-				if _, err := os.Stat(filepath.Join(deps.CacheDir, "MEMORY.md")); err != nil {
+				memCandURI, _ := paths.ArchiveFileURI(memoryScopeForReq(req), "MEMORY.md")
+				if _, err := os.Stat(SnapshotFilePath(deps.CacheDir, memCandURI, "MEMORY.md")); err != nil {
 					t.Fatalf("healthy LoadOV did not write snapshot MEMORY.md under CacheDir: %v", err)
 				}
 			}
@@ -495,7 +496,7 @@ func TestLoadOVByteIdenticalDegradedAndIsolated(t *testing.T) {
 	if err != nil || normal.Degraded || normal.Context == nil {
 		t.Fatalf("normal LoadOV failed: err=%v degraded=%v", err, normal.Degraded)
 	}
-	snapToday := filepath.Join(cacheDir, "memory", today+".md")
+	snapToday := SnapshotFilePath(cacheDir, todayURI, "memory/"+today+".md")
 	if b, err := os.ReadFile(snapToday); err != nil || string(b) != longToday {
 		t.Fatalf("snapshot daily note must hold full OV bytes at %s: len=%d err=%v", snapToday, len(b), err)
 	}
@@ -626,7 +627,7 @@ func TestArchiveStoreConcurrentDailyAppendAndMemory409Retry(t *testing.T) {
 			t.Fatalf("OV daily marker %q count = %d, want 1", m, got)
 		}
 	}
-	snapPath := filepath.Join(ArchiveScopeCacheDir(dataDir, scope), dailyRel)
+	snapPath := SnapshotFilePath(ArchiveScopeCacheDir(dataDir, scope), dailyURI, dailyRel)
 	snapBytes, err := os.ReadFile(snapPath)
 	if err != nil || string(snapBytes) != fc.Content {
 		t.Fatalf("daily local snapshot bytes != OV bytes at %s: err=%v", snapPath, err)
@@ -699,7 +700,7 @@ func TestArchiveStoreConcurrentDailyAppendAndMemory409Retry(t *testing.T) {
 			t.Fatalf("MEMORY.md line %q count != 1 after 409 retries: %q", line, memFC.Content)
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(ArchiveScopeCacheDir(dataDir, scope), "MEMORY.md")); err != nil || string(b) != memFC.Content {
+	if b, err := os.ReadFile(SnapshotFilePath(ArchiveScopeCacheDir(dataDir, scope), memURI, "MEMORY.md")); err != nil || string(b) != memFC.Content {
 		t.Fatalf("MEMORY.md snapshot != OV after concurrent updates: %q err=%v", b, err)
 	}
 	if inj409.Load() != 0 {
@@ -725,6 +726,7 @@ func TestArchiveStoreWriteReadbackErrorNeverBlindRetries(t *testing.T) {
 	if b, err := os.ReadFile(mirrorPath); err != nil || string(b) != "ORIGINAL_USER_BYTES" {
 		t.Fatalf("initial mirror: %q %v", b, err)
 	}
+	createOwnerTestDB(t, dataDir)
 	if !OwnerMirrorValid(mirrorPath, dataDir) {
 		t.Fatal("mirror should be valid after confirmed OV write")
 	}
@@ -804,7 +806,7 @@ func TestArchiveStoreDailyAppendReadbackReconcilesWithoutDuplicate(t *testing.T)
 	if err != nil || !found || strings.Count(fc.Content, "APPEND_ONCE_MARKER") != 1 {
 		t.Fatalf("OV append marker count != 1: found=%v content=%q err=%v", found, fc.Content, err)
 	}
-	snap := filepath.Join(ArchiveScopeCacheDir(dataDir, scope), rel)
+	snap := SnapshotFilePath(ArchiveScopeCacheDir(dataDir, scope), uri, rel)
 	if b, rerr := os.ReadFile(snap); rerr != nil || string(b) != fc.Content {
 		t.Fatalf("snapshot after append reconcile != OV: %q err=%v", b, rerr)
 	}
@@ -849,6 +851,7 @@ func TestOwnerMirrorValidFailClosed(t *testing.T) {
 	if _, err := st.Write(context.Background(), scope, "USER.md", want, nil); err != nil {
 		t.Fatalf("synced mirror write: %v", err)
 	}
+	createOwnerTestDB(t, dataDir)
 	start := time.Now()
 	if !OwnerMirrorValid(mirror, dataDir) {
 		t.Fatal("synced mirror with matching sidecar hash must be valid")

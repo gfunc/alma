@@ -20,7 +20,7 @@ func (a *App) applyMemSource(st *memState, v string) {
 	if v == "mcp" && s.str("memory.mcpServer") == "" && len(st.mcpServers) > 0 {
 		s.set("memory.mcpServer", st.mcpServers[0])
 	}
-	a.memRefresh(st)
+	s.pendingSourceRefresh = st
 }
 
 func ovExportExclusionNotice() string {

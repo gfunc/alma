@@ -2,7 +2,6 @@ package people
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -187,9 +186,9 @@ func (s *Service) fromTeam(w http.ResponseWriter, r *http.Request, body []byte, 
 	if ov {
 		return s.fromTeamOV(w, r, in, *entry, teamName, name)
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	_, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
 	}
 	if !exists(dir) {
 		if err := os.MkdirAll(dir, 0o777); err != nil {
@@ -263,25 +262,17 @@ func (s *Service) fromTeamOV(w http.ResponseWriter, r *http.Request, in *jsonx.O
 	if teamName != "" {
 		defaultContent = `Member of the "` + teamName + `" team.` + "\n"
 	}
+	updates := map[string]string{"team_member_id": entry.id}
+	if teamName != "" {
+		updates["team"] = teamName
+	}
 	foundInOV := false
 	res, uerr := st.Update(ctx, scope, rel, nil, func(cur string, found bool) (string, error) {
 		foundInOV = found
-		fm := jsonx.NewObject()
-		content := defaultContent
-		if found && strings.TrimSpace(cur) != "" {
-			prevFm, body := ParseFrontmatter(cur)
-			fm = prevFm.Clone()
-			content = body
+		if found {
+			return mergeFrontmatterFields(cur, updates), nil
 		}
-		fm.Set("team_member_id", entry.id)
-		if teamName != "" {
-			fm.Set("team", teamName)
-		}
-		fmStr, ok := BuildFrontmatter(fm)
-		if !ok {
-			return "", errors.New("invalid frontmatter values")
-		}
-		return fmStr + content, nil
+		return mergeFrontmatterFields("---\n---\n"+defaultContent, updates), nil
 	})
 	if uerr != nil {
 		ovPeopleWriteError(w, r, uerr)

@@ -231,8 +231,8 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 		{URI: botAURI, Path: filepath.Join(home, ".config", "alma", "bots", "botLiveA", "USER.md")},
 		{URI: botBURI, Path: filepath.Join(home, ".config", "alma", "bots", "botLiveB", "USER.md")},
 		{URI: pplURI, Path: filepath.Join(home, ".config", "alma", "people", personName+".md")},
-		{URI: memURI, Path: filepath.Join(persona.ConfigCacheDirForDB(dataDir, db), "MEMORY.md")},
-		{URI: dailyURI, Path: filepath.Join(persona.ConfigCacheDirForDB(dataDir, db), "memory", "2026-12-27.md")},
+		{URI: memURI, Path: persona.SnapshotFilePath(persona.ConfigCacheDirForDB(dataDir, db), memURI, "MEMORY.md")},
+		{URI: dailyURI, Path: persona.SnapshotFilePath(persona.ConfigCacheDirForDB(dataDir, db), dailyURI, "memory/2026-12-27.md")},
 	}
 	pyRun(t, pyCompare, rawURL, key, pyChecks1, "PY_OV_VERIFY_ALL_OK=True")
 

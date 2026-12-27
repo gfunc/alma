@@ -11,6 +11,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/openviking"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
+	"github.com/yetone/alma/server-go/internal/store"
 )
 
 func TestExistingUserProfileReaderReadsSyncedMirror(t *testing.T) {
@@ -61,6 +62,17 @@ func TestExistingUserProfileReaderReadsSyncedMirror(t *testing.T) {
 	mirrorPath := filepath.Join(home, ".config", "alma", "USER.md")
 	if got := personal.UserProfile(); got != want {
 		t.Fatalf("existing personal.UserProfile reader must read mirror bytes: got %q want %q", got, want)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	odb, oerr := store.Open(filepath.Join(dataDir, store.DBFile))
+	if oerr != nil {
+		t.Fatal(oerr)
+	}
+	t.Cleanup(func() { _ = odb.Close() })
+	if _, oerr := odb.Exec(`CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, settings_data TEXT NOT NULL)`); oerr != nil {
+		t.Fatal(oerr)
 	}
 	if !persona.OwnerMirrorValid(mirrorPath, dataDir) {
 		t.Fatal("mirror written from OV confirmation must pass OwnerMirrorValid")

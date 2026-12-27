@@ -1,3 +1,6 @@
+import os from 'os';
+import path from 'path';
+
 export const OV_PEOPLE_GO_SERVED_MSG = 'OpenViking people profiles are served by the Go people backend';
 export const OV_PEOPLE_FORWARD_HEADER = 'x-alma-ov-people-forward';
 
@@ -64,9 +67,11 @@ export async function forwardOpenVikingPeopleToGo(opts: ForwardOpenVikingPeopleO
     const botId = pickHeader(opts.reqHeaders, 'x-alma-bot-id');
     const turnToken = pickHeader(opts.reqHeaders, 'x-alma-turn-token');
     const toolCallId = pickHeader(opts.reqHeaders, 'x-alma-tool-call-id');
+    const threadId = pickHeader(opts.reqHeaders, 'x-alma-thread-id');
     if (botId) headers['X-Alma-Bot-Id'] = botId;
     if (turnToken) headers['X-Alma-Turn-Token'] = turnToken;
     if (toolCallId) headers['X-Alma-Tool-Call-Id'] = toolCallId;
+    if (threadId) headers['X-Alma-Thread-Id'] = threadId;
 
     const method = (opts.method || 'GET').toUpperCase();
     const init: RequestInit = {
@@ -129,6 +134,22 @@ export async function forwardOpenVikingPeopleToGo(opts: ForwardOpenVikingPeopleO
             body: { error: err instanceof Error ? err.message : String(err) },
         };
     }
+}
+
+export function nodePeopleDirForRequest(getDefaultDir: () => string, botIdRaw: unknown, home?: string): string {
+    if (botIdRaw === undefined || botIdRaw === '' || botIdRaw === 'alma') {
+        return getDefaultDir();
+    }
+    if (typeof botIdRaw !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(botIdRaw) || botIdRaw === '..') {
+        const err = new Error('Invalid botId') as Error & { status?: number };
+        err.status = 400;
+        throw err;
+    }
+    return path.join(home ?? os.homedir(), '.config', 'alma', 'bots', botIdRaw, 'people');
+}
+
+export function isPeopleBadRequestError(err: unknown): boolean {
+    return Boolean(err && typeof err === 'object' && (err as { status?: unknown }).status === 400);
 }
 
 export function applyPeoplePutBody(existingRaw: string | null, body: unknown, buildFrontmatter: (fm: Record<string, string>) => string): string {

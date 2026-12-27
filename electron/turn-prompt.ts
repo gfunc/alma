@@ -198,13 +198,20 @@ function shellFact(): BasePromptFacts['shell'] {
     return { type: sh.type, path: sh.path, pwsh: isPwsh(sh.path) };
 }
 
-function threadBotIDForPrompt(threadId: string): string | null {
+export function threadBotIDForPrompt(threadId: string): string | null {
     if (!threadId) return null;
     try {
         const sqlite = databaseService.getSqlite?.();
         if (!sqlite) return null;
         const row = sqlite.prepare('SELECT id FROM bots WHERE dm_thread_id = ? LIMIT 1').get(threadId) as { id?: unknown } | undefined;
-        return row && typeof row.id === 'string' && row.id ? row.id : null;
+        if (row && typeof row.id === 'string' && row.id) return row.id;
+        const trow = sqlite.prepare('SELECT metadata FROM chat_threads WHERE id = ? LIMIT 1').get(threadId) as { metadata?: unknown } | undefined;
+        if (trow && typeof trow.metadata === 'string' && trow.metadata) {
+            const meta = JSON.parse(trow.metadata) as { botChat?: { botId?: unknown } } | null;
+            const bid = meta?.botChat?.botId;
+            if (typeof bid === 'string' && bid) return bid;
+        }
+        return null;
     } catch {
         return null;
     }

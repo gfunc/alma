@@ -125,21 +125,7 @@ func (s *Service) ovArchiveStore(ctx context.Context) (*persona.ArchiveStore, er
 	if db == nil {
 		return nil, errors.New("openviking archive: database is not available")
 	}
-	b, err := s.ovBackendFor(ctx, db)
-	if err != nil {
-		return nil, err
-	}
-	home, _ := os.UserHomeDir()
-	dataDir := persona.ResolveDataDir()
-	return &persona.ArchiveStore{
-		Client:    b.client,
-		Paths:     b.paths,
-		Namespace: b.scopeKey,
-		DataDir:   dataDir,
-		Home:      home,
-		CacheDir:  persona.ConfigCacheDirForDB(dataDir, db),
-		CfgHash:   persona.ConfigHashForDB(db),
-	}, nil
+	return persona.NewArchiveStoreForDB(ctx, db, persona.ResolveDataDir(), "")
 }
 
 func bodyStringOr(in *jsonx.Object, r *http.Request, key string) string {
@@ -344,8 +330,12 @@ func parseExpectedVersionVal(v any) (int64, bool) {
 
 func expectedVersionFromBody(w http.ResponseWriter, r *http.Request, in *jsonx.Object) (*int64, bool, bool) {
 	v, exists := in.Get("expectedVersion")
-	if !exists || v == nil {
+	if !exists {
 		return nil, false, true
+	}
+	if v == nil {
+		httpx.JSON(w, r, 400, map[string]any{"error": "expectedVersion must be a nonnegative integer when present"})
+		return nil, false, false
 	}
 	n, ok := parseExpectedVersionVal(v)
 	if !ok {
@@ -356,9 +346,31 @@ func expectedVersionFromBody(w http.ResponseWriter, r *http.Request, in *jsonx.O
 }
 
 func (s *Service) ovUserGet(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
-	scope, _, ok := s.resolveOVArchiveScope(w, r, nil)
-	if !ok {
-		return nil
+	var scope memscope.Scope
+	if r.URL.Query().Get("global") == "1" {
+		// Read-only owner lookup for group replies; writes stay token-scoped and user-only.
+		if qb := strings.TrimSpace(r.URL.Query().Get("botId")); qb != "" && turnauth.NormalizeBotID(qb) != "" {
+			httpx.JSON(w, r, 400, map[string]any{"error": "global=1 cannot be combined with a non-default botId"})
+			return nil
+		}
+		dec := turnauth.AuthorizeScope(turnauth.ScopeInput{
+			Token:      r.Header.Get("X-Alma-Turn-Token"),
+			ToolCallID: r.Header.Get("X-Alma-Tool-Call-Id"),
+			ThreadID:   strings.TrimSpace(r.Header.Get("X-Alma-Thread-Id")),
+		}, turnauth.Verify, func(tid string) (string, bool, bool) {
+			return s.threadBotForPlainChat(r.Context(), tid)
+		})
+		if !dec.OK {
+			httpx.JSON(w, r, dec.Status, map[string]any{"error": dec.Err})
+			return nil
+		}
+		scope = memscope.Scope{Kind: memscope.ScopeDefault}
+	} else {
+		var ok bool
+		scope, _, ok = s.resolveOVArchiveScope(w, r, nil)
+		if !ok {
+			return nil
+		}
 	}
 	home, _ := os.UserHomeDir()
 	if !s.ovActive() {
@@ -435,6 +447,10 @@ func (s *Service) ovUserPut(w http.ResponseWriter, r *http.Request, body []byte,
 	}
 	home, _ := os.UserHomeDir()
 	if !s.ovActive() {
+		if hasExp {
+			httpx.JSON(w, r, 409, map[string]any{"error": "Memory source changed, reload before saving"})
+			return nil
+		}
 		p, err := ovLocalArchivePath(home, scope, "USER.md")
 		if err != nil {
 			httpx.Error(w, r, 400, safeOVFileErr(err))
@@ -618,6 +634,10 @@ func (s *Service) ovFilePut(w http.ResponseWriter, r *http.Request, body []byte,
 	}
 	home, _ := os.UserHomeDir()
 	if !s.ovActive() {
+		if hasExp {
+			httpx.JSON(w, r, 409, map[string]any{"error": "Memory source changed, reload before saving"})
+			return nil
+		}
 		p, err := ovLocalArchivePath(home, scope, rel)
 		if err != nil {
 			httpx.Error(w, r, 400, safeOVFileErr(err))

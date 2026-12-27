@@ -161,7 +161,7 @@ func TestOVMigrateIdempotentPartialFailureAndExport(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, settings_data TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	ovSettingsJSON, err := json.Marshal(map[string]any{"memory": map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": rawURL}}})
+	ovSettingsJSON, err := json.Marshal(map[string]any{"memory": map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": rawURL, "apiKey": key}}})
 	if err != nil {
 		t.Fatal(err)
 	}

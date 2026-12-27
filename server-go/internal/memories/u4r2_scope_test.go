@@ -272,6 +272,9 @@ func TestU4R2APIKeyRotationAndSettingsSnapshot(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Setenv("ALMA_DATA_DIR", filepath.Join(home, "data"))
+		if err := os.MkdirAll(filepath.Join(home, "data"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		db, err := store.Open(filepath.Join(home, "data", store.DBFile))
 		if err != nil {
 			t.Fatal(err)

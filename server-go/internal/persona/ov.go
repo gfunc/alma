@@ -185,26 +185,95 @@ func CacheDirForRequest(dataDir string, req Request) string {
 	return ArchiveScopeCacheDir(dataDir, memoryScopeForReq(req))
 }
 
-func ConfigHash(baseURL, account, user string) string {
-	sum := sha256.Sum256([]byte(strings.TrimRight(strings.TrimSpace(baseURL), "/") + "\n" + account + "\n" + user))
+func ConfigHashForSettings(baseURL, account, user, apiKey string) string {
+	keySum := sha256.Sum256([]byte(apiKey))
+	payload := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "\n" + account + "\n" + user + "\n" + hex.EncodeToString(keySum[:])
+	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])
+}
+
+func ConfigHash(baseURL, account, user string) string {
+	return ConfigHashForSettings(baseURL, account, user, "")
 }
 
 func ConfigHashForDB(db *sql.DB) string {
 	v := ovSettingsFromDB(db)
-	return ConfigHash(v.baseURL, v.account, v.user)
+	return ConfigHashForSettings(v.baseURL, v.account, v.user, v.apiKey)
 }
 
-func SnapshotCacheDirForConfig(dataDir, baseURL, account, user string) string {
+func SnapshotCacheDirForConfig(dataDir, baseURL, account, user string, apiKey ...string) string {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = ResolveDataDir()
 	}
-	return filepath.Join(dataDir, "ov-cache", ConfigHash(baseURL, account, user)[:16])
+	k := ""
+	if len(apiKey) > 0 {
+		k = apiKey[0]
+	}
+	return filepath.Join(dataDir, "ov-cache", ConfigHashForSettings(baseURL, account, user, k)[:16])
 }
 
 func ConfigCacheDirForDB(dataDir string, db *sql.DB) string {
 	v := ovSettingsFromDB(db)
-	return SnapshotCacheDirForConfig(dataDir, v.baseURL, v.account, v.user)
+	return SnapshotCacheDirForConfig(dataDir, v.baseURL, v.account, v.user, v.apiKey)
+}
+
+type OVSettingsSnapshot struct {
+	BaseURL, APIKey, Account, User string
+	PersonaTimeout                 time.Duration
+}
+
+func OVSettingsSnapshotFromDB(db *sql.DB) OVSettingsSnapshot {
+	v := ovSettingsFromDB(db)
+	return OVSettingsSnapshot{BaseURL: v.baseURL, APIKey: v.apiKey, Account: v.account, User: v.user, PersonaTimeout: v.personaTimeout}
+}
+
+func (s OVSettingsSnapshot) values() ovSettingsValues {
+	return ovSettingsValues{baseURL: s.BaseURL, apiKey: s.APIKey, account: s.Account, user: s.User, personaTimeout: s.PersonaTimeout}
+}
+
+func CacheDirForSettingsSnapshot(dataDir string, s OVSettingsSnapshot) string {
+	return SnapshotCacheDirForConfig(dataDir, s.BaseURL, s.Account, s.User, s.APIKey)
+}
+
+// SnapshotFilePath keys full snapshot hint files by full URI so bots sharing a config never share MEMORY.md or daily files.
+func SnapshotFilePath(cacheDir, uri, rel string) string {
+	sum := sha256.Sum256([]byte(uri))
+	base := filepath.Base(filepath.FromSlash(rel))
+	if base == "" || base == "." || strings.ContainsAny(base, `/\`) {
+		base = "snapshot.md"
+	}
+	return filepath.Join(cacheDir, "uri-files", hex.EncodeToString(sum[:])[:16], base)
+}
+
+var (
+	snapGenMu sync.Mutex
+	snapGens  = map[string]uint64{}
+)
+
+func snapGenKey(cacheDir, uri string) string { return cacheDir + "\n" + uri }
+
+func captureSnapshotGens(cacheDir string, cands []ovCandidate) map[string]uint64 {
+	snapGenMu.Lock()
+	defer snapGenMu.Unlock()
+	out := make(map[string]uint64, len(cands))
+	for _, c := range cands {
+		if c.ok {
+			out[c.uri] = snapGens[snapGenKey(cacheDir, c.uri)]
+		}
+	}
+	return out
+}
+
+func snapshotGenUnchanged(cacheDir, uri string, want uint64) bool {
+	snapGenMu.Lock()
+	defer snapGenMu.Unlock()
+	return snapGens[snapGenKey(cacheDir, uri)] == want
+}
+
+func bumpSnapshotGenLocked(cacheDir, uri string) {
+	snapGenMu.Lock()
+	snapGens[snapGenKey(cacheDir, uri)]++
+	snapGenMu.Unlock()
 }
 
 func LoadOV(ctx context.Context, req Request, deps OVDeps) (OVLoadResult, error) {
@@ -264,9 +333,11 @@ func LoadOV(ctx context.Context, req Request, deps OVDeps) (OVLoadResult, error)
 		uris = append(uris, c.uri)
 	}
 
+	var gens map[string]uint64
 	if !allOK {
 		degraded = true
 	} else {
+		gens = captureSnapshotGens(cacheDir, cands)
 		bctx, cancel := context.WithTimeout(ctx, budget)
 		ch := make(chan map[string]FileResult, 1)
 		go func() { ch <- deps.Reader.ReadBatch(bctx, uris) }()
@@ -300,18 +371,18 @@ func LoadOV(ctx context.Context, req Request, deps OVDeps) (OVLoadResult, error)
 		if err != nil {
 			return OVLoadResult{}, err
 		}
-	} else if perr := persistHealthyOVSnapshot(cacheDir, deps.Paths, cands, vals); perr != nil {
+	} else if perr := persistHealthyOVSnapshot(cacheDir, deps.Paths, cands, vals, gens); perr != nil {
 		log.Printf("[persona] OV snapshot persist warning: %v", perr)
 	}
 
 	c := &Context{}
-	if err := assembleOVInto(c, cfg, req, memScope, cacheDir, userCands, vals); err != nil {
+	if err := assembleOVInto(c, cfg, req, memScope, deps.Paths, cacheDir, userCands, vals); err != nil {
 		return OVLoadResult{}, err
 	}
 	return OVLoadResult{Context: c, Degraded: degraded}, nil
 }
 
-func assembleOVInto(c *Context, cfg string, req Request, memScope memscope.Scope, cacheDir string, userCands []ovCandidate, vals map[string]FileResult) error {
+func assembleOVInto(c *Context, cfg string, req Request, memScope memscope.Scope, paths memscope.Paths, cacheDir string, userCands []ovCandidate, vals map[string]FileResult) error {
 	owner := map[string]string{}
 	botSelected := false
 	for _, uc := range userCands {
@@ -345,7 +416,8 @@ func assembleOVInto(c *Context, cfg string, req Request, memScope memscope.Scope
 	c.UserMdMissing = len(owner) == 0 && !botSelected
 
 	var parts []string
-	memSnap := filepath.Join(cacheDir, "MEMORY.md")
+	memURI, _ := paths.ArchiveFileURI(memScope, "MEMORY.md")
+	memSnap := SnapshotFilePath(cacheDir, memURI, "MEMORY.md")
 	if fr, ok := vals[ovCandID(memScope, "MEMORY.md")]; ok && fr.Err == nil {
 		content := jsonx.TrimJS(fr.Content)
 		if (content != "" && !strings.HasPrefix(content, "# MEMORY.md")) || strings.Count(content, "\n")+1 > 4 {
@@ -356,12 +428,14 @@ func assembleOVInto(c *Context, cfg string, req Request, memScope memscope.Scope
 		if d[1] == "" {
 			continue
 		}
-		fr, ok := vals[ovCandID(memScope, "memory/"+d[1]+".md")]
+		rel := "memory/" + d[1] + ".md"
+		fr, ok := vals[ovCandID(memScope, rel)]
 		if !ok || fr.Err != nil {
 			continue
 		}
 		if content := jsonx.TrimJS(fr.Content); content != "" {
-			p := filepath.Join(cacheDir, "memory", d[1]+".md")
+			dayURI, _ := paths.ArchiveFileURI(memScope, rel)
+			p := SnapshotFilePath(cacheDir, dayURI, rel)
 			tail, err := tailOfDailyNote(content, dailyMax[d[0]], p)
 			if err != nil {
 				tail = tailDailyNoteSafe(content, dailyMax[d[0]], p)
@@ -415,13 +489,14 @@ func tailDailyNoteSafe(content string, max int, path string) string {
 		" if you need them, and move anything worth keeping into MEMORY.md.]\n" + string(utf16.Decode(tail))
 }
 
-func persistHealthyOVSnapshot(cacheDir string, paths memscope.Paths, cands []ovCandidate, vals map[string]FileResult) error {
+func persistHealthyOVSnapshot(cacheDir string, paths memscope.Paths, cands []ovCandidate, vals map[string]FileResult, gens map[string]uint64) error {
 	manifestMu.Lock()
 	defer manifestMu.Unlock()
 	entries, err := readOVSnapManifestUnlocked(cacheDir)
 	if err != nil {
 		return err
 	}
+	publish := make([]ovCandidate, 0, len(cands))
 	for _, c := range cands {
 		if !c.ok {
 			continue
@@ -430,21 +505,19 @@ func persistHealthyOVSnapshot(cacheDir string, paths memscope.Paths, cands []ovC
 		if fr.Err != nil {
 			continue
 		}
+		if !snapshotGenUnchanged(cacheDir, c.uri, gens[c.uri]) {
+			continue
+		}
+		publish = append(publish, c)
 		if c.rel == "MEMORY.md" || strings.HasPrefix(c.rel, "memory/") {
-			p := filepath.Join(cacheDir, filepath.FromSlash(c.rel))
+			p := SnapshotFilePath(cacheDir, c.uri, c.rel)
 			if err := writeFileAtomic(p, []byte(fr.Content), 0o644); err != nil {
 				return err
 			}
 		}
 	}
-	for _, c := range cands {
-		if !c.ok {
-			continue
-		}
+	for _, c := range publish {
 		fr := vals[c.id]
-		if fr.Err != nil {
-			continue
-		}
 		entries[c.uri] = ovSnapEntry{Content: fr.Content, Found: true}
 	}
 	if err := writeOVSnapManifest(cacheDir, entries); err != nil {
@@ -798,7 +871,11 @@ func ovClientFor(cfg ovSettingsValues) (*openviking.Client, *ovResolvedClient, e
 }
 
 func ovConfigCacheDir(cfg ovSettingsValues) string {
-	return SnapshotCacheDirForConfig(ResolveDataDir(), cfg.baseURL, cfg.account, cfg.user)
+	return SnapshotCacheDirForConfig(ResolveDataDir(), cfg.baseURL, cfg.account, cfg.user, cfg.apiKey)
+}
+
+func cfgHashOf(cfg ovSettingsValues) string {
+	return ConfigHashForSettings(cfg.baseURL, cfg.account, cfg.user, cfg.apiKey)
 }
 
 func recordIdentityOnEntry(e *ovResolvedClient, cacheDir string, id openviking.Identity, cfg ovSettingsValues) memscope.Paths {
@@ -808,41 +885,71 @@ func recordIdentityOnEntry(e *ovResolvedClient, cacheDir string, id openviking.I
 	e.paths = p
 	e.scopeKey = cfg.baseURL + "\n" + id.AccountID + "\n" + id.UserID
 	ovClientMu.Unlock()
-	saveLastPathsForConfig(cacheDir, id.UserID, ConfigHash(cfg.baseURL, cfg.account, cfg.user))
+	saveLastPathsForConfig(cacheDir, id.UserID, cfgHashOf(cfg))
 	return p
 }
 
-// ResolveOVClient returns a shared OV client and resolved user paths for writes.
-func ResolveOVClient(ctx context.Context, db *sql.DB) (*openviking.Client, memscope.Paths, string, error) {
-	cfg := ovSettingsFromDB(db)
+func resolveOVClientForValues(ctx context.Context, cfg ovSettingsValues) (*openviking.Client, memscope.Paths, string, error) {
 	c, e, err := ovClientFor(cfg)
 	if err != nil {
 		return nil, memscope.Paths{}, "", err
 	}
+	cacheDir := ovConfigCacheDir(cfg)
 	ovClientMu.Lock()
 	cached := e.identity
 	p := e.paths
 	sk := e.scopeKey
 	ovClientMu.Unlock()
 	if cached {
-		saveLastPathsForConfig(ovConfigCacheDir(cfg), p.UserID, ConfigHash(cfg.baseURL, cfg.account, cfg.user))
+		saveLastPathsForConfig(cacheDir, p.UserID, cfgHashOf(cfg))
 		return c, p, sk, nil
 	}
 	id, err := c.Identity(ctx)
 	if err != nil {
 		return nil, memscope.Paths{}, "", err
 	}
-	p = recordIdentityOnEntry(e, ovConfigCacheDir(cfg), id, cfg)
+	p = recordIdentityOnEntry(e, cacheDir, id, cfg)
 	ovClientMu.Lock()
 	sk = e.scopeKey
 	ovClientMu.Unlock()
 	return c, p, sk, nil
 }
 
+// ResolveOVClient returns a shared OV client and resolved user paths for writes.
+func ResolveOVClient(ctx context.Context, db *sql.DB) (*openviking.Client, memscope.Paths, string, error) {
+	return resolveOVClientForValues(ctx, ovSettingsFromDB(db))
+}
+
+// NewArchiveStoreForDB binds client, paths, cache dir, and cfgHash to one settings snapshot so a
+// mid-request settings change cannot publish client A bytes under config B's cache identity.
+func NewArchiveStoreForDB(ctx context.Context, db *sql.DB, dataDir, home string) (*ArchiveStore, error) {
+	cfg := ovSettingsFromDB(db)
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = ResolveDataDir()
+	}
+	if strings.TrimSpace(home) == "" {
+		home, _ = os.UserHomeDir()
+	}
+	c, paths, ns, err := resolveOVClientForValues(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	cacheDir := SnapshotCacheDirForConfig(dataDir, cfg.baseURL, cfg.account, cfg.user, cfg.apiKey)
+	return &ArchiveStore{
+		Client:    c,
+		Paths:     paths,
+		Namespace: ns,
+		DataDir:   dataDir,
+		Home:      home,
+		CacheDir:  cacheDir,
+		CfgHash:   cfgHashOf(cfg),
+	}, nil
+}
+
 func OVDepsForDB(ctx context.Context, db *sql.DB, cacheDir string) (OVDeps, error) {
 	cfg := ovSettingsFromDB(db)
 	if cacheDir == "" {
-		cacheDir = SnapshotCacheDirForConfig(ResolveDataDir(), cfg.baseURL, cfg.account, cfg.user)
+		cacheDir = SnapshotCacheDirForConfig(ResolveDataDir(), cfg.baseURL, cfg.account, cfg.user, cfg.apiKey)
 	}
 	lastUID := loadLastPathsUserID(cacheDir)
 	lastPaths := memscope.Paths{UserID: lastUID}
@@ -870,7 +977,7 @@ func OVDepsForDB(ctx context.Context, db *sql.DB, cacheDir string) (OVDeps, erro
 	ovClientMu.Unlock()
 	if known {
 		if p.UserID != "" {
-			saveLastPathsForConfig(cacheDir, p.UserID, ConfigHash(cfg.baseURL, cfg.account, cfg.user))
+			saveLastPathsForConfig(cacheDir, p.UserID, cfgHashOf(cfg))
 		}
 		rem := time.Until(deadline)
 		if rem < time.Millisecond {
@@ -882,14 +989,15 @@ func OVDepsForDB(ctx context.Context, db *sql.DB, cacheDir string) (OVDeps, erro
 	idCtx, cancel := context.WithDeadline(ctx, deadline)
 	id, ierr := c.Identity(idCtx)
 	cancel()
-	rem := time.Until(deadline)
 	if ierr == nil {
 		p = recordIdentityOnEntry(e, cacheDir, id, cfg)
+		rem := time.Until(deadline)
 		if rem < time.Millisecond {
 			return OVDeps{Reader: errorBatchReader{err: context.DeadlineExceeded}, Paths: p, Timeout: time.Millisecond, CacheDir: cacheDir}, nil
 		}
 		return OVDeps{Reader: NewOVBatchReader(c), Paths: p, Timeout: rem, CacheDir: cacheDir}, nil
 	}
+	rem := time.Until(deadline)
 	if rem < time.Millisecond {
 		rem = time.Millisecond
 	}
@@ -902,6 +1010,18 @@ func OVDepsForDB(ctx context.Context, db *sql.DB, cacheDir string) (OVDeps, erro
 }
 
 func serveOVHTTP(w http.ResponseWriter, r *http.Request, req Request) {
+	if req.Isolated {
+		w.Header().Set("Content-Type", "application/json")
+		res, err := LoadOV(r.Context(), req, IsolatedOVDeps(""))
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]string{"fallback": err.Error()})
+			return
+		}
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(map[string]any{"result": res.Context})
+		return
+	}
 	db := OpenAppDB(os.Getenv("ALMA_DATA_DIR"))
 	if db == nil || MemorySourceFromDB(db) != "openviking" {
 		c, err := Load(req)
@@ -915,22 +1035,10 @@ func serveOVHTTP(w http.ResponseWriter, r *http.Request, req Request) {
 		_ = enc.Encode(map[string]any{"result": c})
 		return
 	}
-	cacheDir := ConfigCacheDirForDB(ResolveDataDir(), db)
 	w.Header().Set("Content-Type", "application/json")
-	if req.Isolated {
-		res, err := LoadOV(r.Context(), req, IsolatedOVDeps(cacheDir))
-		if err != nil {
-			_ = json.NewEncoder(w).Encode(map[string]string{"fallback": err.Error()})
-			return
-		}
-		enc := json.NewEncoder(w)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(map[string]any{"result": res.Context})
-		return
-	}
-	deps, derr := OVDepsForDB(r.Context(), db, cacheDir)
+	deps, derr := OVDepsForDB(r.Context(), db, "")
 	if derr != nil {
-		deps = OVDeps{Reader: errorBatchReader{err: derr}, Paths: memscope.Paths{UserID: "unknown"}, Timeout: defaultOVPersonaTimeout, CacheDir: cacheDir}
+		deps = OVDeps{Reader: errorBatchReader{err: derr}, Paths: memscope.Paths{UserID: "unknown"}, Timeout: defaultOVPersonaTimeout, CacheDir: deps.CacheDir}
 	}
 	res, err := LoadOV(r.Context(), req, deps)
 	if err != nil {
