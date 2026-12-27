@@ -185,7 +185,6 @@ func deleteOVTestURIs(t *testing.T, c *openviking.Client, uris ...string) {
 	}
 }
 
-// Narrow fault proxy forwarding to real OV unless hook returns status > 0.
 type personaNarrowProxy struct {
 	srv *httptest.Server
 }
@@ -778,7 +777,7 @@ func TestArchiveStoreDailyAppendReadbackReconcilesWithoutDuplicate(t *testing.T)
 
 	var writeN, readN atomic.Int32
 	proxy := newPersonaNarrowProxy(t, rawURL, func(r *http.Request, body []byte) (int, string) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/content/write") {
+		if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/api/v1/content/write") || strings.HasSuffix(r.URL.Path, "/api/v1/content/batch-write")) {
 			writeN.Add(1)
 			return 0, ""
 		}

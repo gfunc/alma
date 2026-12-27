@@ -454,6 +454,7 @@ type Request struct {
 	ACP               bool    `json:"acp"`
 	SoulPath          string  `json:"soulPath,omitempty"`
 	MemoryDir         string  `json:"memoryDir,omitempty"`
+	BotID             string  `json:"botId,omitempty"`
 	BotIdentityPrompt string  `json:"botIdentityPrompt,omitempty"`
 	Isolated          bool    `json:"isolated,omitempty"`
 }
@@ -503,19 +504,27 @@ func (b *Bridge) GatherContext(ctx context.Context, req Request) (*Facts, error)
 	memSource := persona.MemorySourceFromDB(db)
 	var pc *persona.Context
 	if memSource == "openviking" {
-		pReq := persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir, Isolated: req.Isolated}
-		cacheDir := persona.CacheDirForRequest(persona.ResolveDataDir(), pReq)
-		deps, derr := persona.OVDepsForDB(ctx, db, cacheDir)
-		if derr != nil {
-			return nil, derr
-		}
-		res, lerr := persona.LoadOV(ctx, pReq, deps)
-		if lerr != nil {
-			return nil, lerr
-		}
-		pc = res.Context
-		if res.Degraded {
-			log.Printf("[turnprompt] OV persona context degraded for thread %s (using local snapshots)", req.ThreadID)
+		pReq := persona.Request{WorkspacePath: req.WorkspacePath, Today: ymd(now), Yesterday: ymd(now.Add(-24 * time.Hour)), SoulPath: req.SoulPath, MemoryDir: req.MemoryDir, Isolated: req.Isolated, BotID: req.BotID}
+		cacheDir := persona.ConfigCacheDirForDB(persona.ResolveDataDir(), db)
+		if req.Isolated {
+			res, lerr := persona.LoadOV(ctx, pReq, persona.IsolatedOVDeps(cacheDir))
+			if lerr != nil {
+				return nil, lerr
+			}
+			pc = res.Context
+		} else {
+			deps, derr := persona.OVDepsForDB(ctx, db, cacheDir)
+			if derr != nil {
+				return nil, derr
+			}
+			res, lerr := persona.LoadOV(ctx, pReq, deps)
+			if lerr != nil {
+				return nil, lerr
+			}
+			pc = res.Context
+			if res.Degraded {
+				log.Printf("[turnprompt] OV persona context degraded for thread %s (using local snapshots)", req.ThreadID)
+			}
 		}
 	} else {
 		load := persona.Load
@@ -540,6 +549,10 @@ func (b *Bridge) GatherContext(ctx context.Context, req Request) (*Facts, error)
 		}
 		moodCtx = *mc
 	}
+	botIdentityPrompt := req.BotIdentityPrompt
+	if memSource == "openviking" && botIdentityPrompt != "" {
+		botIdentityPrompt = BotIdentityPromptForSource(botIdentityPrompt, req.MemoryDir, true)
+	}
 	f := &Facts{
 		ThreadID:          req.ThreadID,
 		WorkspacePath:     req.WorkspacePath,
@@ -550,7 +563,7 @@ func (b *Bridge) GatherContext(ctx context.Context, req Request) (*Facts, error)
 		ACP:               req.ACP,
 		Persona:           personaCtx,
 		Mood:              moodCtx,
-		BotIdentityPrompt: req.BotIdentityPrompt,
+		BotIdentityPrompt: botIdentityPrompt,
 		Isolated:          req.Isolated,
 		MemorySource:      memSource,
 	}
