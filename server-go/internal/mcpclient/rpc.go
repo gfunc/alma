@@ -345,20 +345,26 @@ func datedProtocolVersion(v string) bool {
 // to try. A version the server lists in data.supported comes first (ours
 // before others), then our older ones, newest first.
 func nextProtocolVersion(err error, tried map[string]bool) string {
-	if !strings.Contains(strings.ToLower(err.Error()), "protocol version") {
+	var listed []string
+	var pv interface{ ProtocolVersions() []string }
+	if errors.As(err, &pv) {
+		listed = pv.ProtocolVersions()
+	}
+	if len(listed) == 0 && !strings.Contains(strings.ToLower(err.Error()), "protocol version") {
 		var me *McpError
 		if !errors.As(err, &me) || !strings.Contains(strings.ToLower(jsonx.MarshalString(me.Data)), "protocolversion") {
 			return ""
 		}
 	}
-	var listed []string
-	var me *McpError
-	if errors.As(err, &me) {
-		if d, ok := jsonx.AsObject(me.Data); ok {
-			if arr, ok := d.Val("supported").([]any); ok {
-				for _, x := range arr {
-					if s, ok := x.(string); ok && datedProtocolVersion(s) {
-						listed = append(listed, s)
+	if len(listed) == 0 {
+		var me *McpError
+		if errors.As(err, &me) {
+			if d, ok := jsonx.AsObject(me.Data); ok {
+				if arr, ok := d.Val("supported").([]any); ok {
+					for _, x := range arr {
+						if s, ok := x.(string); ok && datedProtocolVersion(s) {
+							listed = append(listed, s)
+						}
 					}
 				}
 			}

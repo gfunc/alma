@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,7 +121,7 @@ func (t *sseTransport) run(base *url.URL, settle func(error)) {
 		}
 		if resp.StatusCode != 200 {
 			resp.Body.Close()
-			if resp.StatusCode == 401 && t.oauth != nil && !authed {
+			if resp.StatusCode == 401 && t.oauth != nil && !authed && t.name != "openviking" {
 				rmu, scope, _ := wwwAuthenticate(resp)
 				result, err := t.oauth.Auth(t.ctx, t.name, t.url, t.remote.headers, rmu, scope)
 				if err != nil {
@@ -132,6 +134,10 @@ func (t *sseTransport) run(base *url.URL, settle func(error)) {
 				}
 				authed = true
 				continue
+			}
+			if resp.StatusCode == 401 && t.name == "openviking" {
+				settle(errors.New("openviking MCP authentication failed (HTTP 401): check memory.openviking.apiKey"))
+				return
 			}
 			// A non-200 answer fails the connection for good.
 			settle(&sseError{fmt.Sprintf("Non-200 status code (%d)", resp.StatusCode)})
@@ -229,7 +235,7 @@ func (t *sseTransport) post(ctx context.Context, msg *jsonx.Object, authed bool)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == 401 && t.oauth != nil && !authed {
+		if resp.StatusCode == 401 && t.oauth != nil && !authed && t.name != "openviking" {
 			rmu, scope, _ := wwwAuthenticate(resp)
 			result, err := t.oauth.Auth(ctx, t.name, t.url, t.remote.headers, rmu, scope)
 			if err != nil {
@@ -240,7 +246,11 @@ func (t *sseTransport) post(ctx context.Context, msg *jsonx.Object, authed bool)
 			}
 			return t.post(ctx, msg, true)
 		}
-		return fmt.Errorf("Error POSTing to endpoint (HTTP %d): %s", resp.StatusCode, readText(resp))
+		if resp.StatusCode == 401 && t.name == "openviking" {
+			return errors.New("openviking MCP authentication failed (HTTP 401): check memory.openviking.apiKey")
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return errors.New(non2xxPostError("Error POSTing to endpoint", resp.StatusCode, strings.ToValidUTF8(string(b), "�"), t.remote.headers, t.name))
 	}
 	return nil
 }

@@ -65,6 +65,9 @@ type Service struct {
 	// Dingtalk sends to DingTalk (yetone/alma-releases#960): the robot is
 	// Go's alone, so its answer is final.
 	Dingtalk func(ctx context.Context, req *jsonx.Object) (out *jsonx.Object, ok bool)
+	// Wecom sends with Go's WeCom AI Bot service. A wecom request never
+	// falls through to Telegram or Node when the bot is disconnected.
+	Wecom func(ctx context.Context, req *jsonx.Object) (out *jsonx.Object, ok bool)
 }
 
 // kinds are the routes.
@@ -92,7 +95,7 @@ func (s *Service) Register(r *router.Registry) {
 }
 
 // platforms are the ones a send-text may name.
-var platforms = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true}
+var platforms = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "wecom": true}
 
 // POST /api/chat/:chatId/send-text: {text, platform?} sends the text as it
 // is (no model, no file; newlines kept) — `alma send text`. A WeChat chat
@@ -101,7 +104,7 @@ var platforms = map[string]bool{"telegram": true, "discord": true, "feishu": tru
 // the channel; left out, the chat's mapping decides, and a WeChat user id
 // (…@im.wechat) that has none is still WeChat's, not Telegram's.
 func (s *Service) text(w http.ResponseWriter, r *http.Request, raw []byte, over bool) error {
-	if s.Send == nil || s.DB == nil {
+	if s.DB == nil {
 		return httpx.ErrDefer
 	}
 	in, ok := body(r, raw, over)
@@ -167,15 +170,15 @@ func body(r *http.Request, raw []byte, over bool) (*jsonx.Object, bool) {
 const platformSQL = `SELECT platform FROM channel_mappings WHERE external_chat_id = ? AND is_active = 1 LIMIT 1`
 
 // Platform is detectPlatformForChatId: the active mapping's platform when
-// it is discord, feishu, lark, weixin or dingtalk; else weixin for a WeChat
-// user id (…@im.wechat), dingtalk for a DingTalk group (cid…), else
+// it is discord, feishu, lark, weixin, dingtalk or wecom; else weixin for a
+// WeChat user id (…@im.wechat), dingtalk for a DingTalk group (cid…), else
 // telegram (a lookup error included, as Node swallows it).
 func Platform(ctx context.Context, db *sql.DB, chatID string) string {
 	var v any
 	if err := db.QueryRowContext(ctx, platformSQL, chatID).Scan(&v); err == nil {
 		if p, ok := v.(string); ok {
 			switch p {
-			case "discord", "feishu", "lark", "weixin", "dingtalk":
+			case "discord", "feishu", "lark", "weixin", "dingtalk", "wecom":
 				return p
 			}
 		}
@@ -200,6 +203,7 @@ var inactive = map[string]string{
 	"telegram": "Telegram bot not active",
 	"weixin":   "WeChat bot not active",
 	"dingtalk": "DingTalk bot not active",
+	"wecom":    "WeCom bot not connected",
 }
 
 // telegramChat is `Number(raw)` with the route's `!chatId || isNaN(chatId)`
@@ -217,7 +221,7 @@ func telegramChat(raw string) (n float64, ok, deferIt bool) {
 }
 
 func (s *Service) platformSend(w http.ResponseWriter, r *http.Request, raw []byte, over bool, kind string) error {
-	if s.Send == nil || s.DB == nil {
+	if s.DB == nil {
 		return httpx.ErrDefer
 	}
 	in, ok := body(r, raw, over)
@@ -234,7 +238,19 @@ func (s *Service) platformSend(w http.ResponseWriter, r *http.Request, raw []byt
 	if db == nil {
 		return httpx.ErrDefer
 	}
-	platform := Platform(r.Context(), db, rawChat)
+	explicit, _ := in.Val("platform").(string)
+	explicit = strings.ToLower(strings.TrimSpace(explicit))
+	if explicit == "wechat" {
+		explicit = "weixin"
+	}
+	if explicit != "" && !platforms[explicit] {
+		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin or dingtalk")
+		return nil
+	}
+	platform := explicit
+	if platform == "" {
+		platform = Platform(r.Context(), db, rawChat)
+	}
 	req := jsonx.NewObject()
 	req.Set("platform", platform)
 	req.Set("kind", kind)
@@ -270,6 +286,11 @@ func (s *Service) audio(w http.ResponseWriter, r *http.Request, raw []byte, over
 	in, ok := body(r, raw, over)
 	if !ok {
 		return httpx.ErrDefer
+	}
+	explicit, _ := in.Val("platform").(string)
+	if strings.ToLower(strings.TrimSpace(explicit)) == "wecom" {
+		httpx.Error(w, r, http.StatusBadRequest, "wecom audio send is not supported via send audio; use alma send file --platform wecom")
+		return nil
 	}
 	n, ok, deferIt := telegramChat(router.Param(r, "chatId"))
 	if deferIt {
@@ -323,7 +344,21 @@ func (s *Service) send(w http.ResponseWriter, r *http.Request, platform string, 
 			out = o
 		}
 	}
+	if platform == "wecom" {
+		if s.Wecom != nil {
+			if o, ok := s.Wecom(r.Context(), req); ok {
+				out = o
+			}
+		}
+		if out == nil {
+			out = jsonx.NewObject()
+			out.Set("inactive", true)
+		}
+	}
 	if out == nil {
+		if s.Send == nil {
+			return httpx.ErrDefer
+		}
 		if s.NodeUp != nil && !s.NodeUp() {
 			return httpx.ErrDefer // nothing sent: Node answers when it is back
 		}

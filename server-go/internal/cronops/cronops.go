@@ -76,6 +76,8 @@ type Ops struct {
 	// Dingtalk sends to a DingTalk chat (dingtalk.Service.CronSend,
 	// yetone/alma-releases#960): the robot is Go's alone.
 	Dingtalk func(ctx context.Context, chatID, text string) error
+	// Wecom sends to a WeCom chat or user (wecom.Service.CronSend): Go's alone.
+	Wecom func(ctx context.Context, chatID, text string) error
 
 	once  sync.Once
 	queue chan func()

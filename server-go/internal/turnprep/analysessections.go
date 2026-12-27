@@ -7,6 +7,7 @@ package turnprep
 // to Go's own analyses.
 
 import (
+	"strings"
 	"unicode/utf16"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -20,6 +21,21 @@ const AutoToolSelection = "__auto__"
 // AnalysisMCPTool is one mcpToolsForAnalysis entry.
 type AnalysisMCPTool struct {
 	ID, Name, Description, ServerName string
+}
+
+func wecomMemoryUserIDFromRow(fallback string, last *jsonx.Object) string {
+	if last != nil {
+		if meta, ok := jsonx.AsObject(last.Val("metadata")); ok && meta != nil {
+			if ext, _ := meta.Val("externalUserId").(string); strings.TrimSpace(ext) != "" {
+				ext = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ext), "wecom:"))
+				if ext != "" {
+					return "wecom:" + ext
+				}
+			}
+		}
+	}
+	fb := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fallback), "wecom:"))
+	return "wecom:" + fb
 }
 
 // ChannelMapping is the thread's active channel_mappings row.
@@ -53,8 +69,10 @@ type AnalysesInputs struct {
 	ToolModel, ToolModelWhy             string
 	MemoryToolModel, MemoryToolModelWhy string
 	// Mapping is the channel_mappings row (nil: none).
-	Mapping        *ChannelMapping
-	RelayConnected bool
+	Mapping            *ChannelMapping
+	TurnExternalUserID string
+	OmitMemoryUserID   bool
+	RelayConnected     bool
 }
 
 var idTag = lazyre.New(`\[id:([0-9]+)\]`)
@@ -224,10 +242,20 @@ func AnalysesSections(in AnalysesInputs) (*jsonx.Object, string) {
 		if m := idTag.FindStringSubmatch(raw); m != nil {
 			userID = memplatform.ForID(platform, m[1]) + ":" + m[1]
 		}
+		omitUserID := false
+		if platform == "wecom" {
+			if in.OmitMemoryUserID {
+				omitUserID = true
+			} else if ext := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.TurnExternalUserID), "wecom:")); ext != "" {
+				userID = "wecom:" + ext
+			} else {
+				userID = wecomMemoryUserIDFromRow(userID, last)
+			}
+		}
 		s := jsonx.NewObject()
 		s.Set("message", text)
 		s.Set("threadId", in.ThreadID)
-		if in.Mapping != nil || userID != "" {
+		if !omitUserID && (in.Mapping != nil || userID != "") {
 			s.Set("userId", userID)
 		}
 		if in.MemoryToolModel != "" {

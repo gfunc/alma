@@ -13,6 +13,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/mcpclient"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 	"github.com/yetone/alma/server-go/internal/toolmodel"
 	"github.com/yetone/alma/server-go/internal/turnprep"
@@ -203,6 +204,23 @@ func (s *Server) analysesInputs(ctx context.Context, db *sql.DB, threadID string
 		return a, "a channel mapping with a null column"
 	case err == nil:
 		a.Mapping = &turnprep.ChannelMapping{Platform: platform.String, ExternalUserID: ext.String}
+	}
+	if a.Mapping != nil && a.Mapping.Platform == "wecom" {
+		anchor, _ := frame.Val("userMessageRowId").(string)
+		if strings.TrimSpace(anchor) == "" {
+			for i := len(a.Messages) - 1; i >= 0; i-- {
+				if a.Messages[i] != nil && a.Messages[i].Val("role") == "user" {
+					anchor, _ = a.Messages[i].Val("id").(string)
+					break
+				}
+			}
+		}
+		rowExt, found, err := persona.TurnUserRowMetadataExt(ctx, db, threadID, anchor)
+		if err != nil {
+			a.OmitMemoryUserID = true
+		} else if found {
+			a.TurnExternalUserID = rowExt
+		}
 	}
 	if s.Chrome != nil {
 		a.RelayConnected = s.Chrome.Connected()

@@ -349,7 +349,7 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 		}
 	}
 
-	p, drop, why := s.idleRequest(ctx, db, in.ThreadID, e)
+	p, drop, why := s.idleRequest(ctx, db, in.ThreadID, e, in.RowID)
 	if why != "" {
 		return "", nil, drop, why
 	}
@@ -377,7 +377,7 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 // prepareTurnRequest: the analyses, the prompt, the tools and the composed
 // turn_run for the entered send e. It runs once per attempt: the send's
 // first, and each retry the Node-less shell starts (idleRetry, G25).
-func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e turnprep.EnteredSend) (p *nodebridge.TurnPrepareResponse, drop func(), why string) {
+func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e turnprep.EnteredSend, rowIDs ...string) (p *nodebridge.TurnPrepareResponse, drop func(), why string) {
 	id := fmt.Sprintf("%s:gi%d", threadID, idleSeq.Add(1))
 	drop = func() {
 		s.prepReqs.Take(id)
@@ -387,7 +387,11 @@ func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e
 	s.noteEntered(id, e)
 
 	// turn_analyses (Node's runPreTurnAnalyses frame), its progress broadcast.
-	a, why := s.analysesInputs(ctx, db, threadID, e, jsonx.NewObject())
+	frame := jsonx.NewObject()
+	if len(rowIDs) > 0 && strings.TrimSpace(rowIDs[0]) != "" {
+		frame.Set("userMessageRowId", rowIDs[0])
+	}
+	a, why := s.analysesInputs(ctx, db, threadID, e, frame)
 	if why != "" {
 		return fail("analyses: " + why)
 	}

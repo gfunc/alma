@@ -3,6 +3,7 @@ package discordbridge
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"io"
 	"math"
@@ -12,13 +13,17 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/store"
 )
 
 // G20c: DiscordBridge.buildTurnInput (discord-bridge.ts) here: the platform
@@ -60,8 +65,34 @@ var (
 // ownerInfo is DiscordBridge.getOwnerInfo: USER.md's front matter.
 type ownerInfo struct{ name, discordID string }
 
+// OwnerGate overrides USER.md mirror trust; nil checks ALMA_DATA_DIR DB in OV mode.
+var OwnerGate func(home string) bool
+
+func ownerMirrorAllowedForHome(home string) bool {
+	if OwnerGate != nil {
+		return OwnerGate(home)
+	}
+	dataDir := strings.TrimSpace(os.Getenv("ALMA_DATA_DIR"))
+	if dataDir == "" {
+		return true
+	}
+	db, err := store.OpenReadOnly(filepath.Join(dataDir, store.DBFile))
+	if err != nil || db == nil {
+		return true
+	}
+	defer db.Close()
+	src, err := persona.MemorySourceFromDBE(db)
+	if err != nil || src != "openviking" {
+		return true
+	}
+	return persona.OwnerMirrorAllowed(db, filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
 func readOwnerInfo(home string) ownerInfo {
 	var info ownerInfo
+	if !ownerMirrorAllowedForHome(home) {
+		return info
+	}
 	b, err := os.ReadFile(filepath.Join(home, ".config", "alma", "USER.md"))
 	if err != nil {
 		return info
@@ -237,14 +268,105 @@ func safeProfileName(userID, text, username string) (string, bool) {
 	return chanops.Cut16(unsafeName.ReplaceAllString(src, "_"), 50)
 }
 
+// PeopleScopeBotIDForChat resolves the custom Alma bot slug owning an external
+// channel chat ("" for the default bot). nil defaults to global scope.
+var PeopleScopeBotIDForChat func(platform, externalChatID string) string
+
+func (b *Bot) profileDB() *sql.DB {
+	if b.s != nil && b.s.cfg.DB != nil {
+		return b.s.cfg.DB()
+	}
+	return nil
+}
+
+func profilePeopleScope(platform, chatID string, db *sql.DB, resolvedBotID ...string) memscope.Scope {
+	bid := ""
+	if len(resolvedBotID) > 0 {
+		bid = strings.TrimSpace(resolvedBotID[0])
+	} else if PeopleScopeBotIDForChat != nil && chatID != "" {
+		bid = strings.TrimSpace(PeopleScopeBotIDForChat(platform, chatID))
+	}
+	if bid != "" && bid != "alma" {
+		return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
+	}
+	return memscope.Scope{Kind: memscope.ScopeDefault}
+}
+
+func (b *Bot) profileScopeBotID(chatID, text string, isGroup bool) string {
+	botID := ""
+	routed := false
+	if b.s != nil {
+		if bd, ok := b.binding(chatID); ok && bd.BotID != "" {
+			botID = bd.BotID
+			routed = true
+		}
+		if !routed && isGroup && b.s.cfg.ResolveGroupBot != nil {
+			ctx := b.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if id, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "discord", chatID, text); ok && id != "" {
+				botID = id
+				routed = true
+			}
+		}
+	}
+	if routed {
+		return botID
+	}
+	if PeopleScopeBotIDForChat != nil && chatID != "" {
+		return strings.TrimSpace(PeopleScopeBotIDForChat("discord", chatID))
+	}
+	return ""
+}
+
+func (b *Bot) profileStore(ctx context.Context, db *sql.DB, home string) (*persona.ArchiveStore, error) {
+	dataDir := b.s.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = persona.ResolveDataDir()
+	}
+	return persona.NewArchiveStoreForDB(ctx, db, dataDir, home)
+}
+
 // ensureProfile is the auto-created profile of a new Discord sender, and
 // the avatar cached for whichever profile names them.
 func (b *Bot) ensureProfile(home, userID, username, safeName, avatarURL string) {
-	dir := filepath.Join(home, ".config", "alma", "people")
+	b.ensureProfileForChat("", home, userID, username, safeName, avatarURL)
+}
+
+var (
+	dcOVProfileSem      = make(chan struct{}, 8)
+	dcOVProfileInflight sync.Map
+)
+
+func discordPeopleDir(db *sql.DB, home, chatID string, resolvedBotID ...string) string {
+	if db != nil && persona.MemorySourceFromDB(db) == "openviking" {
+		botID := ""
+		if len(resolvedBotID) > 0 {
+			botID = strings.TrimSpace(resolvedBotID[0])
+		} else if chatID != "" && PeopleScopeBotIDForChat != nil {
+			botID = strings.TrimSpace(PeopleScopeBotIDForChat("discord", chatID))
+		}
+		return persona.PeopleMirrorDir(home, botID)
+	}
+	return filepath.Join(home, ".config", "alma", "people")
+}
+
+func (b *Bot) ensureProfileForChat(chatID, home, userID, username, safeName, avatarURL string, resolvedBotID ...string) {
+	if safeName == "" {
+		return
+	}
+	db := b.profileDB()
+	ovActive := persona.MemorySourceFromDB(db) == "openviking"
+	dir := discordPeopleDir(db, home, chatID, resolvedBotID...)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return
 	}
-	if safeName == "" {
+	if ovActive {
+		b.createProfileOVAsync(db, home, chatID, safeName, userID, username, resolvedBotID...)
+		if avatarURL != "" {
+			go b.cacheAvatar(dir, safeName, avatarURL)
+		}
 		return
 	}
 	files, err := mdFiles(dir)
@@ -282,6 +404,63 @@ func (b *Bot) ensureProfile(home, userID, username, safeName, avatarURL string) 
 	}
 }
 
+func (b *Bot) createProfileOVAsync(db *sql.DB, home, chatID, safeName, userID, username string, resolvedBotID ...string) {
+	key := chatID + "|" + safeName
+	if _, loaded := dcOVProfileInflight.LoadOrStore(key, true); loaded {
+		return
+	}
+	select {
+	case dcOVProfileSem <- struct{}{}:
+	default:
+		dcOVProfileInflight.Delete(key)
+		return
+	}
+	botID := ""
+	hasBot := len(resolvedBotID) > 0
+	if hasBot {
+		botID = resolvedBotID[0]
+	}
+	go func() {
+		defer dcOVProfileInflight.Delete(key)
+		defer func() { <-dcOVProfileSem }()
+		if hasBot {
+			b.createProfileOV(db, home, chatID, safeName, userID, username, botID)
+		} else {
+			b.createProfileOV(db, home, chatID, safeName, userID, username)
+		}
+	}()
+}
+
+func (b *Bot) createProfileOV(db *sql.DB, home, chatID, safeName, userID, username string, resolvedBotID ...string) {
+	baseCtx := b.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+	defer cancel()
+	st, err := b.profileStore(ctx, db, home)
+	if err != nil {
+		b.logf("OV profile store unavailable for %s: %v", safeName, err)
+		return
+	}
+	scope := profilePeopleScope("discord", chatID, db, resolvedBotID...)
+	rel := "people/" + safeName + ".md"
+	if _, err := st.Paths.ArchiveFileURI(scope, rel); err != nil {
+		b.logf("OV profile uri invalid for %s: %v", safeName, err)
+		return
+	}
+	content := "---\ndiscord_id: \"" + userID + "\"\ndiscord_username: \"" + username + "\"\n---\nDiscord user. First seen in Discord chat."
+	_, created, err := st.WriteIfAbsent(ctx, scope, rel, content, nil)
+	if err != nil {
+		b.logf("OV profile create-only write skipped for %s: %v", safeName, err)
+		return
+	}
+	if !created {
+		return
+	}
+	b.logf("Auto-created profile via OpenViking for %s (discord_id: %s)", safeName, userID)
+}
+
 // cacheAvatar is cacheDiscordAvatar: <name>.avatar.discord.jpg, refreshed
 // once a day, fetched through networkFetch.
 func (b *Bot) cacheAvatar(dir, name, avatarURL string) {
@@ -317,10 +496,13 @@ func profileBlock(name, content string) string {
 // sender's discord_id, else their discord_username, else the one named
 // after them; only a profile under 500 UTF-16 units is injected.
 func senderProfile(home, userID, text, username string) string {
+	return senderProfileInDir(filepath.Join(home, ".config", "alma", "people"), userID, text, username)
+}
+
+func senderProfileInDir(dir, userID, text, username string) string {
 	if username == "" && userID == "" && !fromAnyRe.MatchString(text) {
 		return ""
 	}
-	dir := filepath.Join(home, ".config", "alma", "people")
 	senderName := username
 	if m := fromRe.FindStringSubmatch(text); m != nil {
 		senderName = jsonx.TrimJS(m[1])
@@ -375,7 +557,10 @@ func senderProfile(home, userID, text, username string) string {
 // peopleContext is the PEOPLE PROFILES block: the count, and the current
 // speaker's profile when a file is named after their username.
 func peopleContext(home, username string) string {
-	dir := filepath.Join(home, ".config", "alma", "people")
+	return peopleContextInDir(filepath.Join(home, ".config", "alma", "people"), username)
+}
+
+func peopleContextInDir(dir, username string) string {
 	files, err := mdFiles(dir)
 	if err != nil {
 		return ""
@@ -700,11 +885,13 @@ func (b *Bot) turnInputLocal(m inboundMessage, text string, isGroup bool) (*json
 		}
 	}
 
+	scopeBotID := b.profileScopeBotID(m.channelID, text, isGroup)
 	hint := platformHint(m.username, m.channelID, guildID(b.settings()), home, isGroup)
 	if newSender {
-		b.ensureProfile(home, m.userID, m.username, safeName, m.avatarURL)
+		b.ensureProfileForChat(m.channelID, home, m.userID, m.username, safeName, m.avatarURL, scopeBotID)
 	}
-	ephemeral := hint + hist + senderProfile(home, m.userID, text, m.username) + peopleContext(home, m.username)
+	peopleDir := discordPeopleDir(b.profileDB(), home, m.channelID, scopeBotID)
+	ephemeral := hint + hist + senderProfileInDir(peopleDir, m.userID, text, m.username) + peopleContextInDir(peopleDir, m.username)
 	if isGroup {
 		ephemeral += profilingPrompt
 	}

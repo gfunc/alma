@@ -40,6 +40,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/memplatform"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/toolgen"
 	"github.com/yetone/alma/server-go/internal/toolmodel"
@@ -295,12 +296,33 @@ func (s *Service) summarizeAndStore(ctx context.Context, in TurnMemory) (created
 		memPlatform = platform.String
 		run.userID = platform.String + ":" + extUser.String
 	}
-	for i := len(messages) - 1; i >= 0; i-- {
+	scanEnd := len(messages)
+	if in.MessageID != "" {
+		for j := len(messages) - 1; j >= 0; j-- {
+			if idStr, ok := messages[j].ID.(string); ok && idStr == in.MessageID {
+				scanEnd = j + 1
+				break
+			}
+		}
+	}
+	for i := scanEnd - 1; i >= 0; i-- {
 		if messages[i].Role != "user" {
 			continue
 		}
 		if m := idMarker.FindStringSubmatch(texts[i]); m != nil {
 			run.userID = memplatform.ForID(memPlatform, m[1]) + ":" + m[1]
+		}
+		if memPlatform == "wecom" {
+			ext, found, err := persona.TurnUserRowMetadataExt(ctx, db, in.ThreadID, in.MessageID)
+			if err != nil {
+				log.Printf("[Memory] wecom speaker metadata lookup failed for anchor %s: %v", in.MessageID, err)
+				return nil, nil, toNode("wecom speaker metadata lookup")
+			}
+			if found && ext != "" {
+				run.userID = "wecom:" + strings.TrimPrefix(strings.TrimSpace(ext), "wecom:")
+			} else {
+				run.userID = "wecom:" + strings.TrimPrefix(strings.TrimSpace(extUser.String), "wecom:")
+			}
 		}
 		break
 	}

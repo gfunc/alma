@@ -64,6 +64,9 @@ type Options struct {
 	ListLocalMemories func() ([]MemoryRow, error)
 	MoveFn            func(oldpath, newpath string) error
 	Now               func() time.Time
+	ResolveClient     func(ctx context.Context) (FileStore, memscope.Paths, error)
+	BeforeUpload      func() error
+	BeforeFinalize    func() error
 }
 
 type Result struct {
@@ -235,11 +238,23 @@ func movesJournalPath(opts Options) string {
 }
 
 var (
-	stateMu    sync.Mutex
-	runLocks   = map[string]*sync.Mutex{}
-	running    = map[string]bool{}
-	lastErrors = map[string]string{}
+	stateMu     sync.Mutex
+	runLocks    = map[string]*sync.Mutex{}
+	sourceLocks = map[string]*sync.Mutex{}
+	running     = map[string]bool{}
+	lastErrors  = map[string]string{}
 )
+
+func lockForSource(key string) *sync.Mutex {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	m := sourceLocks[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		sourceLocks[key] = m
+	}
+	return m
+}
 
 func lockForKey(key string) *sync.Mutex {
 	stateMu.Lock()
@@ -693,12 +708,15 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	donePath := DonePath(opts)
 	progressPath := ProgressPath(opts)
 	res := Result{DonePath: donePath}
-	if opts.Store == nil || opts.LocalDir == "" || opts.DataDir == "" {
+	if (opts.Store == nil && opts.ResolveClient == nil) || opts.LocalDir == "" || opts.DataDir == "" {
 		return res, errors.New("ovmigrate: Store, LocalDir and DataDir are required")
 	}
 	if opts.Scope.Kind == memscope.ScopeBot && (opts.Scope.BotID == "" || !turnauth.ValidateBotID(opts.Scope.BotID)) {
 		return res, errors.New("ovmigrate: invalid scope botId")
 	}
+	srcMu := lockForSource(filepath.Clean(opts.LocalDir) + "\n" + scopeStateName(opts))
+	srcMu.Lock()
+	defer srcMu.Unlock()
 	mu := lockForKey(donePath)
 	mu.Lock()
 	defer mu.Unlock()
@@ -716,6 +734,21 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	setRunning(donePath, true)
 	defer setRunning(donePath, false)
 	setLastError(donePath, "")
+
+	if opts.ResolveClient != nil {
+		st, paths, rerr := opts.ResolveClient(ctx)
+		if rerr != nil {
+			setLastError(donePath, safeErr(rerr))
+			return res, rerr
+		}
+		opts.Store = st
+		opts.Paths = paths
+	}
+	if opts.Store == nil {
+		err := errors.New("ovmigrate: Store is required")
+		setLastError(donePath, safeErr(err))
+		return res, err
+	}
 
 	p, perr := loadProgress(progressPath)
 	if perr != nil {
@@ -824,6 +857,17 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 
 	rootURIFromRel := func(uri, rel string) string {
 		return strings.TrimSuffix(uri, "/"+rel)
+	}
+
+	beforeUpload := opts.BeforeUpload
+	if beforeUpload == nil {
+		beforeUpload = opts.BeforeFinalize
+	}
+	if beforeUpload != nil {
+		if err := beforeUpload(); err != nil {
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
 	}
 
 	for _, rel := range allRels {
@@ -1021,6 +1065,12 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 	hasMovesWork := len(moves) > 0 || len(adopted) > 0
+	if opts.BeforeFinalize != nil {
+		if err := opts.BeforeFinalize(); err != nil {
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+	}
 	var rollbackAll func(cause error) (Result, error)
 	if hasMovesWork {
 		if err := os.MkdirAll(backupRoot, 0o755); err != nil {
@@ -1088,6 +1138,16 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 			if err := writeMovesJournal(journalPath, backupDir, journal); err != nil {
 				return rollbackAll(err)
 			}
+		}
+	}
+
+	if opts.BeforeFinalize != nil {
+		if err := opts.BeforeFinalize(); err != nil {
+			if rollbackAll != nil {
+				return rollbackAll(err)
+			}
+			setLastError(donePath, safeErr(err))
+			return res, err
 		}
 	}
 

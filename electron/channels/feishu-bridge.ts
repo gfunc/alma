@@ -39,8 +39,8 @@ import {
 import { stripSentPrefix } from './sent-text';
 import { isEmptyStreamError, isSilentReply } from './silent-reply';
 import { databaseService } from '../database-sqlite';
+import { nodeOwnerMirrorAllowed } from '../ov-owner-gate';
 import { goFeishuBrain } from './go-brain-wire';
-
 
 /** The FeishuBot methods the Go brain calls (goBridgeCall 'bot'). */
 const GO_BRAIN_BOT_METHODS = new Set(['sendMessage', 'sendMessageWithOutcome', 'addReaction', 'removeReaction', 'sendPhoto', 'sendFile']);
@@ -123,6 +123,14 @@ export class FeishuBridge {
         const info = { name: '', feishuId: '' };
         try {
             const userPath = path.join(os.homedir(), '.config', 'alma', 'USER.md');
+            if (
+                !nodeOwnerMirrorAllowed({
+                    mirrorPath: userPath,
+                    settingsJson: databaseService.getSettings()?.settingsData,
+                    dataDir: process.env.ALMA_DATA_DIR || '',
+                })
+            )
+                return info;
             if (fs.existsSync(userPath)) {
                 const content = fs.readFileSync(userPath, 'utf-8');
                 const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);

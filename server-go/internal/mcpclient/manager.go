@@ -125,6 +125,9 @@ type Manager struct {
 	// Plugins adds the servers of installed Agent Plugins to mcp.json's
 	// (agentplugins.Merge); nil: mcp.json's alone.
 	Plugins func(servers *jsonx.Object) *jsonx.Object
+	// FilterTools optionally filters a server's discovered tools once after
+	// tools/list before ServerState.Tools is stored and published. Nil: unchanged.
+	FilterTools func(serverName string, tools []*jsonx.Object) []*jsonx.Object
 
 	opMu        sync.Mutex // initialize / refresh / reconnect / stop
 	initialized bool
@@ -379,9 +382,32 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	return nil
 }
 
+func (m *Manager) lockOpCtx(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if m.opMu.TryLock() {
+			return nil
+		}
+		t := time.NewTimer(15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
 // Reconnect is reconnectServer(name).
 func (m *Manager) Reconnect(ctx context.Context, name string) (bool, string) {
-	m.opMu.Lock()
+	if err := m.lockOpCtx(ctx); err != nil {
+		return false, err.Error()
+	}
 	defer m.opMu.Unlock()
 	cfg, err := ReadConfig(m.configPath())
 	if err != nil {
@@ -391,10 +417,16 @@ func (m *Manager) Reconnect(ctx context.Context, name string) (bool, string) {
 	servers := m.withPlugins(cfg)
 	c, ok := servers.Get(name)
 	if !ok || !jsonx.Truthy(c) {
+		if m.get(name) != nil {
+			m.stopServer(name)
+		}
 		return false, `Server "` + name + `" not found in config`
 	}
 	m.stopServer(name)
-	m.startServer(name, c)
+	m.startServerCtx(ctx, name, c)
+	if ctx.Err() != nil {
+		return false, ctx.Err().Error()
+	}
 	if sv := m.get(name); sv != nil && sv.initialized {
 		return true, ""
 	} else if sv != nil && sv.lastError != nil && *sv.lastError != "" {
@@ -405,7 +437,17 @@ func (m *Manager) Reconnect(ctx context.Context, name string) (bool, string) {
 
 // StopAll is stopAll().
 func (m *Manager) StopAll() {
-	m.opMu.Lock()
+	m.StopAllContext(context.Background())
+}
+
+func (m *Manager) StopAllContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := m.lockOpCtx(ctx); err != nil {
+		m.stopAllLocked()
+		return
+	}
 	defer m.opMu.Unlock()
 	m.stopAllLocked()
 }
@@ -501,6 +543,10 @@ func (s *stderrRing) format(err error) string {
 
 // startServer is startServer(name, config).
 func (m *Manager) startServer(name string, c any) {
+	m.startServerCtx(context.Background(), name, c)
+}
+
+func (m *Manager) startServerCtx(ctx context.Context, name string, c any) {
 	cfg, ok := jsonx.AsObject(c)
 	if !ok {
 		return // 'url' in config throws outside the try: nothing is listed
@@ -544,7 +590,7 @@ func (m *Manager) startServer(name string, c any) {
 	if stdio {
 		conn, caps, err = m.connectStdio(cfg, ring, connectSecs)
 	} else {
-		conn, caps, err = m.connectRemote(name, cfg, connectSecs)
+		conn, caps, err = m.connectRemoteCtx(ctx, name, cfg, connectSecs)
 	}
 	if err != nil {
 		fail(err)
@@ -562,6 +608,9 @@ func (m *Manager) startServer(name string, c any) {
 	if err != nil {
 		fail(err)
 		return
+	}
+	if m.FilterTools != nil {
+		tools = m.FilterTools(name, tools)
 	}
 	m.mu.Lock()
 	sv.tools = tools
@@ -715,39 +764,69 @@ func receivedJS(v any) string {
 
 // connect starts the transport and runs the handshake, capped at secs.
 func (m *Manager) connect(conn *rpc, secs float64) (*jsonx.Object, error) {
+	return m.connectCtx(context.Background(), conn, secs)
+}
+
+func (m *Manager) connectCtx(ctx context.Context, conn *rpc, secs float64) (*jsonx.Object, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d := secsDuration(secs)
-	caps, err := race(d, "Connection timeout after "+jsonx.FormatNumber(secs)+"s", func() (*jsonx.Object, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), d+time.Second)
+	type connRes struct {
+		caps *jsonx.Object
+		err  error
+	}
+	ch := make(chan connRes, 1)
+	go func() {
+		hctx, cancel := context.WithTimeout(ctx, d+time.Second)
 		defer cancel()
-		if err := conn.t.start(ctx); err != nil {
+		if err := conn.t.start(hctx); err != nil {
 			conn.close()
-			return nil, err
+			ch <- connRes{nil, err}
+			return
 		}
-		caps, err := conn.initialize(ctx, d+time.Second)
+		caps, err := conn.initialize(hctx, d+time.Second)
 		if err != nil {
 			conn.close()
-			return nil, err
 		}
-		return caps, nil
-	})
-	if err != nil {
+		ch <- connRes{caps, err}
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			go conn.close()
+			return nil, r.err
+		}
+		return r.caps, nil
+	case <-timer.C:
 		go conn.close()
-		return nil, err
+		return nil, errors.New("Connection timeout after " + jsonx.FormatNumber(secs) + "s")
+	case <-ctx.Done():
+		go conn.close()
+		return nil, ctx.Err()
 	}
-	return caps, nil
 }
 
 // connectRemote is connectRemoteServer: Streamable HTTP first, then SSE
 // (or SSE only when the config says so).
 func (m *Manager) connectRemote(name string, cfg *jsonx.Object, secs float64) (*rpc, *jsonx.Object, error) {
+	return m.connectRemoteCtx(context.Background(), name, cfg, secs)
+}
+
+func (m *Manager) connectRemoteCtx(ctx context.Context, name string, cfg *jsonx.Object, secs float64) (*rpc, *jsonx.Object, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	raw := jsonx.ToString(cfg.Val("url"))
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || (u.Host == "" && (u.Scheme == "http" || u.Scheme == "https")) {
 		return nil, nil, errors.New("Invalid URL")
 	}
-	if m.OAuth != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		m.OAuth.Prepare(ctx, name, raw)
+	if m.OAuth != nil && name != "openviking" {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		m.OAuth.Prepare(pctx, name, raw)
 		cancel()
 	}
 	headers, _ := jsonx.AsObject(cfg.Val("headers"))
@@ -769,22 +848,25 @@ func (m *Manager) connectRemote(name string, cfg *jsonx.Object, secs float64) (*
 		client = m.Poppy.MCPClient(ctx, name, u.String(), domain, client)
 		cancel()
 	}
-	base := remote{name: name, url: u.String(), headers: headers, oauth: m.OAuth, client: client}
+	base := remote{name: name, url: u.String(), headers: headers, oauth: m.OAuth, client: mcpRedirectHTTPClient(client)}
 	if !jsonx.Truthy(cfg.Val("transport")) || cfg.Val("transport") != "sse" {
 		conn := newRPC()
 		r := base
 		r.h = conn.handlers()
 		conn.t = newStreamable(r)
-		caps, serr := m.connect(conn, secs)
+		caps, serr := m.connectCtx(ctx, conn, secs)
 		if serr == nil {
 			return conn, caps, nil
+		}
+		if ctx.Err() != nil || name == "openviking" && strings.Contains(serr.Error(), "openviking MCP authentication failed") {
+			return nil, nil, serr
 		}
 		log.Printf("[MCP:%s] Streamable HTTP failed: %v; falling back to SSE", name, serr)
 		conn2 := newRPC()
 		r2 := base
 		r2.h = conn2.handlers()
 		conn2.t = newSSE(r2)
-		caps, eerr := m.connect(conn2, secs)
+		caps, eerr := m.connectCtx(ctx, conn2, secs)
 		if eerr == nil {
 			return conn2, caps, nil
 		}
@@ -794,7 +876,7 @@ func (m *Manager) connectRemote(name string, cfg *jsonx.Object, secs float64) (*
 	r := base
 	r.h = conn.handlers()
 	conn.t = newSSE(r)
-	caps, err := m.connect(conn, secs)
+	caps, err := m.connectCtx(ctx, conn, secs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -863,9 +945,19 @@ func (m *Manager) ready(name string) (*server, error) {
 	return sv, nil
 }
 
+var openVikingReadOnlyTools = map[string]bool{
+	"read": true, "find": true, "search": true, "grep": true, "list": true,
+	"tree": true, "glob": true, "download": true, "session_history": true,
+}
+
+func OpenVikingReadOnlyToolAllowed(toolName string) bool { return openVikingReadOnlyTools[toolName] }
+
 // CallTool is callTool(server, tool, args) with args already normalized
 // (Node does that against the tool's inputSchema before calling).
 func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, args any, hasArgs bool) (any, error) {
+	if serverName == "openviking" && !openVikingReadOnlyTools[toolName] {
+		return nil, fmt.Errorf("openviking server is read-only; tool %s is not allowed", toolName)
+	}
 	sv, err := m.ready(serverName)
 	if err != nil {
 		return nil, err

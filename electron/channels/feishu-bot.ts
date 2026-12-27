@@ -65,12 +65,7 @@ export interface FeishuSettings {
  * allowlistOnly off; with it on, a direct message only from a listed user and
  * a group message only in a listed group.
  */
-export function feishuAllowlistAllows(
-    s: Partial<FeishuSettings> | undefined,
-    isGroup: boolean,
-    chatId: string,
-    userId: string
-): boolean {
+export function feishuAllowlistAllows(s: Partial<FeishuSettings> | undefined, isGroup: boolean, chatId: string, userId: string): boolean {
     if (s?.allowlistOnly !== true) return true;
     const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
     return isGroup ? list(s.allowedChatIds).includes(chatId) : list(s.allowedUserIds).includes(userId);
@@ -789,10 +784,9 @@ export class FeishuBot {
         let sentChunks = 0;
         try {
             for (let i = 0; i < chunks.length; i++) {
-                let data: any;
                 // Only the first chunk is sent as a reply; the rest follow as plain
                 // messages, except in a topic, where they all stay in it.
-                data = await this.sendChunk(chatId, replyToMessageId && (i === 0 || inTopic) ? replyToMessageId : undefined, chunks[i], inTopic);
+                const data: any = await this.sendChunk(chatId, replyToMessageId && (i === 0 || inTopic) ? replyToMessageId : undefined, chunks[i], inTopic);
                 sentChunks++;
                 sentMessageId = data?.message_id || sentMessageId;
                 threadId = feishuTopicId(data) || threadId;
@@ -1257,15 +1251,17 @@ export class FeishuBot {
         if (message?.message_type === 'text') {
             try {
                 preview = String(JSON.parse(message.content || '{}').text || '');
-            } catch {}
+            } catch {
+                preview = '';
+            }
         } else if (message?.message_type) {
             preview = `[${message.message_type}]`;
         }
-        preview = preview.replace(/@_user_\d+|@_all/g, '').trim().slice(0, 60);
-        this.blocked = [{ kind, id, preview, at: Date.now() }, ...this.blocked.filter(b => !(b.kind === kind && b.id === id))].slice(
-            0,
-            FeishuBot.BLOCKED_MAX
-        );
+        preview = preview
+            .replace(/@_user_\d+|@_all/g, '')
+            .trim()
+            .slice(0, 60);
+        this.blocked = [{ kind, id, preview, at: Date.now() }, ...this.blocked.filter(b => !(b.kind === kind && b.id === id))].slice(0, FeishuBot.BLOCKED_MAX);
     }
 
     getStatus(): {
@@ -1314,17 +1310,21 @@ export async function transcribeFeishuAudioCloud(audioPath: string, log: (msg: s
  * Also go-bridge(feishu bot): the Go FeishuBot's 'transcribe-local' call
  * (server-go/internal/feishubridge/transport.go transcribeLocal).
  */
-export async function transcribeFeishuAudioLocal(audioPath: string, modelId: string, language: string): Promise<string | null> {
+export async function transcribeFeishuAudioLocal(audioPath: string, modelId: string, language: string, signal?: AbortSignal): Promise<string | null> {
+    if (signal?.aborted) return '';
     const { whisperService } = await import('../whisper-service');
     if (!whisperService.isModelDownloaded(modelId)) return null;
     await whisperService.initialize(modelId, language);
+    if (signal?.aborted) return '';
 
     const tmpWav = path.join(os.tmpdir(), `alma-feishu-stt-${Date.now()}.wav`);
     try {
         await execFileAsync('ffmpeg', ['-y', '-i', audioPath, '-ac', '1', '-ar', '16000', '-f', 'wav', tmpWav], {
             timeout: 30000,
             windowsHide: true,
+            signal,
         });
+        if (signal?.aborted) return '';
 
         const wavBuffer = await fs.promises.readFile(tmpWav);
         const dataIdx = wavBuffer.indexOf(Buffer.from('data'));

@@ -1169,7 +1169,7 @@ func statusText(status string, code int) string {
 }
 
 // checkRedirect follows up to 20 redirects (undici's limit) and, like the
-// fetch spec, drops Authorization once a hop leaves the origin.
+// fetch spec, drops Authorization and X-API-Key once a hop leaves the origin.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > 20 {
 		return errors.New("redirect count exceeded")
@@ -1184,6 +1184,7 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if cross {
 		req.Header.Del("Authorization")
+		req.Header.Del("X-API-Key")
 	}
 	return nil
 }

@@ -77,11 +77,20 @@ func (s *Service) executeJobErr(t *task, job any) error {
 		}
 		s.endStuckRun(t, id, gen, v, now)
 	}
+	if s.starting[k] {
+		log.Printf("[CronService] Job %q is starting, skipping this tick", name)
+		return nil
+	}
 	if skip := s.skipReason(job); skip != "" {
 		log.Printf("[CronService] Job %q skipped: %s", name, skip)
 		s.recordRun(t, id, nil, "[Skipped] "+skip, "")
 		return nil
 	}
+	if s.starting == nil {
+		s.starting = map[string]bool{}
+	}
+	s.starting[k] = true
+	defer delete(s.starting, k)
 	log.Printf("[CronService] Executing job %q (%s)", name, toStr(get(job, "executionMode")))
 	var err error
 	if get(job, "executionMode") == "main" {
@@ -597,6 +606,26 @@ func (s *Service) handleWsMessage(t *task, msg *jsonx.Object) {
 			} else {
 				s.onGenerationError(info, data)
 			}
+			return
+		}
+	case "generation_stopped":
+		for _, k := range s.activeOrder() {
+			info := s.active[k]
+			if info == nil || !strictEq(any(info.threadID), get(data, "threadId")) {
+				continue
+			}
+			if info.settling {
+				return
+			}
+			info.settling = true
+			jk := mapKey(info.jobID)
+			delete(s.active, jk)
+			delete(s.consumed, jk)
+			if tm, ok := s.retry[jk]; ok {
+				tm.clear()
+				delete(s.retry, jk)
+			}
+			s.recordRun(t, info.jobID, "Cancelled", nil, info.runID)
 			return
 		}
 	}

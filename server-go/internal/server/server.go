@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/yetone/alma/server-go/internal/archiver"
 	"github.com/yetone/alma/server-go/internal/compaction"
 	"github.com/yetone/alma/server-go/internal/computeruse"
@@ -18,7 +19,9 @@ import (
 	"github.com/yetone/alma/server-go/internal/originguard"
 	"github.com/yetone/alma/server-go/internal/speechtext"
 	"github.com/yetone/alma/server-go/internal/tts"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -101,6 +104,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/mcpoauth"
 	"github.com/yetone/alma/server-go/internal/mcpservers"
 	"github.com/yetone/alma/server-go/internal/memories"
+	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/mobilepush"
 	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/modelcaps"
@@ -110,6 +114,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/nettunnel"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/nodechild"
+	"github.com/yetone/alma/server-go/internal/ovmigrate"
 	"github.com/yetone/alma/server-go/internal/people"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
@@ -184,6 +189,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/vitals"
 	"github.com/yetone/alma/server-go/internal/voicesend"
 	"github.com/yetone/alma/server-go/internal/webhooks"
+	"github.com/yetone/alma/server-go/internal/wecom"
 	"github.com/yetone/alma/server-go/internal/weixin"
 	"github.com/yetone/alma/server-go/internal/weixinbridge"
 	"github.com/yetone/alma/server-go/internal/whisper"
@@ -258,6 +264,7 @@ type Server struct {
 	WeixinBrain   *weixinbridge.Service           // the WeChat bot's WeixinBridge, unless ALMA_NODE_WEIXIN=1
 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
 	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
+	Wecom         *wecom.Service                  // WeCom AI Bot long connection: Go's alone, off unless settings.wecom.enabled
 	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
@@ -399,6 +406,26 @@ type Server struct {
 	bootResets []startup.Reset // G51: those threads, for Go's recovery pass
 	recov      recoveryState   // G51
 	appReady   appReadyState   // G52
+
+	wecomApplyOnce      sync.Once
+	wecomApplyMu        sync.Mutex
+	wecomApplyTask      *coalescedLoop
+	wecomApplyCount     atomic.Int32
+	mcpReconcileOnce    sync.Once
+	mcpReconcileMu      sync.Mutex
+	mcpReconcileTask    *coalescedLoop
+	mcpReconcileCount   atomic.Int32
+	lifeCtx             context.Context
+	lifeCancel          context.CancelFunc
+	firstSwitchSpawned  atomic.Int32
+	ovMCPFPMu           sync.Mutex
+	ovMCPFP             string
+	ovMCPFPSet          bool
+	wecomTranscribeAddr func() string
+	wecomTranscribeNeed func(ctx context.Context) error
+	dingtalkWrittenFn   func(*jsonx.Object, *jsonx.Object)
+	feishuWrittenFn     func(*jsonx.Object, *jsonx.Object)
+	applyWecomSettings  func(context.Context) error
 }
 
 // NewSecret returns a random per-launch bridge secret.
@@ -412,6 +439,7 @@ func NewSecret() string {
 // adds ALMA_GO_BRIDGE_SECRET.
 func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, Secret: NewSecret()}
+	s.lifeCtx, s.lifeCancel = context.WithCancel(context.Background())
 	cfg.Child.Env = append(cfg.Child.Env, "ALMA_GO_BRIDGE_SECRET="+s.Secret)
 	s.Registry = router.New(cfg.Routes)
 	cfg.Child.Env = mcpChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
@@ -639,7 +667,13 @@ func New(cfg Config) *Server {
 	if !nodebridge.SyncHubsOwned() { // G8 kill switch: Node's frames come through the upstream
 		s.SettingsW.Upstream = func() string { return "ws://" + s.Child.Addr() + "/ws/settings" }
 	}
-	s.Settings = &settings.Service{DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW, OnWrite: s.Health.Invalidate}
+	s.Settings = &settings.Service{
+		DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW,
+		OnWrite: func() {
+			s.Health.Invalidate()
+			s.requestWecomApply()
+		},
+	}
 	s.SettingsW.OnClientMessage = s.Settings.OnClientMessage
 	s.SettingsW.OnUpstreamMessage = func(msg []byte) bool {
 		s.onNodeSettingsSync(msg)
@@ -688,8 +722,8 @@ func New(cfg Config) *Server {
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
 	}
-	s.Threads.HiddenThread = s.lanes.Has       // after OnBroadcast: the orchestrator above hears a lane, no client does
-	s.Threads.LiveRooms = func() []string {    // a room's members think in their lanes: it has no turn of its own
+	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
+	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
 		if s.Bots == nil {
 			return nil
 		}
@@ -1871,10 +1905,43 @@ func New(cfg Config) *Server {
 			if prev != nil {
 				prev(previous, current)
 			}
-			s.Dingtalk.SettingsWritten(previous, current)
+			fn := s.Dingtalk.SettingsWritten
+			if s.dingtalkWrittenFn != nil {
+				fn = s.dingtalkWrittenFn
+			}
+			fn(previous, current)
 		}
 	}
-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
+	s.Wecom = wecom.New(wecom.Config{
+		DB:         s.DB,
+		Settings:   s.Settings.Stored,
+		DataDir:    s.cfg.DataDir,
+		WSURL:      func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
+		HTTP:       func() *http.Client { return providers.GlobalClient(s.DB) },
+		Logf:       log.Printf,
+		BotWSURL:   strings.TrimSpace(os.Getenv("ALMA_WECOM_BOT_WS_URL")),
+		Transcribe: s.wecomTranscribe,
+	})
+	s.Wecom.Register(r)
+	telegrambridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	discordbridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	feishubridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	peopleScopeByChat := func(platform, externalChatID string) string {
+		db := s.DB()
+		if db == nil || externalChatID == "" {
+			return ""
+		}
+		var tid string
+		if err := db.QueryRow(`SELECT thread_id FROM channel_mappings WHERE external_chat_id = ? AND platform = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, externalChatID, platform).Scan(&tid); err != nil || tid == "" {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return s.routineThreadBot(ctx, tid)
+	}
+	telegrambridge.PeopleScopeBotIDForChat = peopleScopeByChat
+	discordbridge.PeopleScopeBotIDForChat = peopleScopeByChat
+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Wecom: s.chatSendWecom}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
@@ -1916,7 +1983,17 @@ func New(cfg Config) *Server {
 		})
 		if s.FeishuBrain.BotInGo() {
 			feishuSvc.Local = s.FeishuBrain
-			s.Settings.AfterWrite = s.FeishuBrain.SettingsWritten
+			prev := s.Settings.AfterWrite
+			s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+				if prev != nil {
+					prev(previous, current)
+				}
+				fn := s.FeishuBrain.SettingsWritten
+				if s.feishuWrittenFn != nil {
+					fn = s.feishuWrittenFn
+				}
+				fn(previous, current)
+			}
 		}
 	}
 	if s.DiscordBrain != nil && s.DiscordBrain.BotInGo() {
@@ -2103,6 +2180,24 @@ func New(cfg Config) *Server {
 			s.Raft.SettingsWritten(previous, current)
 		}
 	}
+	if s.Wecom != nil {
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.requestWecomApply()
+		}
+	}
+	{
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.schedulePostSettingsReconcile(current)
+		}
+	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
 	if s.WeixinBrain != nil && s.WeixinBrain.BotInGo() {
 		wx.Bot = s.WeixinBrain
@@ -2279,6 +2374,14 @@ func New(cfg Config) *Server {
 			home, _ := os.UserHomeDir()
 			return agentplugins.Merge(servers, home)
 		}}
+		prevMCPPlugins := s.MCP.Plugins
+		s.MCP.Plugins = func(servers *jsonx.Object) *jsonx.Object {
+			if prevMCPPlugins != nil {
+				servers = prevMCPPlugins(servers)
+			}
+			return s.mergeOpenVikingMCPServer(servers)
+		}
+		s.MCP.FilterTools = filterOpenVikingMCPToolObjects
 		s.MCP.ProxyEnv = func() string {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -2348,6 +2451,9 @@ func New(cfg Config) *Server {
 				ops.Weixin = s.WeixinBrain.CronSend
 			}
 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+			if s.Wecom != nil {
+				ops.Wecom = s.Wecom.CronSend
+			}
 			ops.Feishu = s.cronSendFeishu
 			if ths.Reindex != nil && s.Threads != nil {
 				// G10b: a routine's reply is written, indexed and broadcast here.
@@ -2554,15 +2660,24 @@ func (s *Server) syncBroadcast(channel string, msg []byte) bool {
 // directly (a deferred PUT /api/settings or Node-side write) and broadcast
 // settings_updated without running s.Settings.AfterWrite.
 func (s *Server) onNodeSettingsSync(msg []byte) {
-	if s.trash == nil || !s.Registry.Enabled(threadshttp.Group) {
-		return
-	}
 	v, err := jsonx.Parse(msg)
 	if err != nil {
 		return
 	}
 	o, ok := jsonx.AsObject(v)
 	if !ok || o.Val("type") != "settings_updated" {
+		return
+	}
+	var committed *jsonx.Object
+	if s.Settings != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if st, serr := s.Settings.Stored(rctx); serr == nil {
+			committed = st
+		}
+		rcancel()
+	}
+	s.schedulePostSettingsReconcile(committed)
+	if s.trash == nil || !s.Registry.Enabled(threadshttp.Group) {
 		return
 	}
 	if data, ok := jsonx.AsObject(o.Val("data")); ok && threadshttp.AutoArchiveDays(data) > 0 {
@@ -2917,6 +3032,9 @@ func (s *Server) Run(ctx context.Context) error {
 			s.Dingtalk.Boot()
 		}
 	}()
+	if s.Wecom != nil {
+		s.requestWecomApply()
+	}
 	if s.raftGo() {
 		go func() { // G284: the boot's initializeRaftBot
 			if s.goReady(ctx) == nil {
@@ -2976,6 +3094,11 @@ var shutdownBudget = 3 * time.Second
 // each other in order), then closes the database: once all are done, or
 // once budget is spent, naming what is still stopping.
 func (s *Server) stopServices(budget time.Duration) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), budget)
+	defer shutdownCancel()
+	if s.lifeCancel != nil {
+		s.lifeCancel()
+	}
 	cutOff := s.runningThreads() // before anything below ends them (g51_keep.go)
 	var (
 		mu      sync.Mutex
@@ -3011,8 +3134,9 @@ func (s *Server) stopServices(budget time.Duration) {
 	if s.ACP != nil {
 		stop("acp", s.ACP.CleanupAll) // cleanupAllSessions: no agent outlives the app
 	}
+	stop("mcp-reconcile-worker", func() { s.stopMCPReconcileWorkerCtx(shutdownCtx) })
 	if s.MCP != nil {
-		stop("mcp", s.MCP.StopAll)
+		stop("mcp", func() { s.MCP.StopAllContext(shutdownCtx) })
 	}
 	if s.Cron != nil {
 		// Its last writes land before the database closes.
@@ -3087,6 +3211,14 @@ func (s *Server) stopServices(budget time.Duration) {
 	if s.Dingtalk != nil {
 		stop("dingtalk", s.Dingtalk.Close)
 	}
+	stop("wecom-apply-worker", func() { s.stopWecomApplyWorkerCtx(shutdownCtx) })
+	if s.Wecom != nil {
+		stop("wecom", func() {
+			if err := s.Wecom.Close(shutdownCtx); err != nil {
+				log.Printf("[WeCom] close on shutdown: %v", err)
+			}
+		})
+	}
 	if s.Chrome != nil {
 		stop("chrome", s.Chrome.Close)
 	}
@@ -3100,7 +3232,7 @@ func (s *Server) stopServices(budget time.Duration) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(budget):
+	case <-shutdownCtx.Done():
 		mu.Lock()
 		names := make([]string, 0, len(pending))
 		for n := range pending {
@@ -3801,6 +3933,718 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	if h.s.toolGroupSummaries != nil && at != nil && at.MessageID != "" {
 		go h.s.toolGroupSummaries.EnqueueMessage(threadID, at.MessageID)
 	}
+}
+
+func (s *Server) schedulePostSettingsReconcile(current *jsonx.Object) {
+	s.requestWecomApply()
+	s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+	if current != nil {
+		s.maybeTriggerFirstSwitchOVMigration(current)
+	}
+}
+
+var firstSwitchAdmission = struct {
+	sync.Mutex
+	inFlight map[string]bool
+	pending  map[string]bool
+}{inFlight: map[string]bool{}, pending: map[string]bool{}}
+
+func admitFirstSwitchTrigger(key string) bool {
+	firstSwitchAdmission.Lock()
+	defer firstSwitchAdmission.Unlock()
+	if firstSwitchAdmission.inFlight[key] {
+		firstSwitchAdmission.pending[key] = true
+		return false
+	}
+	firstSwitchAdmission.inFlight[key] = true
+	return true
+}
+
+func (s *Server) maybeTriggerFirstSwitchOVMigration(current *jsonx.Object) {
+	if current == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(current.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	baseURL, _ := ov.Val("baseUrl").(string)
+	apiKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(apiKey) == "" {
+		log.Printf("[ovmigrate] first-switch migration skipped: openviking baseUrl or apiKey not explicitly set")
+		return
+	}
+	home, _ := os.UserHomeDir()
+	sourceKey := filepath.Clean(filepath.Join(home, ".config", "alma"))
+	if !admitFirstSwitchTrigger(sourceKey) {
+		return
+	}
+	s.firstSwitchSpawned.Add(1)
+	go s.runFirstSwitchWorker(sourceKey)
+}
+
+func (s *Server) runFirstSwitchWorker(sourceKey string) {
+	for {
+		s.runFirstSwitchOVMigration()
+		firstSwitchAdmission.Lock()
+		if firstSwitchAdmission.pending[sourceKey] {
+			delete(firstSwitchAdmission.pending, sourceKey)
+			firstSwitchAdmission.Unlock()
+			continue
+		}
+		delete(firstSwitchAdmission.inFlight, sourceKey)
+		delete(firstSwitchAdmission.pending, sourceKey)
+		firstSwitchAdmission.Unlock()
+		return
+	}
+}
+
+func (s *Server) runFirstSwitchOVMigration() {
+	baseCtx := s.lifeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
+	defer cancel()
+	db := s.DB()
+	if db == nil {
+		log.Printf("[ovmigrate] first-switch migration skipped: database not open")
+		return
+	}
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw); err != nil {
+		return
+	}
+	parsed, perr := jsonx.Parse([]byte(raw))
+	if perr != nil {
+		return
+	}
+	committed, ok := jsonx.AsObject(parsed)
+	if !ok || committed == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(committed.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	rawBase, _ := ov.Val("baseUrl").(string)
+	rawKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(rawBase) == "" || strings.TrimSpace(rawKey) == "" {
+		return
+	}
+	// One committed settings read for source, client values and cfgHash.
+	cfg := memories.ParseOpenVikingSettings(ov)
+	cfgHash := persona.ConfigHashForSettings(cfg.BaseURL, cfg.Account, cfg.User, cfg.APIKey)
+	dataDir := persona.ResolveDataDir()
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = s.cfg.DataDir
+	}
+	home, _ := os.UserHomeDir()
+	fence := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if persona.MemorySourceFromDB(db) != "openviking" {
+			return errors.New("ovmigrate: superseded migration: memory.source is no longer openviking")
+		}
+		if persona.ConfigHashForDB(db) != cfgHash {
+			return errors.New("ovmigrate: superseded migration: openviking settings changed")
+		}
+		return nil
+	}
+	opts := ovmigrate.Options{
+		Scope:          memscope.Scope{Kind: memscope.ScopeDefault},
+		LocalDir:       filepath.Join(home, ".config", "alma"),
+		DataDir:        dataDir,
+		DestinationKey: cfgHash,
+		BaseURL:        cfg.BaseURL,
+		APIKey:         cfg.APIKey,
+		Account:        cfg.Account,
+		User:           cfg.User,
+		DB:             db,
+		ResolveClient: func(rctx context.Context) (ovmigrate.FileStore, memscope.Paths, error) {
+			c, paths, _, err := persona.ResolveOVClientForValues(rctx, cfg.BaseURL, cfg.Account, cfg.User, cfg.APIKey)
+			if err != nil {
+				return nil, memscope.Paths{}, err
+			}
+			return c, paths, nil
+		},
+		BeforeUpload:   fence,
+		BeforeFinalize: fence,
+	}
+	st := ovmigrate.Status(opts)
+	if st.Done || st.Running {
+		log.Printf("[ovmigrate] first-switch migration skipped: done=%v running=%v", st.Done, st.Running)
+		return
+	}
+	res, err := ovmigrate.Migrate(ctx, opts)
+	if err != nil {
+		log.Printf("[ovmigrate] first-switch migration failed (status lastError set): %v", err)
+		return
+	}
+	log.Printf("[ovmigrate] first-switch migration finished: done=%v skipped=%v uploadedFiles=%d importedMemories=%d", res.Done, res.Skipped, res.UploadedFiles, res.ImportedMemories)
+}
+
+func filterOpenVikingMCPToolObjects(serverName string, tools []*jsonx.Object) []*jsonx.Object {
+	if serverName != "openviking" {
+		return tools
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if n, ok := t.Val("name").(string); ok {
+			names = append(names, n)
+		}
+	}
+	allowed := memories.OpenVikingReadOnlyToolFilter(names)
+	keep := make(map[string]bool, len(allowed))
+	for _, n := range allowed {
+		keep[n] = true
+	}
+	seen := make(map[string]bool, len(keep))
+	out := make([]*jsonx.Object, 0, len(keep))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		n, _ := t.Val("name").(string)
+		if keep[n] && !seen[n] {
+			seen[n] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (s *Server) mergeOpenVikingMCPServer(servers *jsonx.Object) *jsonx.Object {
+	out := jsonx.NewObject()
+	if servers != nil {
+		for _, k := range servers.Keys() {
+			out.Set(k, servers.Val(k))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ov := s.rawOpenVikingObj(ctx)
+	cancel()
+	if ov == nil {
+		return out
+	}
+	baseURL, _ := ov.Val("baseUrl").(string)
+	apiKey, _ := ov.Val("apiKey").(string)
+	baseURL = strings.TrimSpace(baseURL)
+	apiKey = strings.TrimSpace(apiKey)
+	if baseURL == "" || apiKey == "" {
+		return out
+	}
+	entry := jsonx.NewObject()
+	entry.Set("url", strings.TrimRight(baseURL, "/")+"/mcp")
+	headers := jsonx.NewObject()
+	headers.Set("X-API-Key", apiKey)
+	entry.Set("headers", headers)
+	out.Set("openviking", entry)
+	return out
+}
+
+func ovMCPFPFromRawObj(ov *jsonx.Object) string {
+	if ov == nil {
+		return "none"
+	}
+	b, _ := ov.Val("baseUrl").(string)
+	k, _ := ov.Val("apiKey").(string)
+	a, _ := ov.Val("account").(string)
+	u, _ := ov.Val("user").(string)
+	return strings.TrimSpace(b) + "\n" + strings.TrimSpace(k) + "\n" + strings.TrimSpace(a) + "\n" + strings.TrimSpace(u)
+}
+
+func ovMCPFPFromSettingsObj(o *jsonx.Object) string {
+	if o == nil {
+		return "none"
+	}
+	m, _ := jsonx.AsObject(o.Val("memory"))
+	if m == nil {
+		return "none"
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	return ovMCPFPFromRawObj(ov)
+}
+
+func (s *Server) rawOpenVikingObj(ctx context.Context) *jsonx.Object {
+	db := s.DB()
+	if db == nil {
+		return nil
+	}
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw); err != nil {
+		return nil
+	}
+	v, err := jsonx.Parse([]byte(raw))
+	if err != nil {
+		return nil
+	}
+	root, ok := jsonx.AsObject(v)
+	if !ok || root == nil {
+		return nil
+	}
+	m, _ := jsonx.AsObject(root.Val("memory"))
+	if m == nil {
+		return nil
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	return ov
+}
+
+func (s *Server) ovMCPFPFromRawDB() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return ovMCPFPFromRawObj(s.rawOpenVikingObj(ctx))
+}
+
+func (s *Server) requestMCPReconcileIfChanged(fp string) {
+	if s.MCP == nil {
+		return
+	}
+	s.ovMCPFPMu.Lock()
+	changed := !s.ovMCPFPSet || s.ovMCPFP != fp
+	if changed {
+		s.ovMCPFP = fp
+		s.ovMCPFPSet = true
+	}
+	s.ovMCPFPMu.Unlock()
+	if !changed {
+		return
+	}
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
+	if s.mcpReconcileTask != nil && s.mcpReconcileTask.stopped() {
+		return
+	}
+	s.mcpReconcileOnce.Do(func() {
+		s.mcpReconcileTask = newCoalescedLoop()
+		s.mcpReconcileTask.wg.Add(1)
+		go s.runMCPReconcileLoop(s.mcpReconcileTask)
+	})
+	if s.mcpReconcileTask != nil {
+		s.mcpReconcileTask.kick()
+	}
+}
+
+func (s *Server) runMCPReconcileLoop(w *coalescedLoop) {
+	defer w.wg.Done()
+	for w.nextSignal(50 * time.Millisecond) {
+		if s.MCP == nil {
+			return
+		}
+		s.mcpReconcileCount.Add(1)
+		ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 45*time.Second)
+		_, msg := s.MCP.Reconnect(ctx, "openviking")
+		cancel()
+		if msg != "" && !strings.Contains(msg, "not found in config") && !w.stopped() {
+			log.Printf("[MCP] openviking reconcile: %s", msg)
+		}
+	}
+}
+
+func (s *Server) stopMCPReconcileWorkerCtx(ctx context.Context) {
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
+	if s.mcpReconcileTask != nil {
+		s.mcpReconcileTask.stopContext(ctx)
+	}
+}
+
+func (s *Server) stopMCPReconcileWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s.stopMCPReconcileWorkerCtx(ctx)
+}
+
+func (s *Server) bridgeOwnerMirrorAllowed(home string) bool {
+	dataDir := s.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = persona.ResolveDataDir()
+	}
+	return persona.OwnerMirrorAllowed(s.DB(), filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
+func (s *Server) chatSendWecom(ctx context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
+	out := func(kv ...any) *jsonx.Object {
+		o := jsonx.NewObject()
+		for i := 0; i+1 < len(kv); i += 2 {
+			o.Set(kv[i].(string), kv[i+1])
+		}
+		return o
+	}
+	if s.Wecom == nil || s.Wecom.Status().State != wecom.StateConnected {
+		return out("inactive", true), true
+	}
+	chatID, _ := req.Val("chatId").(string)
+	if chatID == "" {
+		return out("failed", true, "message", "chatId required"), true
+	}
+	kind, _ := req.Val("kind").(string)
+	var err error
+	if kind == "text" {
+		text, _ := req.Val("text").(string)
+		err = s.Wecom.SendText(ctx, chatID, text)
+	} else {
+		fp, _ := req.Val("filePath").(string)
+		caption, _ := req.Val("caption").(string)
+		if fp == "" {
+			return out("failed", true, "message", "filePath required"), true
+		}
+		err = s.Wecom.SendFile(ctx, chatID, fp, caption)
+	}
+	if err != nil {
+		return out("failed", true, "message", err.Error()), true
+	}
+	return out("sent", true), true
+}
+
+type coalescedLoop struct {
+	ch       chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func newCoalescedLoop() *coalescedLoop {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &coalescedLoop{ch: make(chan struct{}, 1), stopCh: make(chan struct{}), ctx: ctx, cancel: cancel}
+}
+
+func (c *coalescedLoop) ctxOrBackground() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *coalescedLoop) kick() {
+	if c == nil {
+		return
+	}
+	select {
+	case c.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (c *coalescedLoop) stopped() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *coalescedLoop) nextSignal(coalesceWindow time.Duration) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.stopCh:
+		return false
+	case <-c.ch:
+	}
+	timer := time.NewTimer(coalesceWindow)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return false
+		case <-timer.C:
+			return !c.stopped()
+		case <-c.ch:
+		}
+	}
+}
+
+func (c *coalescedLoop) stopContext(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	done := make(chan struct{})
+	go func() { c.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (c *coalescedLoop) stop(budget time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	c.stopContext(ctx)
+}
+
+func (s *Server) requestWecomApply() {
+	if s.Wecom == nil {
+		return
+	}
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
+	if s.wecomApplyTask != nil && s.wecomApplyTask.stopped() {
+		return
+	}
+	s.wecomApplyOnce.Do(func() {
+		s.wecomApplyTask = newCoalescedLoop()
+		s.wecomApplyTask.wg.Add(1)
+		go s.runWecomApplyLoop(s.wecomApplyTask)
+	})
+	if s.wecomApplyTask != nil {
+		s.wecomApplyTask.kick()
+	}
+}
+
+func (s *Server) stopWecomApplyWorkerCtx(ctx context.Context) {
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
+	if s.wecomApplyTask != nil {
+		s.wecomApplyTask.stopContext(ctx)
+	}
+}
+
+func (s *Server) stopWecomApplyWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.stopWecomApplyWorkerCtx(ctx)
+}
+
+func (s *Server) waitWecomSettingsReady(stopCh <-chan struct{}, budget time.Duration) bool {
+	deadline := time.NewTimer(budget)
+	defer deadline.Stop()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if s.DB() != nil && s.Settings != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := s.Settings.Stored(ctx)
+			cancel()
+			if err == nil {
+				return true
+			}
+		}
+		select {
+		case <-stopCh:
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+var (
+	wecomReadinessBudget        = 60 * time.Second
+	wecomReadinessRetryInterval = 30 * time.Second
+	wecomReadinessTimeouts      atomic.Int32
+)
+
+func (s *Server) runWecomApplyLoop(w *coalescedLoop) {
+	defer w.wg.Done()
+	for w.nextSignal(50 * time.Millisecond) {
+		for !s.waitWecomSettingsReady(w.ctxOrBackground().Done(), wecomReadinessBudget) {
+			if w.stopped() {
+				return
+			}
+			wecomReadinessTimeouts.Add(1)
+			log.Printf("[WeCom] settings not ready within %v; will retry on new settings signal or retry interval", wecomReadinessBudget)
+			timer := time.NewTimer(wecomReadinessRetryInterval)
+			select {
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
+				return
+			case <-w.ch:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if w.stopped() {
+			return
+		}
+		s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+		for attempt := 0; attempt < 3; attempt++ {
+			if w.stopped() {
+				return
+			}
+			if s.Wecom == nil {
+				break
+			}
+			s.wecomApplyCount.Add(1)
+			ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 20*time.Second)
+			fn := s.Wecom.ApplySettings
+			if s.applyWecomSettings != nil {
+				fn = s.applyWecomSettings
+			}
+			err := fn(ctx)
+			cancel()
+			if err == nil {
+				break
+			}
+			if w.stopped() {
+				return
+			}
+			log.Printf("[WeCom] apply settings failed (attempt %d): %v", attempt+1, err)
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func wecomTranscribeText(ctx context.Context, audioPath string, cloud func(context.Context, string) (string, error), local func(context.Context, string) (string, error)) (string, error) {
+	p := strings.TrimSpace(audioPath)
+	if p == "" {
+		return "", nil
+	}
+	if cloud != nil {
+		if t, err := cloud(ctx, p); err == nil && strings.TrimSpace(t) != "" {
+			return strings.TrimSpace(t), nil
+		}
+	}
+	if local == nil {
+		return "", nil
+	}
+	t, err := local(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(t), nil
+}
+
+const wecomTranscribeTimeout = 55 * time.Second
+
+func (s *Server) wecomTranscribe(ctx context.Context, audioPath string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, wecomTranscribeTimeout)
+	defer cancel()
+	stt := &cloudstt.Service{DB: s.DB, Resolve: s.systemProxy}
+	cloud := func(c context.Context, p string) (string, error) {
+		res, err := stt.TranscribeFile(c, p)
+		if err != nil {
+			return "", err
+		}
+		if res == nil {
+			return "", nil
+		}
+		return res.Text, nil
+	}
+	resolveAddr := func() string {
+		if s.wecomTranscribeAddr != nil {
+			return s.wecomTranscribeAddr()
+		}
+		if s.Child != nil {
+			return s.Child.Addr()
+		}
+		return ""
+	}
+	local := func(c context.Context, p string) (string, error) {
+		if err := c.Err(); err != nil {
+			return "", err
+		}
+		addr := resolveAddr()
+		if addr == "" {
+			need := s.wecomTranscribeNeed
+			if need == nil {
+				need = s.needWait("wecom transcribe")
+			}
+			if err := need(c); err != nil {
+				return "", fmt.Errorf("wecom transcribe node wake: %w", err)
+			}
+			addr = resolveAddr()
+			if addr == "" {
+				return "", errors.New("wecom transcribe: node child address unavailable after wake")
+			}
+		}
+		if err := c.Err(); err != nil {
+			return "", err
+		}
+		// Child.Addr() is set before the child passes health checks; dial TCP inside budget.
+		for {
+			dctx, dcancel := context.WithTimeout(c, 200*time.Millisecond)
+			conn, derr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(dctx, "tcp", addr)
+			dcancel()
+			if derr == nil {
+				_ = conn.Close()
+				break
+			}
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-c.Done():
+				timer.Stop()
+				return "", c.Err()
+			case <-timer.C:
+			}
+		}
+		b := jsonx.NewObject()
+		b.Set("op", "wecom-transcribe")
+		b.Set("path", p)
+		b.Set("skipCloud", true)
+		req, err := http.NewRequestWithContext(c, http.MethodPost, "http://"+addr+"/__alma_go/feishu", strings.NewReader(jsonx.MarshalString(b)))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Alma-Go-Secret", s.Secret)
+		resp, err := (&http.Client{Timeout: wecomTranscribeTimeout}).Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		var out struct {
+			Text    string `json:"text"`
+			ErrText string `json:"error"`
+		}
+		decErr := json.Unmarshal(raw, &out)
+		if resp.StatusCode != http.StatusOK {
+			if decErr == nil && out.ErrText != "" {
+				return "", errors.New(out.ErrText)
+			}
+			return "", errors.New("wecom transcribe bridge HTTP " + strconv.Itoa(resp.StatusCode))
+		}
+		if rerr != nil {
+			return "", fmt.Errorf("wecom transcribe read: %w", rerr)
+		}
+		if decErr != nil {
+			return "", fmt.Errorf("wecom transcribe response decode: %w", decErr)
+		}
+		return strings.TrimSpace(out.Text), nil
+	}
+	return wecomTranscribeText(tctx, audioPath, cloud, local)
 }
 
 // pendingSendVoice is invokePendingSendVoice: the Telegram brain's pending

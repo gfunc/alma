@@ -2,6 +2,7 @@ package telegrambridge
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 	"github.com/yetone/alma/server-go/internal/authbase"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/providers"
 )
 
@@ -160,7 +163,8 @@ func (b *Bot) groupMessage(ctx context.Context, u, msg any) {
 		go b.passive(obj("chatId", float64(chatID), "messageId", float64(messageID), "senderName", senderName, "text", text, "messageDate", get(msg, "date")))
 	}
 	uname := or2(username, senderName)
-	go b.ensureUserProfile(userID, senderName, username)
+	routingBotID := b.profileScopeBotID(chatID, text)
+	go b.ensureUserProfileForChat(strconv.FormatInt(chatID, 10), userID, senderName, username, routingBotID)
 	go b.cacheUserAvatar(userID, uname)
 	go b.enrichUserProfile(chatID, userID)
 
@@ -307,7 +311,7 @@ func (b *Bot) autoProfileGroupMembers(chatID int64) {
 		if b.groups != nil {
 			b.groups.op(obj("call", "member", "chatId", float64(chatID), "name", name, "username", get(user, "username"), "isBot", isBot))
 		}
-		go b.ensureUserProfile(uid, name, username)
+		go b.ensureUserProfileForChat(strconv.FormatInt(chatID, 10), uid, name, username)
 		if username != "" {
 			go b.cacheUserAvatar(uid, username)
 		}
@@ -406,13 +410,108 @@ func findProfile(dir, slug string, names ...string) string {
 	return p
 }
 
+// PeopleScopeBotIDForChat resolves the custom Alma bot slug owning an external
+// channel chat ("" for default scope). nil uses global default people scope.
+var PeopleScopeBotIDForChat func(platform, externalChatID string) string
+
+func (b *Bot) profileDB() *sql.DB {
+	if b.s != nil && b.s.cfg.DB != nil {
+		return b.s.cfg.DB()
+	}
+	return nil
+}
+
+func tgScopeBotID(chatID string, resolvedBotID ...string) string {
+	if len(resolvedBotID) > 0 {
+		bid := strings.TrimSpace(resolvedBotID[0])
+		if bid == "alma" {
+			return ""
+		}
+		return bid
+	}
+	if PeopleScopeBotIDForChat != nil && chatID != "" {
+		bid := strings.TrimSpace(PeopleScopeBotIDForChat("telegram", chatID))
+		if bid != "" && bid != "alma" {
+			return bid
+		}
+	}
+	return ""
+}
+
+func tgProfileScope(chatID string, resolvedBotID ...string) memscope.Scope {
+	if bid := tgScopeBotID(chatID, resolvedBotID...); bid != "" {
+		return memscope.Scope{Kind: memscope.ScopeBot, BotID: bid}
+	}
+	return memscope.Scope{Kind: memscope.ScopeDefault}
+}
+
+func tgPeopleDirForChat(home, chatID string, resolvedBotID ...string) string {
+	return persona.PeopleMirrorDir(home, tgScopeBotID(chatID, resolvedBotID...))
+}
+
+func (b *Bot) profileScopeBotID(chatID int64, text string) string {
+	cid := strconv.FormatInt(chatID, 10)
+	botID := ""
+	routed := false
+	if b.s != nil {
+		if bd, ok := b.binding(cid); ok && bd.BotID != "" {
+			botID = bd.BotID
+			routed = true
+		}
+		if !routed && chatID < 0 && text != "" && b.s.cfg.ResolveGroupBot != nil {
+			ctx := b.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if id, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "telegram", cid, text); ok && id != "" {
+				botID = id
+				routed = true
+			}
+		}
+	}
+	if routed {
+		if botID == "alma" {
+			return ""
+		}
+		return botID
+	}
+	return tgScopeBotID(cid)
+}
+
+func (b *Bot) tgProfileOVStore(ctx context.Context, db *sql.DB) (*persona.ArchiveStore, string, error) {
+	home, _ := os.UserHomeDir()
+	dataDir := ""
+	if b.s != nil {
+		dataDir = b.s.cfg.DataDir
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = persona.ResolveDataDir()
+	}
+	st, err := persona.NewArchiveStoreForDB(ctx, db, dataDir, home)
+	return st, home, err
+}
+
 func (b *Bot) ensureUserProfile(userID int64, displayName, username string) {
+	b.ensureUserProfileForChat("", userID, displayName, username)
+}
+
+func (b *Bot) ensureUserProfileForChat(chatID string, userID int64, displayName, username string, resolvedBotID ...string) {
 	dir := peopleDir()
+	db := b.profileDB()
+	ovActive := persona.MemorySourceFromDB(db) == "openviking"
+	if ovActive {
+		home, _ := os.UserHomeDir()
+		dir = tgPeopleDirForChat(home, chatID, resolvedBotID...)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
 	slug := profileSlug(or2(username, displayName))
 	p := findProfile(dir, slug, slug+".md", jsLower(displayName)+".md")
+	if ovActive {
+		b.ensureUserProfileOV(db, chatID, dir, slug, p, userID, displayName, username, resolvedBotID...)
+		return
+	}
 	existing, err := os.ReadFile(p)
 	if err != nil {
 		lines := nonEmpty(
@@ -452,6 +551,65 @@ func (b *Bot) ensureUserProfile(userID int64, displayName, username string) {
 	}
 }
 
+func tgProfileMerge(cur string, found bool, dir, slug string, userID int64, displayName, username string) (string, error) {
+	if found && strings.Contains(cur, "telegram_id:") && (username == "" || strings.Contains(cur, "username:")) {
+		return cur, nil
+	}
+	if !found || cur == "" {
+		lines := nonEmpty(
+			"---",
+			"telegram_id: "+strconv.FormatInt(userID, 10),
+			ifStr(username != "", `username: "@`+username+`"`),
+			`display_name: "`+displayName+`"`,
+			`avatar: "`+filepath.Join(dir, slug+".avatar.telegram.jpg")+`"`,
+			`first_seen: "`+time.Now().UTC().Format("2006-01-02")+`"`,
+			"---",
+			"# "+displayName,
+			"(Profile not yet filled — observe this person and update with personality, preferences, interests)",
+		)
+		return strings.Join(lines, "\n") + "\n", nil
+	}
+	switch {
+	case !strings.Contains(cur, "telegram_id:"):
+		fm := strings.Join(nonEmpty(
+			"---",
+			"telegram_id: "+strconv.FormatInt(userID, 10),
+			ifStr(username != "", `username: "@`+username+`"`),
+			`display_name: "`+displayName+`"`,
+			`first_seen: "unknown"`,
+			"---",
+		), "\n")
+		return fm + cur, nil
+	case username != "" && !strings.Contains(cur, "username:"):
+		return strings.Replace(cur, "---\n", "---\nusername: \"@"+username+"\"\n", 1), nil
+	}
+	return cur, nil
+}
+
+func (b *Bot) ensureUserProfileOV(db *sql.DB, chatID, dir, slug, p string, userID int64, displayName, username string, resolvedBotID ...string) {
+	baseCtx := b.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+	defer cancel()
+	st, _, err := b.tgProfileOVStore(ctx, db)
+	if err != nil {
+		b.logf("OV profile store unavailable for %s: %v", slug, err)
+		return
+	}
+	rel := "people/" + strings.TrimSuffix(filepath.Base(p), ".md") + ".md"
+	scope := tgProfileScope(chatID, resolvedBotID...)
+	_, err = st.Update(ctx, scope, rel, nil, func(cur string, found bool) (string, error) {
+		return tgProfileMerge(cur, found, dir, slug, userID, displayName, username)
+	})
+	if err != nil {
+		b.logf("OV profile write skipped for %s: %v", slug, err)
+		return
+	}
+	b.logf("Profile synced via OpenViking for %s (telegram_id: %d)", slug, userID)
+}
+
 func ifStr(c bool, s string) string {
 	if c {
 		return s
@@ -487,6 +645,29 @@ func (b *Bot) enrichUserProfile(chatID, userID int64) {
 	add := "---\nstatus: \"" + jsonx.ToString(get(member, "status")) + "\"\n"
 	if ct := get(member, "custom_title"); jsTruthy(ct) {
 		add += "custom_title: \"" + jsonx.ToString(ct) + "\"\n"
+	}
+	if db := b.profileDB(); persona.MemorySourceFromDB(db) == "openviking" {
+		baseCtx := b.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+		defer cancel()
+		st, _, err := b.tgProfileOVStore(ctx, db)
+		if err != nil {
+			b.logf("OV profile status store unavailable: %v", err)
+			return
+		}
+		rel := "people/" + strings.TrimSuffix(filepath.Base(p), ".md") + ".md"
+		if _, err := st.Update(ctx, tgProfileScope(strconv.FormatInt(chatID, 10)), rel, nil, func(cur string, found bool) (string, error) {
+			if !found || strings.Contains(cur, "status:") || !strings.HasPrefix(cur, "---\n") {
+				return cur, nil
+			}
+			return strings.Replace(cur, "---\n", add, 1), nil
+		}); err != nil {
+			b.logf("OV profile status write skipped: %v", err)
+		}
+		return
 	}
 	_ = os.WriteFile(p, []byte(strings.Replace(s, "---\n", add, 1)), 0o644)
 }

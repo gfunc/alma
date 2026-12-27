@@ -61,6 +61,7 @@ type chState struct {
 	wx chWeixinState
 	rf chRaftState
 	dt chDingtalkState
+	wc chWecomState
 	em chEmailState
 }
 
@@ -93,6 +94,7 @@ var chDefaults = map[string]map[string]any{
 	"weixin":   {"enabled": false, "defaultModel": ""},
 	"raft":     {"enabled": false, "credential": "", "defaultModel": ""},
 	"dingtalk": {"enabled": false, "clientId": "", "clientSecret": "", "defaultModel": "", "allowlistOnly": false, "allowedUserIds": []any{}, "allowedChatIds": []any{}},
+	"wecom":    {"enabled": false, "botId": "", "secret": "", "defaultModel": "", "allowlistOnly": true, "allowedUserIds": []any{}, "allowedChatIds": []any{}, "ownerId": "", "mentionOnly": true},
 }
 
 // chStrList is an ID list as the TSX normalises it: an array, or a JSON
@@ -117,6 +119,42 @@ func chStrList(v any) []string {
 		}
 	}
 	return out
+}
+
+func wecomIDStrList(v any) []string {
+	switch x := v.(type) {
+	case []any, []string:
+		return chStrList(x)
+	case string:
+		t := strings.TrimSpace(x)
+		if t == "" {
+			return []string{}
+		}
+		if strings.HasPrefix(t, "[") {
+			var arr []any
+			if json.Unmarshal([]byte(t), &arr) == nil {
+				return chStrList(arr)
+			}
+		}
+		parts := strings.FieldsFunc(t, func(r rune) bool {
+			return r == ',' || r == '，' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+		})
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return chStrList(v)
+}
+
+func chSectionIDList(section string, v any) []string {
+	if section == "wecom" {
+		return wecomIDStrList(v)
+	}
+	return chStrList(v)
 }
 
 func chAnyList(l []string) []any {
@@ -153,6 +191,9 @@ func chUpdate(s *settingsWindow, section, key string, v any) {
 	case "dingtalk":
 		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
 		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
+	case "wecom":
+		m["allowedUserIds"] = chAnyList(wecomIDStrList(m["allowedUserIds"]))
+		m["allowedChatIds"] = chAnyList(wecomIDStrList(m["allowedChatIds"]))
 	}
 	m[key] = v
 	s.set(section, m)
@@ -179,6 +220,8 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
 				a.chWeixin(c, p, st)
 			case "dingtalk":
 				a.chDingtalk(c, p, st)
+			case "wecom":
+				a.chWecom(c, p, st)
 			case "raft":
 				a.chRaft(c, p, st)
 			case "email":
@@ -190,7 +233,7 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
 
 var chTabs = []struct{ id, label string }{
 	{"telegram", "Telegram"}, {"discord", "Discord"}, {"feishu", "飞书"},
-	{"lark", "Lark"}, {"dingtalk", "钉钉"}, {"weixin", "WeChat"}, {"raft", "Raft"}, {"email", "Email"},
+	{"lark", "Lark"}, {"dingtalk", "钉钉"}, {"wecom", "WeCom"}, {"weixin", "WeChat"}, {"raft", "Raft"}, {"email", "Email"},
 }
 
 type chTabBgKey struct{}
@@ -380,7 +423,7 @@ func (a *App) chIDList(c *ui.Context, p *theme.Palette, st *chState, section, ke
 	if st.idInput == nil {
 		st.idInput = map[string]string{}
 	}
-	ids := chStrList(s.get(section + "." + key))
+	ids := chSectionIDList(section, s.get(section+"."+key))
 	in := section + "." + key // each list's draft is its own
 	add := func() {
 		id := strings.TrimSpace(st.idInput[in])

@@ -920,6 +920,14 @@ func ResolveOVClient(ctx context.Context, db *sql.DB) (*openviking.Client, memsc
 	return resolveOVClientForValues(ctx, ovSettingsFromDB(db))
 }
 
+func ResolveOVClientForValues(ctx context.Context, baseURL, account, user, apiKey string) (*openviking.Client, memscope.Paths, string, error) {
+	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if b == "" {
+		b = "http://127.0.0.1:1933"
+	}
+	return resolveOVClientForValues(ctx, ovSettingsValues{baseURL: b, account: account, user: user, apiKey: apiKey, personaTimeout: defaultOVPersonaTimeout})
+}
+
 // NewArchiveStoreForDB binds client, paths, cache dir, and cfgHash to one settings snapshot so a
 // mid-request settings change cannot publish client A bytes under config B's cache identity.
 func NewArchiveStoreForDB(ctx context.Context, db *sql.DB, dataDir, home string) (*ArchiveStore, error) {

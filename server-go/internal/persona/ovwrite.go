@@ -217,6 +217,13 @@ func PathWithinRoot(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func PeopleMirrorDir(home, botID string) string {
+	if botID != "" && botID != "alma" {
+		return filepath.Join(home, ".config", "alma", "bots", botID, "people")
+	}
+	return filepath.Join(home, ".config", "alma", "people")
+}
+
 func archiveMirrorPath(home string, scope memscope.Scope, rel string) (string, bool) {
 	if home == "" || !ValidateArchiveRel(rel) {
 		return "", false
@@ -247,13 +254,13 @@ func archiveMirrorPath(home string, scope memscope.Scope, rel string) (string, b
 		}
 		switch scope.Kind {
 		case memscope.ScopeDefault:
-			root = filepath.Join(home, ".config", "alma", "people")
+			root = PeopleMirrorDir(home, "")
 			target = filepath.Join(root, name+".md")
 		case memscope.ScopeBot:
 			if scope.BotID == "" || scope.BotID == "alma" || !turnauth.ValidateBotID(scope.BotID) {
 				return "", false
 			}
-			root = filepath.Join(home, ".config", "alma", "bots", scope.BotID, "people")
+			root = PeopleMirrorDir(home, scope.BotID)
 			target = filepath.Join(root, name+".md")
 		default:
 			return "", false
@@ -663,6 +670,38 @@ func (s *ArchiveStore) Write(ctx context.Context, scope memscope.Scope, rel, con
 	return s.Update(ctx, scope, rel, tags, func(string, bool) (string, error) { return content, nil })
 }
 
+// WriteIfAbsent creates rel only when absent and publishes confirmed mirror,
+// snapshot and sidecar inside the same per-URI lock so no concurrent archive
+// write can interleave with publication. When already present, OV bytes are
+// left untouched and the local mirror is synced to the confirmed OV content.
+func (s *ArchiveStore) WriteIfAbsent(ctx context.Context, scope memscope.Scope, rel, content string, tags []string) (ArchiveWriteResult, bool, error) {
+	if s.Client == nil {
+		return ArchiveWriteResult{}, false, errors.New("archive store client is required")
+	}
+	uri, err := s.uriFor(scope, rel)
+	if err != nil {
+		return ArchiveWriteResult{}, false, err
+	}
+	unlock := lockArchiveKey(s.uriLockKey(uri))
+	defer unlock()
+
+	created, fc, werr := writeIfAbsentViaClient(ctx, s.Client, uri, rel, content, tags)
+	if werr != nil {
+		var rb *openviking.WriteReadbackError
+		if errors.As(werr, &rb) {
+			rfc, rfound, rrerr := s.Client.ReadFile(ctx, uri)
+			if rrerr == nil && rfound {
+				perr := s.persistConfirmedRetry(scope, rel, rfc.Content, rfc.TimestampVersion, uri)
+				return archiveWriteResultFrom(rel, uri, rfc.Content, rfc.TimestampVersion, perr), false, nil
+			}
+			return ArchiveWriteResult{}, false, &ArchiveReadbackError{Err: werr}
+		}
+		return ArchiveWriteResult{}, false, werr
+	}
+	perr := s.persistConfirmedRetry(scope, rel, fc.Content, fc.TimestampVersion, uri)
+	return archiveWriteResultFrom(rel, uri, fc.Content, fc.TimestampVersion, perr), created, nil
+}
+
 func (s *ArchiveStore) PutIfVersion(ctx context.Context, scope memscope.Scope, rel, content string, tags []string, expectedVersion *int64) (ArchiveWriteResult, error) {
 	if s.Client == nil {
 		return ArchiveWriteResult{}, errors.New("archive store client is required")
@@ -786,6 +825,10 @@ func (s *ArchiveStore) Update(ctx context.Context, scope memscope.Scope, rel str
 		next, ferr := fn(base, mergeFound)
 		if ferr != nil {
 			return ArchiveWriteResult{}, &ArchiveBadRequestError{Msg: ferr.Error()}
+		}
+		if found && next == base {
+			perr := s.persistConfirmedRetry(scope, rel, base, cur.TimestampVersion, uri)
+			return archiveWriteResultFrom(rel, uri, base, cur.TimestampVersion, perr), nil
 		}
 		var wfc openviking.FileContent
 		var werr error
