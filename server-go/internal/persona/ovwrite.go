@@ -234,6 +234,9 @@ func archiveMirrorPath(home string, scope memscope.Scope, rel string) (string, b
 			return "", false
 		}
 	default:
+		if !strings.HasPrefix(rel, "people/") {
+			return "", false
+		}
 		name := strings.TrimSuffix(strings.TrimPrefix(rel, "people/"), ".md")
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
 			return "", false
