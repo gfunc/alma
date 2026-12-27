@@ -157,7 +157,7 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 		}
 		candidates := map[string]bool{}
 		for u := range afterURIs {
-			if !beforeURIs[u] && strings.HasSuffix(u, ".md") {
+			if !beforeURIs[u] && strings.HasSuffix(u, ".md") && !strings.HasSuffix(u, ".overview.md") && !strings.HasSuffix(u, ".abstract.md") {
 				candidates[u] = true
 			}
 		}
@@ -175,9 +175,15 @@ func runOVExtractE2EOnce(t *testing.T, c *openviking.Client, rawURL, key string,
 			}
 		}
 		for u := range candidates {
+			if strings.HasSuffix(u, ".overview.md") || strings.HasSuffix(u, ".abstract.md") {
+				continue
+			}
 			fc, ok, rerr := c.ReadFile(cctx, u)
-			if rerr != nil || !ok {
-				cerrs = append(cerrs, fmt.Sprintf("cleanup read %s: ok=%v err=%v", u, ok, rerr))
+			if rerr != nil {
+				cerrs = append(cerrs, fmt.Sprintf("cleanup read %s: err=%v", u, rerr))
+				continue
+			}
+			if !ok {
 				continue
 			}
 			if !strings.Contains(fc.Content, codename) {
