@@ -101,6 +101,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/mcpoauth"
 	"github.com/yetone/alma/server-go/internal/mcpservers"
 	"github.com/yetone/alma/server-go/internal/memories"
+	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/mobilepush"
 	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/modelcaps"
@@ -110,6 +111,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/nettunnel"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/nodechild"
+	"github.com/yetone/alma/server-go/internal/ovmigrate"
 	"github.com/yetone/alma/server-go/internal/people"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
@@ -2153,6 +2155,15 @@ func New(cfg Config) *Server {
 			}()
 		}
 	}
+	{
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.maybeTriggerFirstSwitchOVMigration(current)
+		}
+	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
 	if s.WeixinBrain != nil && s.WeixinBrain.BotInGo() {
 		wx.Bot = s.WeixinBrain
@@ -3878,6 +3889,85 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	if h.s.toolGroupSummaries != nil && at != nil && at.MessageID != "" {
 		go h.s.toolGroupSummaries.EnqueueMessage(threadID, at.MessageID)
 	}
+}
+
+// maybeTriggerFirstSwitchOVMigration starts the idempotent first migration in a
+// background goroutine when memory.source switches into openviking with explicit
+// baseUrl and apiKey configured. It never runs inside the HTTP PUT call path.
+func (s *Server) maybeTriggerFirstSwitchOVMigration(current *jsonx.Object) {
+	if current == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(current.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	baseURL, _ := ov.Val("baseUrl").(string)
+	apiKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(apiKey) == "" {
+		log.Printf("[ovmigrate] first-switch migration skipped: openviking baseUrl or apiKey not explicitly set")
+		return
+	}
+	go s.runFirstSwitchOVMigration()
+}
+
+func (s *Server) runFirstSwitchOVMigration() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	db := s.DB()
+	if db == nil {
+		log.Printf("[ovmigrate] first-switch migration skipped: database not open")
+		return
+	}
+	if persona.MemorySourceFromDB(db) != "openviking" {
+		return
+	}
+	cfg := memories.OpenVikingSettingsFromDB(db)
+	if strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.APIKey) == "" {
+		return
+	}
+	dataDir := persona.ResolveDataDir()
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = s.cfg.DataDir
+	}
+	opts := ovmigrate.Options{
+		Scope:          memscope.Scope{Kind: memscope.ScopeDefault},
+		DataDir:        dataDir,
+		DestinationKey: persona.ConfigHashForDB(db),
+		BaseURL:        cfg.BaseURL,
+		APIKey:         cfg.APIKey,
+		Account:        cfg.Account,
+		User:           cfg.User,
+		DB:             db,
+	}
+	st := ovmigrate.Status(opts)
+	if st.Done || st.Running {
+		log.Printf("[ovmigrate] first-switch migration skipped: done=%v running=%v", st.Done, st.Running)
+		return
+	}
+	home, _ := os.UserHomeDir()
+	client, paths, _, err := persona.ResolveOVClient(ctx, db)
+	if err != nil {
+		log.Printf("[ovmigrate] first-switch migration OV client init failed: %v", err)
+		return
+	}
+	opts.Store = client
+	opts.Paths = paths
+	opts.LocalDir = filepath.Join(home, ".config", "alma")
+	res, err := ovmigrate.Migrate(ctx, opts)
+	if err != nil {
+		log.Printf("[ovmigrate] first-switch migration failed (status lastError set): %v", err)
+		return
+	}
+	log.Printf("[ovmigrate] first-switch migration finished: done=%v skipped=%v uploadedFiles=%d importedMemories=%d", res.Done, res.Skipped, res.UploadedFiles, res.ImportedMemories)
 }
 
 // filterOpenVikingMCPToolObjects applies U4's read-only allowlist to server

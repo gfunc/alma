@@ -61,6 +61,7 @@ type chState struct {
 	wx chWeixinState
 	rf chRaftState
 	dt chDingtalkState
+	wc chWecomState
 	em chEmailState
 }
 
@@ -93,6 +94,7 @@ var chDefaults = map[string]map[string]any{
 	"weixin":   {"enabled": false, "defaultModel": ""},
 	"raft":     {"enabled": false, "credential": "", "defaultModel": ""},
 	"dingtalk": {"enabled": false, "clientId": "", "clientSecret": "", "defaultModel": "", "allowlistOnly": false, "allowedUserIds": []any{}, "allowedChatIds": []any{}},
+	"wecom":    {"enabled": false, "botId": "", "secret": "", "defaultModel": "", "allowlistOnly": true, "allowedUserIds": []any{}, "allowedChatIds": []any{}, "ownerId": "", "mentionOnly": true},
 }
 
 // chStrList is an ID list as the TSX normalises it: an array, or a JSON
@@ -153,6 +155,9 @@ func chUpdate(s *settingsWindow, section, key string, v any) {
 	case "dingtalk":
 		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
 		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
+	case "wecom":
+		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
+		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
 	}
 	m[key] = v
 	s.set(section, m)
@@ -179,6 +184,8 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
 				a.chWeixin(c, p, st)
 			case "dingtalk":
 				a.chDingtalk(c, p, st)
+			case "wecom":
+				a.chWecom(c, p, st)
 			case "raft":
 				a.chRaft(c, p, st)
 			case "email":
@@ -190,7 +197,7 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
 
 var chTabs = []struct{ id, label string }{
 	{"telegram", "Telegram"}, {"discord", "Discord"}, {"feishu", "飞书"},
-	{"lark", "Lark"}, {"dingtalk", "钉钉"}, {"weixin", "WeChat"}, {"raft", "Raft"}, {"email", "Email"},
+	{"lark", "Lark"}, {"dingtalk", "钉钉"}, {"wecom", "WeCom"}, {"weixin", "WeChat"}, {"raft", "Raft"}, {"email", "Email"},
 }
 
 type chTabBgKey struct{}
