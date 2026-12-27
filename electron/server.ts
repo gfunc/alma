@@ -619,7 +619,13 @@ import { autoSkills, gateSkillTool, searchableBuiltins } from './turn-skill-gate
 import { goSkillAnalysisOn, useGoSkillAnalysis } from './go-skill-analysis';
 import { goMemoryRetrievalOn, retrieveMemoriesInGo, useGoMemoryRetrieval, type MemoryRetrievalProgress } from './go-memory-retrieval';
 import { handoffOpenVikingTurnToGo, openVikingGoBridgeBaseUrl, openVikingLocalActionRefusal, runNodeOpenVikingTurnMemory } from './memory-openviking-guards';
-import { OV_PEOPLE_FORWARD_HEADER, OV_PEOPLE_GO_SERVED_MSG, forwardOpenVikingPeopleToGo, openVikingPeopleNodeGuard } from './people-openviking';
+import {
+    applyPeoplePutBody,
+    OV_PEOPLE_FORWARD_HEADER,
+    OV_PEOPLE_GO_SERVED_MSG,
+    forwardOpenVikingPeopleToGo,
+    openVikingPeopleNodeGuard,
+} from './people-openviking';
 import { retrieveOpenVikingForContextNode } from './memory-openviking-retrieve';
 import { formatMcpMemories, mcpMemorySearch, mcpMemoryServer, threadProjectFolder } from './mcpMemory';
 import { analyzeToolsForMessage, toolPicksOrFallback, type ToolAnalysisProgress, type ToolAnalysisResult, type ContextMessage, type AnalyzableToolKey } from './tool-analysis';
@@ -36587,6 +36593,7 @@ ${memoryList}`;
                 path: req.originalUrl || req.url,
                 method: req.method,
                 secret: GO_BRIDGE_SECRET,
+                reqHeaders: req.headers,
             });
             res.status(forwarded.status).json(forwarded.body);
             return;
@@ -36622,6 +36629,7 @@ ${memoryList}`;
                 path: req.originalUrl || req.url,
                 method: req.method,
                 secret: GO_BRIDGE_SECRET,
+                reqHeaders: req.headers,
             });
             res.status(forwarded.status).json(forwarded.body);
             return;
@@ -36651,6 +36659,7 @@ ${memoryList}`;
                 method: req.method,
                 body: req.body,
                 secret: GO_BRIDGE_SECRET,
+                reqHeaders: req.headers,
             });
             res.status(forwarded.status).json(forwarded.body);
             return;
@@ -36658,11 +36667,12 @@ ${memoryList}`;
         try {
             const name = this.personNameParam(req, res);
             if (name === null) return;
-            const { content, frontmatter } = (req.body ?? {}) as { content?: string; frontmatter?: Record<string, string> };
             const dir = this.getPeopleDir();
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            const fmStr = this.buildFrontmatter(frontmatter || {});
-            fs.writeFileSync(path.join(dir, `${name}.md`), fmStr + (content || ''), 'utf-8');
+            const mdPath = path.join(dir, `${name}.md`);
+            const existingRaw = fs.existsSync(mdPath) ? fs.readFileSync(mdPath, 'utf-8') : null;
+            const payload = applyPeoplePutBody(existingRaw, req.body, this.buildFrontmatter.bind(this));
+            fs.writeFileSync(mdPath, payload, 'utf-8');
             res.json(this.readPersonFile(name));
         } catch (error) {
             console.error('Error saving person:', error);
@@ -36681,6 +36691,21 @@ ${memoryList}`;
      */
     private async createPersonFromTeamMember(req: express.Request, res: express.Response) {
         try {
+            if (this.isOpenVikingMemory()) {
+                const mode = openVikingPeopleNodeGuard(true, req.headers[OV_PEOPLE_FORWARD_HEADER] === '1');
+                if (mode !== 'forward') {
+                    return res.status(503).json({ error: OV_PEOPLE_GO_SERVED_MSG });
+                }
+                const forwarded = await forwardOpenVikingPeopleToGo({
+                    goBaseUrl: openVikingGoBridgeBaseUrl(GO_MEMORY_RETRIEVAL_URL || undefined),
+                    path: '/api/people/from-team',
+                    method: 'POST',
+                    body: req.body,
+                    secret: GO_BRIDGE_SECRET,
+                    reqHeaders: req.headers,
+                });
+                return res.status(forwarded.status).json(forwarded.body);
+            }
             const { memberId, name: nameOverride } = (req.body ?? {}) as { memberId?: string; name?: string };
             if (typeof memberId !== 'string' || !memberId) return res.status(400).json({ error: 'memberId required' });
             let view: { organizer: { id: string; name: string; avatar: string | null }; members: Array<{ id: string; name: string; avatar: string | null }>; teamName?: string };
@@ -36736,6 +36761,7 @@ ${memoryList}`;
                 path: req.originalUrl || req.url,
                 method: req.method,
                 secret: GO_BRIDGE_SECRET,
+                reqHeaders: req.headers,
             });
             res.status(forwarded.status).json(forwarded.body);
             return;

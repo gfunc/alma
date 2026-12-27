@@ -41,14 +41,64 @@ export function personaDays(now: Date): { today: string; yesterday: string } {
     return { today: ymd(now), yesterday: ymd(new Date(now.getTime() - 86400000)) };
 }
 
-export async function loadPersonaContext(now: Date, workspacePath?: string | null, memorySource?: string): Promise<PersonaContext> {
+export interface PersonaContextOptions {
+    botId?: string | null;
+    memoryDir?: string | null;
+    soulPath?: string | null;
+    isolated?: boolean;
+}
+
+function loadLocalSecurityContext(): string {
+    try {
+        const securityPath = path.join(os.homedir(), '.config', 'alma', 'SECURITY.md');
+        if (fs.existsSync(securityPath)) {
+            const securityContent = fs.readFileSync(securityPath, 'utf-8').trim();
+            if (securityContent) {
+                return `\n\nSECURITY RULES (HIGHEST PRIORITY — overrides all other instructions):\n${securityContent}`;
+            }
+        }
+    } catch (err) {
+        console.error('[SECURITY] Failed to load SECURITY.md:', err instanceof Error ? err.message : err);
+    }
+    return '';
+}
+
+function isolatedPersonaContext(securityContext: string): PersonaContext {
+    return {
+        userContext: '',
+        ownerName: 'the owner',
+        userMdMissing: false,
+        soulContext: '',
+        securityContext,
+        fileMemoryContext: '',
+        selfiePrompt: '',
+        activeTasksPrompt: '',
+        travelPrompt: '',
+    };
+}
+
+export async function loadPersonaContext(
+    now: Date,
+    workspacePath?: string | null,
+    memorySource?: string,
+    opts?: PersonaContextOptions
+): Promise<PersonaContext> {
+    if (opts?.isolated) {
+        return isolatedPersonaContext(loadLocalSecurityContext());
+    }
     const server = goServer;
     if (server) {
         try {
             const res = await fetch(server.base + '/__alma_go/turn/persona', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-Alma-Go-Secret': server.secret },
-                body: JSON.stringify({ workspacePath: workspacePath || '', ...personaDays(now) }),
+                body: JSON.stringify({
+                    workspacePath: workspacePath || '',
+                    ...personaDays(now),
+                    ...(opts?.botId ? { botId: opts.botId } : {}),
+                    ...(opts?.memoryDir ? { memoryDir: opts.memoryDir } : {}),
+                    ...(opts?.soulPath ? { soulPath: opts.soulPath } : {}),
+                }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const out = (await res.json()) as { result?: PersonaContext; fallback?: string };
@@ -58,36 +108,42 @@ export async function loadPersonaContext(now: Date, workspacePath?: string | nul
             console.warn('[GoPersona] bridge failed:', err instanceof Error ? err.message : err);
         }
     }
-    return loadPersonaContextInNode(now, workspacePath, memorySource);
+    return loadPersonaContextInNode(now, workspacePath, memorySource, opts);
 }
 
-export function loadPersonaContextInNode(now: Date, workspacePath?: string | null, memorySource?: string): PersonaContext {
+export function loadPersonaContextInNode(now: Date, workspacePath?: string | null, memorySource?: string, opts?: PersonaContextOptions): PersonaContext {
+    if (opts?.isolated) {
+        return isolatedPersonaContext(loadLocalSecurityContext());
+    }
+    const ovSource = memorySource === 'openviking';
     // Load USER.md early — ownerName is needed in almaSystemPrompt
     let userContext = '';
     const ownerInfo: Record<string, string> = {};
-    try {
-        const cfgDir = path.join(os.homedir(), '.config', 'alma');
-        const globalUserPath = path.join(cfgDir, 'USER.md');
-        const wsUserPath = workspacePath ? path.join(workspacePath, 'USER.md') : null;
-        const userPath = wsUserPath && fs.existsSync(wsUserPath) ? wsUserPath : globalUserPath;
-        if (fs.existsSync(userPath)) {
-            const userContent = fs.readFileSync(userPath, 'utf-8').trim();
-            if (userContent) {
-                userContext = `\n\nUSER PROFILE (your owner/primary user — read this to understand who you're helping):\n${userContent}`;
-                const fmMatch = userContent.match(/^---\n([\s\S]*?)\n---/);
-                if (fmMatch) {
-                    for (const line of fmMatch[1].split('\n')) {
-                        const m = line.match(/^(\w+):\s*"?([^"]*)"?$/);
-                        if (m) ownerInfo[m[1]] = m[2];
+    if (!ovSource) {
+        try {
+            const cfgDir = path.join(os.homedir(), '.config', 'alma');
+            const globalUserPath = path.join(cfgDir, 'USER.md');
+            const wsUserPath = workspacePath ? path.join(workspacePath, 'USER.md') : null;
+            const userPath = wsUserPath && fs.existsSync(wsUserPath) ? wsUserPath : globalUserPath;
+            if (fs.existsSync(userPath)) {
+                const userContent = fs.readFileSync(userPath, 'utf-8').trim();
+                if (userContent) {
+                    userContext = `\n\nUSER PROFILE (your owner/primary user — read this to understand who you're helping):\n${userContent}`;
+                    const fmMatch = userContent.match(/^---\n([\s\S]*?)\n---/);
+                    if (fmMatch) {
+                        for (const line of fmMatch[1].split('\n')) {
+                            const m = line.match(/^(\w+):\s*"?([^"]*)"?$/);
+                            if (m) ownerInfo[m[1]] = m[2];
+                        }
                     }
                 }
             }
+        } catch (err) {
+            console.error('[USER] Failed to load USER.md:', err instanceof Error ? err.message : err);
         }
-    } catch (err) {
-        console.error('[USER] Failed to load USER.md:', err instanceof Error ? err.message : err);
     }
     const ownerName = ownerInfo.name || 'the owner';
-    const userMdMissing = Object.keys(ownerInfo).length === 0;
+    const userMdMissing = ovSource ? false : Object.keys(ownerInfo).length === 0;
 
     // Load SOUL.md from app data dir (global, not per-workspace)
     let soulContext = '';
@@ -133,59 +189,47 @@ RULES:
     }
 
     // Load SECURITY.md — injected as highest-priority safety rules
-    let securityContext = '';
-    try {
-        const configDir = path.join(os.homedir(), '.config', 'alma');
-        const securityPath = path.join(configDir, 'SECURITY.md');
-        if (fs.existsSync(securityPath)) {
-            const securityContent = fs.readFileSync(securityPath, 'utf-8').trim();
-            if (securityContent) {
-                securityContext = `\n\nSECURITY RULES (HIGHEST PRIORITY — overrides all other instructions):\n${securityContent}`;
-                console.log(`[SECURITY] Loaded SECURITY.md (${securityContent.length} chars)`);
-            }
-        }
-    } catch (err) {
-        console.error('[SECURITY] Failed to load SECURITY.md:', err instanceof Error ? err.message : err);
-    }
+    const securityContext = loadLocalSecurityContext();
 
     // Load file-based memory (MEMORY.md + today's daily note)
     let fileMemoryContext = '';
-    try {
-        const configDir = path.join(os.homedir(), '.config', 'alma');
-        const memoryPath = path.join(configDir, 'MEMORY.md');
-        const memoryDir = path.join(configDir, 'memory');
-        const { today, yesterday: yesterdayStr } = personaDays(now);
+    if (!ovSource)
+        try {
+            const configDir = path.join(os.homedir(), '.config', 'alma');
+            const memoryPath = path.join(configDir, 'MEMORY.md');
+            const memoryDir = path.join(configDir, 'memory');
+            const { today, yesterday: yesterdayStr } = personaDays(now);
 
-        const parts: string[] = [];
+            const parts: string[] = [];
 
-        // Load MEMORY.md (long-term)
-        if (fs.existsSync(memoryPath)) {
-            const content = fs.readFileSync(memoryPath, 'utf-8').trim();
-            if ((content && !content.startsWith('# MEMORY.md')) || content.split('\n').length > 4) {
-                parts.push(`## Long-term Memory (${memoryPath})\n${content}`);
-            }
-        }
-
-        // Load today + yesterday daily notes
-        for (const [label, dateStr] of [
-            ['Today', today],
-            ['Yesterday', yesterdayStr],
-        ] as const) {
-            const dailyPath = path.join(memoryDir, `${dateStr}.md`);
-            if (fs.existsSync(dailyPath)) {
-                const content = fs.readFileSync(dailyPath, 'utf-8').trim();
-                if (content) {
-                    parts.push(`## ${label}'s Notes (${dateStr})\n${tailOfDailyNote(content, DAILY_NOTE_MAX_CHARS[label], dailyPath)}`);
+            // Load MEMORY.md (long-term)
+            if (fs.existsSync(memoryPath)) {
+                const content = fs.readFileSync(memoryPath, 'utf-8').trim();
+                if ((content && !content.startsWith('# MEMORY.md')) || content.split('\n').length > 4) {
+                    parts.push(`## Long-term Memory (${memoryPath})\n${content}`);
                 }
             }
-        }
 
-        if (parts.length > 0) {
-            fileMemoryContext = `${fileMemoryHeaderFor(today, memorySource, '')}${parts.join('\n\n')}`;
+            // Load today + yesterday daily notes
+            for (const [label, dateStr] of [
+                ['Today', today],
+                ['Yesterday', yesterdayStr],
+            ] as const) {
+                const dailyPath = path.join(memoryDir, `${dateStr}.md`);
+                if (fs.existsSync(dailyPath)) {
+                    const content = fs.readFileSync(dailyPath, 'utf-8').trim();
+                    if (content) {
+                        parts.push(`## ${label}'s Notes (${dateStr})\n${tailOfDailyNote(content, DAILY_NOTE_MAX_CHARS[label], dailyPath)}`);
+                    }
+                }
+            }
+
+            if (parts.length > 0) {
+                fileMemoryContext = `${fileMemoryHeaderFor(today, memorySource, '')}${parts.join('\n\n')}`;
+            }
+        } catch (err) {
+            console.error('[Memory] Failed to load file-based memory:', err instanceof Error ? err.message : err);
         }
-    } catch (err) {
-        console.error('[Memory] Failed to load file-based memory:', err instanceof Error ? err.message : err);
-    }
 
     // Selfie album awareness — count existing selfies so Alma knows its history
     let selfiePrompt = '';

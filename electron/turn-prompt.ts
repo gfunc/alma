@@ -119,6 +119,9 @@ export interface BasePromptRequest {
     acp?: boolean;
     /** Isolated blind-review context (BasePromptFacts.isolated). */
     isolated?: boolean;
+    botId?: string | null;
+    memoryDir?: string | null;
+    soulPath?: string | null;
 }
 
 let goServer: { base: string; secret: string } | null = null;
@@ -156,6 +159,9 @@ export function basePromptGoBody(req: BasePromptRequest): Record<string, unknown
         headless: req.headless === true,
         acp: req.acp === true,
         ...(req.isolated ? { isolated: true } : {}),
+        ...(req.botId ? { botId: req.botId } : {}),
+        ...(req.memoryDir ? { memoryDir: req.memoryDir } : {}),
+        ...(req.soulPath ? { soulPath: req.soulPath } : {}),
     };
 }
 
@@ -192,6 +198,18 @@ function shellFact(): BasePromptFacts['shell'] {
     return { type: sh.type, path: sh.path, pwsh: isPwsh(sh.path) };
 }
 
+function threadBotIDForPrompt(threadId: string): string | null {
+    if (!threadId) return null;
+    try {
+        const sqlite = databaseService.getSqlite?.();
+        if (!sqlite) return null;
+        const row = sqlite.prepare('SELECT id FROM bots WHERE dm_thread_id = ? LIMIT 1').get(threadId) as { id?: unknown } | undefined;
+        return row && typeof row.id === 'string' && row.id ? row.id : null;
+    } catch {
+        return null;
+    }
+}
+
 export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<BasePromptFacts> {
     const workspacePath = req.workspacePath || null;
     const sessionScaffold = Boolean(
@@ -205,7 +223,13 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
     const settings = databaseService.getSettings();
     const parsed = settings ? JSON.parse(settings.settingsData) : null;
     const memorySource = typeof parsed?.memory?.source === 'string' ? parsed.memory.source : undefined;
-    const loadedPersona = await loadPersonaContext(req.now, req.workspacePath, memorySource);
+    const botId = isolated ? null : req.botId || threadBotIDForPrompt(req.threadId);
+    const loadedPersona = await loadPersonaContext(
+        req.now,
+        req.workspacePath,
+        memorySource,
+        isolated ? { isolated: true } : { botId: botId || undefined, memoryDir: req.memoryDir || undefined, soulPath: req.soulPath || undefined }
+    );
     const persona: PersonaContext = isolated
         ? {
               userContext: '',

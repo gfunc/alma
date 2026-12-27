@@ -56,9 +56,15 @@ var d6PersonaItems = []d6PersonaItem{
 // server reads an empty file as none, so nothing changes until the user
 // writes in it.
 func (a *App) d6OpenPersona(it d6PersonaItem) {
-	if d6OVSourceOn(a) && !it.dir && (it.name == "USER.md" || it.name == "MEMORY.md") {
-		a.openD6OVPersonaModal(it.name)
-		return
+	if d6OVSourceOn(a) {
+		if it.dir {
+			a.openD6OVPersonaModal("memory/" + time.Now().Format("2006-01-02") + ".md")
+			return
+		}
+		if it.name == "USER.md" || it.name == "MEMORY.md" {
+			a.openD6OVPersonaModal(it.name)
+			return
+		}
 	}
 	root := d6PersonaDir()
 	if root == "" {
@@ -400,13 +406,16 @@ func (a *App) persPastSub(c *ui.Context, p *theme.Palette, fs func(ui.Element) u
 }
 
 type d6PersonaOVEditor struct {
-	dlg      g4Dlg
-	fileName string
-	draft    string
-	loading  bool
-	saving   bool
-	errMsg   string
-	seq      int
+	dlg        g4Dlg
+	fileName   string
+	draft      string
+	loading    bool
+	saving     bool
+	errMsg     string
+	seq        int
+	loaded     bool
+	loadFailed bool
+	version    int64
 }
 
 func d6OVSourceOn(a *App) bool {
@@ -438,18 +447,21 @@ func (a *App) openD6OVPersonaModal(file string) {
 	st.dlg.open = true
 	st.fileName = file
 	st.draft = ""
+	st.version = 0
+	st.loaded = false
+	st.loadFailed = false
 	st.loading = true
 	st.saving = false
 	st.errMsg = ""
 	st.seq++
 	seq := st.seq
 	go func() {
-		var content string
+		var res api.MemoryArchiveFile
 		var err error
 		if file == "USER.md" {
-			content, _, err = client.OVUserFileGet(a.ctx)
+			res, err = client.OVUserFileGet(a.ctx)
 		} else {
-			content, _, err = client.OVArchiveFileGet(a.ctx, file)
+			res, err = client.OVArchiveFileGet(a.ctx, file)
 		}
 		a.update(func() {
 			cur := d6OVEditorState(a)
@@ -458,10 +470,15 @@ func (a *App) openD6OVPersonaModal(file string) {
 			}
 			cur.loading = false
 			if err != nil {
+				cur.loadFailed = true
+				cur.loaded = false
 				cur.errMsg = memErr(err)
 				return
 			}
-			cur.draft = content
+			cur.draft = res.Content
+			cur.version = res.Version
+			cur.loaded = true
+			cur.loadFailed = false
 		})
 	}()
 }
@@ -469,19 +486,19 @@ func (a *App) openD6OVPersonaModal(file string) {
 func (a *App) d6SaveOVPersonaModal() {
 	st := d6OVEditorState(a)
 	client := a.client
-	if client == nil || st.saving || st.loading {
+	if client == nil || st.saving || st.loading || !st.loaded || st.loadFailed {
 		return
 	}
-	file, content, seq := st.fileName, st.draft, st.seq
+	file, content, seq, expVer := st.fileName, st.draft, st.seq, st.version
 	st.saving = true
 	st.errMsg = ""
 	go func() {
-		var saved string
+		var saved api.MemoryArchiveFile
 		var err error
 		if file == "USER.md" {
-			saved, err = client.OVUserFilePut(a.ctx, content)
+			saved, err = client.OVUserFilePut(a.ctx, content, &expVer)
 		} else {
-			saved, err = client.OVArchiveFilePut(a.ctx, file, content)
+			saved, err = client.OVArchiveFilePut(a.ctx, file, content, &expVer)
 		}
 		a.update(func() {
 			cur := d6OVEditorState(a)
@@ -493,7 +510,8 @@ func (a *App) d6SaveOVPersonaModal() {
 				cur.errMsg = memErr(err)
 				return
 			}
-			cur.draft = saved
+			cur.draft = saved.Content
+			cur.version = saved.Version
 			cur.dlg.open = false
 		})
 	}()
@@ -523,13 +541,16 @@ func (a *App) d6OVPersonaModal(c *ui.Context, p *theme.Palette) {
 				})
 			}
 			ui.Row(c.Key("ov-modal-footer")).Justify(ui.End).Gap(sgIconX).Margin(sgStackY, 0, 0, 0).Children(func() {
-				if memButton(c.Key("ov-cancel"), p, memBtnOutline, memBtnDefault, nil, 0, false, T("common.cancel", "Cancel"), st.saving).Clicked() {
+				if memButton(c.Key("ov-cancel"), p, memBtnOutline, memBtnDefault, nil, 0, false, T("common.cancel", "Cancel"), st.saving).Clicked() && !st.saving {
 					st.dlg.open = false
 				}
-				if memButton(c.Key("ov-save"), p, memBtnPrimary, memBtnDefault, nil, 0, false, T("common.save", "Save"), st.saving || st.loading).Clicked() {
+				if memButton(c.Key("ov-save"), p, memBtnPrimary, memBtnDefault, nil, 0, false, T("common.save", "Save"), st.saving || st.loading || !st.loaded || st.loadFailed).Clicked() {
 					a.d6SaveOVPersonaModal()
 				}
 			})
+			if st.saving && !st.dlg.open {
+				st.dlg.open = true
+			}
 		})
 	})
 }

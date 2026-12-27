@@ -14,11 +14,19 @@ func ovBilingual(en, zh string) string {
 	return en
 }
 
-func applyMemSource(s *settingsWindow, st *memState, v string) {
+func (a *App) applyMemSource(st *memState, v string) {
+	s := &a.sw
 	s.set("memory.source", v)
 	if v == "mcp" && s.str("memory.mcpServer") == "" && len(st.mcpServers) > 0 {
 		s.set("memory.mcpServer", st.mcpServers[0])
 	}
+	a.memRefresh(st)
+}
+
+func ovExportExclusionNotice() string {
+	return ovBilingual(
+		"OpenViking is the single authority for semantic memories and memory files. Alma data exports do not include OpenViking-resident memories; back up OpenViking itself or use the OpenViking export API.",
+		"OpenViking 是语义记忆和记忆文件的唯一权威来源。Alma 数据导出 ZIP 不包含 OpenViking 中的记忆；请直接备份 OpenViking 或使用 OpenViking 导出接口。")
 }
 
 func memOVConfigFields(c *ui.Context, p *theme.Palette, s *settingsWindow, st *memState) {
@@ -45,8 +53,6 @@ func memOVConfigFields(c *ui.Context, p *theme.Palette, s *settingsWindow, st *m
 		if st.stats != nil && st.stats.Extraction != nil && st.stats.Extraction.Error != "" {
 			memErrorBox(c, p, st.stats.Extraction.Error)
 		}
-		sHint(c, p, ovBilingual(
-			"OpenViking is the single authority for semantic memories and memory files. Alma data exports do not include OpenViking-resident memories; back up OpenViking itself or use the OpenViking export API.",
-			"OpenViking 是语义记忆和记忆文件的唯一权威来源。Alma 数据导出 ZIP 不包含 OpenViking 中的记忆；请直接备份 OpenViking 或使用 OpenViking 导出接口。"), 0)
+		sHint(c, p, ovExportExclusionNotice(), 0)
 	})
 }

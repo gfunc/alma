@@ -102,7 +102,7 @@ export function telegramGroupOnlyFor(memorySource?: string): string {
     if (memorySource !== 'openviking') return TELEGRAM_GROUP_ONLY;
     return TELEGRAM_GROUP_ONLY.replace(
         "Find your owner's user ID from ~/.config/alma/USER.md (telegram_id or discord_id).",
-        "Find your owner's user ID with `alma user show` (telegram_id or discord_id)."
+        "Find your global owner's user ID with `alma user show --global` (telegram_id or discord_id). Plain `alma user show` without `--global` reads this bot's own conversation partner profile when ALMA_BOT_ID is set, which is not the global owner."
     );
 }
 
@@ -115,7 +115,7 @@ async function nodeMemorySourceForChannel(): Promise<string | undefined> {
         const src = parsed?.memory?.source;
         return typeof src === 'string' ? src : undefined;
     } catch {
-        return undefined;
+        return 'openviking';
     }
 }
 

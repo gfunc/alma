@@ -312,6 +312,9 @@ func (a *App) dataSExportDialog(c *ui.Context, p *theme.Palette, st *dataSState)
 				})
 				ui.Scroll(c.Key("dataS-export-list")).MaxHeight(360).Shrink(1).Children(func() {
 					ui.Column(c).Gap(sgStep6).Children(func() {
+						if a.sw.str("memory.source") == "openviking" {
+							sHint(c, p, ovExportExclusionNotice(), 0)
+						}
 						for _, k := range dataSExportKeys {
 							if dataSExportOption(c.Key("opt-"+k.key), p, k.icon,
 								T("settings.data.exportOption."+k.key, k.key),

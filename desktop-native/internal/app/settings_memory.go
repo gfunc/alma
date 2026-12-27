@@ -147,7 +147,7 @@ func (a *App) memSourceRows(c *ui.Context, p *theme.Palette, s *settingsWindow, 
 				st.srcSwitchPending = v
 				st.srcSwitchDlg = true
 			} else {
-				applyMemSource(s, st, v)
+				a.applyMemSource(st, v)
 			}
 		}
 		if src == "openviking" {
@@ -655,7 +655,6 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 		})
 		if !ov {
 			a.memSleepCard(c, p, st)
-			// Memory tool model.
 			sCard(c, p, func() {
 				ui.Row(c).Gap(sgRowGapX).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					sgHead(c, p, T("settings.toolModel.memoryToolModel", "Memory Tool Model"), T("settings.toolModel.memoryToolModelDesc", "")).Grow(1).Shrink(1).MinWidth(0)
@@ -666,7 +665,6 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 				a.modelSelector(c, p, &st.tool, false)
 				a.memExtractPanel(c, p)
 			})
-			// Embedding model.
 			sCard(c, p, func() {
 				sgHead(c, p, T("settings.memory.embeddingModel", "Embedding Model"), T("settings.memory.embeddingModelDesc", ""))
 				a.memEmbedSelector(c, p, st)
@@ -727,7 +725,7 @@ func (a *App) settingsMemory(c *ui.Context, p *theme.Palette) {
 				st.srcSwitchDlg = false
 				st.srcSwitchPending = ""
 				if v != "" {
-					applyMemSource(s, st, v)
+					a.applyMemSource(st, v)
 				}
 			}
 		})
@@ -1039,6 +1037,7 @@ func (a *App) memListCard(c *ui.Context, p *theme.Palette, st *memState, activit
 				r.Label("Refresh")
 				if r.Clicked() {
 					a.memFetchList(st, true, st.page)
+					a.memFetchStats(st)
 				}
 				if a.sw.str("memory.source") != "openviking" {
 					cl := memButton(c.Key("clear"), p, memBtnDestructive, memBtnSm, siMemTrash2, sgTextY, false, T("settings.memory.clearAll", "Clear All"), len(st.memories) == 0)

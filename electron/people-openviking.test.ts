@@ -54,18 +54,33 @@ describe('OpenViking Node people route guards', () => {
         expect(JSON.parse(seen[0].body)).toEqual({ text: 'hello' });
     });
 
-    it('server.ts people handlers call guard before touching local .md files', () => {
+    it('server.ts people handlers call guard before touching local .md files across full method bodies', () => {
         const src = fs.readFileSync(path.join(__dirname, 'server.ts'), 'utf8');
-        for (const sig of ['private async getPerson(', 'private async putPerson(', 'private async deletePerson(']) {
-            const i = src.indexOf(sig);
-            expect(i).toBeGreaterThan(0);
-            const body = src.slice(i, i + 1400);
+        const sliceMethod = (sig: string): string => {
+            const start = src.indexOf(sig);
+            expect(start).toBeGreaterThan(0);
+            const rest = src.slice(start);
+            const nextRel = rest.slice(1).search(/\n {4}private /);
+            expect(nextRel).toBeGreaterThan(0);
+            return rest.slice(0, nextRel + 1);
+        };
+        const checkOrder = (body: string): void => {
             const guardIdx = body.indexOf('openVikingPeopleNodeGuard');
             expect(guardIdx).toBeGreaterThan(0);
-            const writeIdx = body.indexOf('writeFileSync');
-            const unlinkIdx = body.indexOf('unlinkSync');
-            if (writeIdx !== -1) expect(guardIdx).toBeLessThan(writeIdx);
-            if (unlinkIdx !== -1) expect(guardIdx).toBeLessThan(unlinkIdx);
+            expect(guardIdx).toBeLessThan(body.length);
+            for (const token of ['writeFileSync', 'unlinkSync']) {
+                const idx = body.indexOf(token);
+                expect(idx === -1 || guardIdx < idx).toBe(true);
+            }
+        };
+        for (const sig of ['private async getPeople(', 'private async getPerson(', 'private async putPerson(', 'private async deletePerson(']) {
+            const body = sliceMethod(sig);
+            expect(body.length).toBeGreaterThan(100);
+            checkOrder(body);
         }
+        const guarded = sliceMethod('private async putPerson(');
+        const broken = guarded.replace('openVikingPeopleNodeGuard', 'removedGuard');
+        expect(broken.indexOf('openVikingPeopleNodeGuard')).toBe(-1);
+        expect(() => checkOrder(broken)).toThrow();
     });
 });

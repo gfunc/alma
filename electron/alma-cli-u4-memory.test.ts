@@ -67,7 +67,7 @@ async function startHarness(): Promise<Harness> {
                     return send(200, { name, content: 'appended', raw: 'appended', frontmatter: {}, hasAvatar: false });
                 }
                 if (req.method === 'PUT') {
-                    const rawVal = typeof body?.raw === 'string' ? body.raw : '';
+                    const rawVal = typeof body?.append === 'string' ? `appended:${String(body.append)}` : typeof body?.raw === 'string' ? body.raw : '';
                     return send(200, { name, content: rawVal, raw: rawVal, frontmatter: {}, hasAvatar: false });
                 }
                 if (req.method === 'DELETE') {
@@ -193,9 +193,9 @@ describe('alma CLI user/people/memory file convergence over HTTP', () => {
 
         const app = await runCLI(h, ['people', 'append', 'bob', 'likes tea']);
         expect(app.code, app.stderr).toBe(0);
-        const appReqs = h.requests.filter(r => r.method === 'POST' && r.url.startsWith('/api/people/bob/append'));
+        const appReqs = h.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/people/bob') && r.body && 'append' in r.body);
         expect(appReqs.length).toBe(1);
-        expect(String(appReqs[0].body?.text ?? '')).toBe('likes tea');
+        expect(String(appReqs[0].body?.append ?? '')).toBe('likes tea');
 
         const show = await runCLI(h, ['people', 'show', 'amy']);
         expect(show.code).toBe(0);

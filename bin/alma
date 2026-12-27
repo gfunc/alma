@@ -4380,6 +4380,10 @@ Environment:
                 console.error('Usage: alma memory file-append "<text>" [--date YYYY-MM-DD] [--file MEMORY.md]');
                 proc.exit(1);
             }
+            if (proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' && !/^[A-Za-z0-9_-]{1,64}$/.test(proc.env.ALMA_BOT_ID)) {
+                console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+                proc.exit(1);
+            }
             const body = { text };
             if (fileDate) body.date = fileDate;
             if (fileRel) body.file = fileRel;
@@ -5316,11 +5320,18 @@ Environment:
     if (cmd === 'user') {
         const proc = globalThis.process;
         const sub = args[1];
-        const botId = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' ? proc.env.ALMA_BOT_ID : '';
+        const globalFlag = args.includes('--global');
+        const isShow = !sub || sub === 'show';
+        const rawBotId = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' ? proc.env.ALMA_BOT_ID : '';
+        if (rawBotId && !/^[A-Za-z0-9_-]{1,64}$/.test(rawBotId)) {
+            console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+            proc.exit(1);
+        }
+        const botId = globalFlag && isShow ? '' : rawBotId;
         const qs = botId ? '?botId=' + encodeURIComponent(botId) : '';
-        if (!sub || sub === 'show') {
+        if (isShow) {
             const res = await api('GET', '/api/memories/ov-user' + qs);
-            if (res && res.found !== false && typeof res.content === 'string' && res.content !== '') {
+            if (res && typeof res.content === 'string' && res.content !== '' && (res.found !== false || res.localUnsynced === true)) {
                 console.log(res.content);
             } else {
                 console.log('No USER.md found. Create one with: alma user set "<content>"');
@@ -13212,7 +13223,12 @@ Without --squad: the squad of the project this folder is in.`;
         const proc = globalThis.process;
         const fs = await import('fs');
         const pathMod = await import('path');
-        const peopleBot = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' && /^[\w-]+$/.test(proc.env.ALMA_BOT_ID) ? proc.env.ALMA_BOT_ID : '';
+        const rawPeopleBot = proc.env.ALMA_BOT_ID && proc.env.ALMA_BOT_ID !== 'alma' ? proc.env.ALMA_BOT_ID : '';
+        if (rawPeopleBot && !/^[A-Za-z0-9_-]{1,64}$/.test(rawPeopleBot)) {
+            console.error('Error: ALMA_BOT_ID must be 1-64 letters, digits, underscore, or hyphen.');
+            proc.exit(1);
+        }
+        const peopleBot = rawPeopleBot;
         const profileDir =
             proc.env.ALMA_PEOPLE_DIR ||
             (peopleBot
@@ -13300,8 +13316,8 @@ Without --squad: the squad of the project this folder is in.`;
                 console.error('Usage: alma people append <name> <content>');
                 proc.exit(1);
             }
-            const body = peopleBot ? { text: content, botId: peopleBot } : { text: content };
-            const r = await call('POST', `/api/people/${encodeURIComponent(name)}/append${qs}`, body);
+            const body = peopleBot ? { append: content, botId: peopleBot } : { append: content };
+            const r = await call('PUT', `/api/people/${encodeURIComponent(name)}${qs}`, body);
             if (!r.ok) failHTTP(r);
             console.log(`✅ Appended to "${name}" profile.`);
             return;
