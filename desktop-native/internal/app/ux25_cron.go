@@ -611,10 +611,12 @@ func (a *App) cronMoveDialog(c *ui.Context, p *theme.Palette, st *cronState) {
 
 // cronPlatforms are where a job's results can go besides Alma: the
 // chat bots set up in Settings → Channels (Feishu/Lark: Discord: _hyvex_a).
-var cronPlatforms = []string{"telegram", "discord", "weixin", "feishu", "lark", "dingtalk"}
+var cronPlatforms = []string{"telegram", "discord", "weixin", "feishu", "lark", "dingtalk", "wecom"}
 
 func cronPlatformName(plat string) string {
 	switch plat {
+	case "wecom":
+		return "WeCom"
 	case "discord":
 		return "Discord"
 	case "weixin":

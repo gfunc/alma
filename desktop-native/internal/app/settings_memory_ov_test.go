@@ -101,6 +101,11 @@ func TestMemoryOVHidesBuiltinControlsAndFormatsChipsAndDates(t *testing.T) {
 	if !tt.HasText("API Key") {
 		t.Fatal("OV API key field label missing")
 	}
+	for _, lbl := range []string{"Persona timeout (ms)", "Recall timeout (ms)", "Recall token budget"} {
+		if !tt.HasText(lbl) {
+			t.Fatalf("OV numeric field label %q not rendered: %v", lbl, tt.Texts())
+		}
+	}
 	for _, forbidden := range []string{"Clear All", "Embedding Model", "Memory Sleep", "Invalid Date", "Screen Activity", "Rebuild Embeddings"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("OV mode must not render %q; texts=%v", forbidden, tt.Texts())

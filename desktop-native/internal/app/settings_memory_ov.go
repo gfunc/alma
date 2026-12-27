@@ -47,9 +47,18 @@ func memOVConfigFields(c *ui.Context, p *theme.Palette, s *settingsWindow, st *m
 			sLabel(c, p, ovBilingual("User (optional)", "User（可选）"))
 			s.netSInput(c, p, "memory.openviking.user", "User", false, true)
 		})
-		s.netSNumber(c.Key("n-pt"), p, "memory.openviking.personaTimeoutMs", "Persona timeout (ms)", "", 100, 30000, 1)
-		s.netSNumber(c.Key("n-rt"), p, "memory.openviking.recallTimeoutMs", "Recall timeout (ms)", "", 100, 60000, 1)
-		s.netSNumber(c.Key("n-rb"), p, "memory.openviking.recallTokenBudget", "Recall token budget", "", 64, 32000, 1)
+		ui.Column(c.Key("f-pt")).Gap(sgTextY).Children(func() {
+			sLabel(c, p, ovBilingual("Persona timeout (ms)", "档案读取超时 (ms)"))
+			s.netSNumber(c.Key("n-pt"), p, "memory.openviking.personaTimeoutMs", "Persona timeout (ms)", "", 100, 30000, 1)
+		})
+		ui.Column(c.Key("f-rt")).Gap(sgTextY).Children(func() {
+			sLabel(c, p, ovBilingual("Recall timeout (ms)", "召回超时 (ms)"))
+			s.netSNumber(c.Key("n-rt"), p, "memory.openviking.recallTimeoutMs", "Recall timeout (ms)", "", 100, 60000, 1)
+		})
+		ui.Column(c.Key("f-rb")).Gap(sgTextY).Children(func() {
+			sLabel(c, p, ovBilingual("Recall token budget", "召回 Token 预算"))
+			s.netSNumber(c.Key("n-rb"), p, "memory.openviking.recallTokenBudget", "Recall token budget", "", 64, 32000, 1)
+		})
 		if st.stats != nil && st.stats.Extraction != nil && st.stats.Extraction.Error != "" {
 			memErrorBox(c, p, st.stats.Extraction.Error)
 		}

@@ -112,3 +112,38 @@ func TestCronDeliverPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestCronDeliverWeComPlatformLabel(t *testing.T) {
+	fxWithLang(t, "en")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/api/cron/jobs" {
+			w.Write([]byte(`[{"id":"j9","name":"Briefing","scheduleType":"cron","schedule":"48 8 * * *","executionMode":"isolated","payload":{"deliverTo":"A205820","deliveryPlatform":"wecom"},"enabled":false,"runCount":0}]`))
+			return
+		}
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	a := New()
+	a.client = api.NewClient(srv.URL)
+	a.settingsTree = map[string]any{}
+	a.showSettings("cron", "")
+	tt := ui.NewTester(a.SettingsView, 1000, 1400)
+	for i := 0; i < 30; i++ {
+		time.Sleep(5 * time.Millisecond)
+		tt.Advance(8 * time.Millisecond)
+		tt.Frame()
+	}
+	all := strings.Join(tt.Texts(), "|")
+	if !strings.Contains(all, "WeCom A205820") {
+		t.Fatalf("wecom delivery label not rendered as WeCom: %q", all)
+	}
+	found := false
+	for _, pl := range cronPlatforms {
+		if pl == "wecom" {
+			found = true
+		}
+	}
+	if !found || cronPlatformName("wecom") != "WeCom" {
+		t.Fatalf("cronPlatforms=%v name=%q", cronPlatforms, cronPlatformName("wecom"))
+	}
+}
