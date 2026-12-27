@@ -3,14 +3,19 @@ package memories
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/openviking"
 )
 
@@ -81,11 +86,74 @@ func TestPerfOVRecallProbe(t *testing.T) {
 	}
 }
 
+func u5PerfProbeOwnOV(t *testing.T) (*openviking.Client, string, string, memscope.Paths) {
+	t.Helper()
+	script := strings.TrimSpace(os.Getenv("ALMA_OV_TEST_SCRIPT"))
+	if script == "" || !filepath.IsAbs(script) {
+		if _, file, _, ok := runtime.Caller(0); ok {
+			if abs, err := filepath.Abs(filepath.Join(filepath.Dir(file), "..", "..", "..", "scripts", "ov-test-docker.sh")); err == nil {
+				script = abs
+			}
+		}
+	}
+	inst := fmt.Sprintf("u5hp%05d", os.Getpid()%100000)
+	clean := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		_ = osexec.CommandContext(ctx, "/bin/bash", script, "clean", inst).Run()
+	}
+	clean()
+	startOne := func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		cmd := osexec.CommandContext(ctx, "/bin/bash", script, "start", inst)
+		cmd.Env = os.Environ()
+		b, _ := cmd.CombinedOutput()
+		return string(b)
+	}
+	out := startOne()
+	if !strings.Contains(out, "URL=") {
+		clean()
+		out = startOne()
+	}
+	t.Cleanup(clean)
+	kv := map[string]string{}
+	for _, ln := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok {
+			kv[k] = v
+		}
+	}
+	rawURL := strings.TrimRight(strings.TrimSpace(kv["URL"]), "/")
+	key := ""
+	if b, err := os.ReadFile(kv["CLIENT_ENV"]); err == nil {
+		for _, ln := range strings.Split(string(b), "\n") {
+			if k, v, ok := strings.Cut(ln, "="); ok && k == "ALMA_TEST_OV_API_KEY" {
+				key = strings.TrimSpace(v)
+			}
+		}
+	}
+	u, err := ovParseTestURL(rawURL)
+	if err != nil || key == "" {
+		t.Fatalf("own probe OV invalid url=%q keySet=%v", rawURL, key != "")
+	}
+	c, err := openviking.New(openviking.Config{BaseURL: u.String(), APIKey: key})
+	if err != nil {
+		t.Fatalf("openviking.New own probe: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, err := c.Identity(ctx)
+	if err != nil {
+		t.Fatalf("own probe OV Identity: %v", err)
+	}
+	return c, strings.TrimRight(u.String(), "/"), key, memscope.Paths{UserID: id.UserID}
+}
+
 func TestPerfU1HungSweepProbe(t *testing.T) {
 	if os.Getenv("OV_PERF_PROBE") != "1" {
 		t.Skip("set OV_PERF_PROBE=1 to run hung-sweep recall probe")
 	}
-	c, rawURL, key, paths := liveOVTestEnv(t)
+	c, rawURL, key, paths := u5PerfProbeOwnOV(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -130,14 +198,20 @@ func TestPerfU1HungSweepProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warm OV backend: %v", err)
 	}
-	warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
-	_, err = b.client.Search(warmCtx, openviking.SearchContextRequest{
-		Mode: "context", ContextType: "memory", Query: "Hung sweep recall budget proof " + tok,
-		QueryExpansion: "off", Limit: 3, MaxTokens: 400, ExcludeURIs: []string{b.paths.PeersRootURI()},
-	})
-	warmCancel()
-	if err != nil {
-		t.Fatalf("warm OV search: %v", err)
+	var warmSearchErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
+		_, warmSearchErr = b.client.Search(warmCtx, openviking.SearchContextRequest{
+			Mode: "context", ContextType: "memory", Query: "Hung sweep recall budget proof " + tok,
+			QueryExpansion: "off", Limit: 3, MaxTokens: 400, ExcludeURIs: []string{b.paths.PeersRootURI()},
+		})
+		warmCancel()
+		if warmSearchErr == nil {
+			break
+		}
+	}
+	if warmSearchErr != nil {
+		t.Fatalf("warm OV search: %v", warmSearchErr)
 	}
 
 	var warmTagErr error
