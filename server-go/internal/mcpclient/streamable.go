@@ -79,15 +79,13 @@ func (t *streamableTransport) close() {
 }
 
 func (t *streamableTransport) send(ctx context.Context, msg *jsonx.Object) error {
-	rctx, rcancel := linkedContext(ctx, t.ctx)
-	defer rcancel()
-	h, err := t.headers(rctx)
+	h, err := t.headers(ctx)
 	if err != nil {
 		return err
 	}
 	h.Set("content-type", "application/json")
 	h.Set("accept", "application/json, text/event-stream")
-	req, err := http.NewRequestWithContext(rctx, http.MethodPost, t.url, bytes.NewReader(jsonx.Marshal(msg)))
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, t.url, bytes.NewReader(jsonx.Marshal(msg)))
 	if err != nil {
 		return &fetchFailed{cause: err}
 	}

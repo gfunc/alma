@@ -330,23 +330,6 @@ func parseMessage(data string) (*jsonx.Object, bool) {
 	return msg, true
 }
 
-func linkedContext(ctx, life context.Context) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	c, cancel := context.WithCancel(ctx)
-	if life != nil {
-		go func() {
-			select {
-			case <-life.Done():
-				cancel()
-			case <-c.Done():
-			}
-		}()
-	}
-	return c, cancel
-}
-
 func protocolVersionsIn(body string) []string {
 	v, err := jsonx.Parse([]byte(strings.TrimSpace(body)))
 	if err != nil {

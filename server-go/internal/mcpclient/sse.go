@@ -224,9 +224,7 @@ func (t *sseTransport) post(ctx context.Context, msg *jsonx.Object, authed bool)
 		return err
 	}
 	h.Set("content-type", "application/json")
-	rctx, rcancel := linkedContext(ctx, t.ctx)
-	defer rcancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodPost, ep.String(), bytes.NewReader(jsonx.Marshal(msg)))
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, ep.String(), bytes.NewReader(jsonx.Marshal(msg)))
 	if err != nil {
 		return err
 	}

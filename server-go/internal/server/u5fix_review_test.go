@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
-	"github.com/yetone/alma/server-go/internal/nodechild"
 	"github.com/yetone/alma/server-go/internal/turnprep"
 	"github.com/yetone/alma/server-go/internal/wecom"
 )
@@ -244,7 +243,6 @@ func TestU5FixWecomTranscribeEmptyChildErrors(t *testing.T) {
 	if s.MCP != nil {
 		s.MCP.Publish = nil
 	}
-	s.Child = nodechild.New(nodechild.Config{Lazy: true})
 	audio := filepath.Join(t.TempDir(), "voice.ogg")
 	if err := os.WriteFile(audio, []byte("fake-ogg-bytes"), 0o600); err != nil {
 		t.Fatal(err)
