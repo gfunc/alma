@@ -32,11 +32,18 @@ func TestU5WecomPlatformMappingReturnsWecom(t *testing.T) {
 func TestU5ChatsendExplicitWecomOverridesMappingAndSendsStringChatID(t *testing.T) {
 	db := u5ChatDB(t, [][2]string{{"A205820", "telegram"}})
 	var sent []*jsonx.Object
+	fallbackCalls := 0
 	reg := router.New("")
 	svc := &Service{
 		DB: func() *sql.DB { return db },
-		Send: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, error) {
+		Wecom: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
 			sent = append(sent, req)
+			o := jsonx.NewObject()
+			o.Set("sent", true)
+			return o, true
+		},
+		Send: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, error) {
+			fallbackCalls++
 			o := jsonx.NewObject()
 			o.Set("sent", true)
 			return o, nil
@@ -77,6 +84,12 @@ func TestU5ChatsendExplicitWecomOverridesMappingAndSendsStringChatID(t *testing.
 		if got.Val("kind") != tc.kind {
 			t.Errorf("%s downstream kind = %v, want %s", tc.path, got.Val("kind"), tc.kind)
 		}
+		if (tc.kind == "document" || tc.kind == "photo" || tc.kind == "video") && got.Val("caption") == nil {
+			t.Errorf("%s expected caption forwarded once, got nil", tc.path)
+		}
+	}
+	if fallbackCalls != 0 {
+		t.Errorf("wecom sends fell through to Node/Telegram Send %d times, want 0", fallbackCalls)
 	}
 }
 
@@ -86,11 +99,15 @@ func TestU5ChatsendMappingWecomWithoutExplicitPlatformUsesWecom(t *testing.T) {
 	reg := router.New("")
 	svc := &Service{
 		DB: func() *sql.DB { return db },
-		Send: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, error) {
+		Wecom: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
 			sent = append(sent, req)
 			o := jsonx.NewObject()
 			o.Set("sent", true)
-			return o, nil
+			return o, true
+		},
+		Send: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, error) {
+			t.Errorf("wecom send fell through to Node/Telegram Send: %s", jsonx.MarshalString(req))
+			return nil, nil
 		},
 		NodeUp: func() bool { return true },
 	}

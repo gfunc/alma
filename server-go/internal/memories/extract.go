@@ -295,12 +295,38 @@ func (s *Service) summarizeAndStore(ctx context.Context, in TurnMemory) (created
 		memPlatform = platform.String
 		run.userID = platform.String + ":" + extUser.String
 	}
-	for i := len(messages) - 1; i >= 0; i-- {
+	scanEnd := len(messages)
+	if in.MessageID != "" {
+		for j := len(messages) - 1; j >= 0; j-- {
+			if idStr, ok := messages[j].ID.(string); ok && idStr == in.MessageID {
+				scanEnd = j + 1
+				break
+			}
+		}
+	}
+	for i := scanEnd - 1; i >= 0; i-- {
 		if messages[i].Role != "user" {
 			continue
 		}
 		if m := idMarker.FindStringSubmatch(texts[i]); m != nil {
 			run.userID = memplatform.ForID(memPlatform, m[1]) + ":" + m[1]
+		}
+		if memPlatform == "wecom" {
+			// Prefer this turn's own user row metadata over the group mapping's
+			// external_user_id, which an interleaved later speaker overwrites.
+			ext := ""
+			if idStr, ok := messages[i].ID.(string); ok && idStr != "" {
+				var raw sql.NullString
+				if err := db.QueryRowContext(ctx, `SELECT json_extract("metadata", '$.externalUserId') FROM "chat_messages" WHERE "id" = ? LIMIT 1`, idStr).Scan(&raw); err == nil && raw.Valid {
+					ext = strings.TrimSpace(raw.String)
+				}
+			}
+			ext = strings.TrimSpace(strings.TrimPrefix(ext, "wecom:"))
+			if ext != "" {
+				run.userID = "wecom:" + ext
+			} else {
+				run.userID = "wecom:" + strings.TrimSpace(strings.TrimPrefix(extUser.String, "wecom:"))
+			}
 		}
 		break
 	}

@@ -15,6 +15,7 @@
 //                               the sends Go made, in order
 //   {op:'connected', brand}  → restartFeishuBot (a connect flow finished)
 //   {op:'stop', brand}       → stop and drop the brand's bridge (disconnect)
+//   {op:'wecom-transcribe', path, skipCloud?} → {text} for Go's WeCom voice hook (cloud then downloaded local whisper)
 //
 // POST /__alma_go/weixin
 //   {op:'prepare'}           → the bridge (lazily, as /api/weixin/qrcode did)
@@ -103,6 +104,23 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
                 case 'stop':
                     await deps.stopFeishu(brandOf(b.brand));
                     return res.json({});
+                case 'wecom-transcribe': {
+                    const audioPath = str(b.path);
+                    if (!audioPath) return res.json({ text: '' });
+                    const { runWecomTranscribe } = await import('./wecom-transcribe');
+                    const { transcribeFeishuAudioCloud, transcribeFeishuAudioLocal } = await import('./channels/feishu-bot');
+                    const { databaseService } = await import('./database-sqlite');
+                    const text = await runWecomTranscribe(audioPath, {
+                        cloud: p => (b.skipCloud === true ? Promise.resolve(null) : transcribeFeishuAudioCloud(p)),
+                        local: (p, model, language) => transcribeFeishuAudioLocal(p, model, language),
+                        whisper: () => {
+                            const row = databaseService.getSettings();
+                            const parsed = row ? (JSON.parse(row.settingsData) as { whisper?: { model?: string; language?: string } }) : {};
+                            return { model: parsed.whisper?.model || 'base', language: parsed.whisper?.language || 'auto' };
+                        },
+                    });
+                    return res.json({ text });
+                }
             }
             res.status(400).json({ error: 'unknown op' });
         } catch (e) {

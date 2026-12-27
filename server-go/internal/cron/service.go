@@ -311,10 +311,10 @@ func getDeliveryPlatform(payload any) (string, error) {
 	if isUndef(p) || p == "telegram" {
 		return "telegram", nil
 	}
-	if p == "discord" || p == "weixin" || p == "feishu" || p == "lark" || p == "dingtalk" {
+	if p == "discord" || p == "weixin" || p == "feishu" || p == "lark" || p == "dingtalk" || p == "wecom" {
 		return p.(string), nil
 	}
-	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark or dingtalk")
+	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk or wecom")
 }
 
 func (s *Service) applyDefaultTimezone(scheduleType any, payload any) *jsonx.Object {
@@ -699,7 +699,9 @@ func (s *Service) failureNoticeInThread(t *task, job any, runID, reason string) 
 	text := fmt.Sprintf("⚠️ Scheduled task \"%s\" failed: %s", toStr(get(job, "name")), reason)
 	var o *jsonx.Object
 	var err error
-	t.await(func() { o, err = s.node(false, "post", "threadId", tid, "text", text, "meta", meta, "replyTo", undefined) })
+	t.await(func() {
+		o, err = s.node(false, "post", "threadId", tid, "text", text, "meta", meta, "replyTo", undefined)
+	})
 	switch {
 	case err != nil:
 		s.annotateRun(get(job, "id"), runID, "[Failure Notice Failed] "+err.Error())

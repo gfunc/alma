@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"strings"
 	"time"
 	"unicode/utf16"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/personal"
 	"github.com/yetone/alma/server-go/internal/providers"
 )
 
@@ -35,6 +38,8 @@ func (o *Ops) deliver(b *jsonx.Object) (*jsonx.Object, error) {
 		return o.deliverWeixin(b)
 	case "dingtalk":
 		return o.deliverDingtalk(b)
+	case "wecom":
+		return o.deliverWecom(b)
 	case "feishu", "lark":
 		// Never the Telegram send below: a Feishu/Lark chat id is not a
 		// Telegram chat.
@@ -162,6 +167,30 @@ func (o *Ops) deliverDingtalk(b *jsonx.Object) (*jsonx.Object, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := o.Dingtalk(ctx, target, text); err != nil {
+		return nil, err
+	}
+	return jsonx.NewObject(), nil
+}
+
+// deliverWecom sends a routine's text to a WeCom chat id or raw userid. Quiet
+// "(no output)" replies send zero messages here too, before any nil-bot check,
+// because Handle("deliver") and failure notices call it directly as well.
+func (o *Ops) deliverWecom(b *jsonx.Object) (*jsonx.Object, error) {
+	target, ok := b.Val("target").(string)
+	text, ok2 := b.Val("text").(string)
+	if !ok || !ok2 || strings.TrimSpace(target) == "" {
+		return nil, errors.New("WeCom delivery needs a string target")
+	}
+	if personal.IsQuietRunReply(text) {
+		log.Printf("[cron-go] wecom delivery to %s skipped quiet reply", target)
+		return jsonx.NewObject(), nil
+	}
+	if o.Wecom == nil {
+		return nil, errors.New("WeCom bot not active")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := o.Wecom(ctx, target, text); err != nil {
 		return nil, err
 	}
 	return jsonx.NewObject(), nil

@@ -7,6 +7,7 @@ package turnprep
 // to Go's own analyses.
 
 import (
+	"strings"
 	"unicode/utf16"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -20,6 +21,23 @@ const AutoToolSelection = "__auto__"
 // AnalysisMCPTool is one mcpToolsForAnalysis entry.
 type AnalysisMCPTool struct {
 	ID, Name, Description, ServerName string
+}
+
+// wecomMemoryUserIDFromRow prefers this turn's last user row metadata
+// externalUserId over the shared group channel_mappings.external_user_id,
+// which a later speaker may already have overwritten.
+func wecomMemoryUserIDFromRow(fallback string, last *jsonx.Object) string {
+	if last != nil {
+		if meta, ok := jsonx.AsObject(last.Val("metadata")); ok && meta != nil {
+			if ext, _ := meta.Val("externalUserId").(string); strings.TrimSpace(ext) != "" {
+				ext = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ext), "wecom:"))
+				if ext != "" {
+					return "wecom:" + ext
+				}
+			}
+		}
+	}
+	return "wecom:" + strings.TrimPrefix(strings.TrimPrefix(fallback, "wecom:"), "wecom:")
 }
 
 // ChannelMapping is the thread's active channel_mappings row.
@@ -223,6 +241,9 @@ func AnalysesSections(in AnalysesInputs) (*jsonx.Object, string) {
 		}
 		if m := idTag.FindStringSubmatch(raw); m != nil {
 			userID = memplatform.ForID(platform, m[1]) + ":" + m[1]
+		}
+		if platform == "wecom" {
+			userID = wecomMemoryUserIDFromRow(userID, last)
 		}
 		s := jsonx.NewObject()
 		s.Set("message", text)

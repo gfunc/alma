@@ -184,6 +184,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/vitals"
 	"github.com/yetone/alma/server-go/internal/voicesend"
 	"github.com/yetone/alma/server-go/internal/webhooks"
+	"github.com/yetone/alma/server-go/internal/wecom"
 	"github.com/yetone/alma/server-go/internal/weixin"
 	"github.com/yetone/alma/server-go/internal/weixinbridge"
 	"github.com/yetone/alma/server-go/internal/whisper"
@@ -258,6 +259,7 @@ type Server struct {
 	WeixinBrain   *weixinbridge.Service           // the WeChat bot's WeixinBridge, unless ALMA_NODE_WEIXIN=1
 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
 	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
+	Wecom         *wecom.Service                  // WeCom AI Bot long connection: Go's alone, off unless settings.wecom.enabled
 	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
@@ -688,8 +690,8 @@ func New(cfg Config) *Server {
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
 	}
-	s.Threads.HiddenThread = s.lanes.Has       // after OnBroadcast: the orchestrator above hears a lane, no client does
-	s.Threads.LiveRooms = func() []string {    // a room's members think in their lanes: it has no turn of its own
+	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
+	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
 		if s.Bots == nil {
 			return nil
 		}
@@ -1874,7 +1876,19 @@ func New(cfg Config) *Server {
 			s.Dingtalk.SettingsWritten(previous, current)
 		}
 	}
-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
+	s.Wecom = wecom.New(wecom.Config{
+		DB:       s.DB,
+		Settings: s.Settings.Stored,
+		DataDir:  s.cfg.DataDir,
+		WSURL:    func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
+		HTTP:     func() *http.Client { return providers.GlobalClient(s.DB) },
+		Logf:     log.Printf,
+		// ALMA_WECOM_BOT_WS_URL overrides the gateway for local tests only; unset means WeCom production.
+		BotWSURL:   strings.TrimSpace(os.Getenv("ALMA_WECOM_BOT_WS_URL")),
+		Transcribe: s.wecomTranscribe,
+	})
+	s.Wecom.Register(r)
+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Wecom: s.chatSendWecom}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
@@ -2101,6 +2115,23 @@ func New(cfg Config) *Server {
 				prev(previous, current)
 			}
 			s.Raft.SettingsWritten(previous, current)
+		}
+	}
+	if s.Wecom != nil {
+		// Placed after Feishu's direct AfterWrite assignment above so prev
+		// chains Feishu, DingTalk and every other settings hook.
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			go func() {
+				actx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				if err := s.Wecom.ApplySettings(actx); err != nil {
+					log.Printf("[WeCom] apply settings after write: %v", err)
+				}
+			}()
 		}
 	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
@@ -2348,6 +2379,9 @@ func New(cfg Config) *Server {
 				ops.Weixin = s.WeixinBrain.CronSend
 			}
 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+			if s.Wecom != nil {
+				ops.Wecom = s.Wecom.CronSend
+			}
 			ops.Feishu = s.cronSendFeishu
 			if ths.Reindex != nil && s.Threads != nil {
 				// G10b: a routine's reply is written, indexed and broadcast here.
@@ -2917,6 +2951,15 @@ func (s *Server) Run(ctx context.Context) error {
 			s.Dingtalk.Boot()
 		}
 	}()
+	if s.Wecom != nil {
+		go func() {
+			bctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := s.Wecom.ApplySettings(bctx); err != nil {
+				log.Printf("[WeCom] apply settings at boot: %v", err)
+			}
+		}()
+	}
 	if s.raftGo() {
 		go func() { // G284: the boot's initializeRaftBot
 			if s.goReady(ctx) == nil {
@@ -3086,6 +3129,13 @@ func (s *Server) stopServices(budget time.Duration) {
 	}
 	if s.Dingtalk != nil {
 		stop("dingtalk", s.Dingtalk.Close)
+	}
+	if s.Wecom != nil {
+		stop("wecom", func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = s.Wecom.Close(cctx)
+		})
 	}
 	if s.Chrome != nil {
 		stop("chrome", s.Chrome.Close)
@@ -3801,6 +3851,117 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	if h.s.toolGroupSummaries != nil && at != nil && at.MessageID != "" {
 		go h.s.toolGroupSummaries.EnqueueMessage(threadID, at.MessageID)
 	}
+}
+
+// chatSendWecom adapts wecom.Service to chatsend's callback contract.
+// ok is always true for a chosen wecom send so chatsend never hands A205820
+// to Node or Telegram as a numeric chat id.
+func (s *Server) chatSendWecom(ctx context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
+	out := func(kv ...any) *jsonx.Object {
+		o := jsonx.NewObject()
+		for i := 0; i+1 < len(kv); i += 2 {
+			o.Set(kv[i].(string), kv[i+1])
+		}
+		return o
+	}
+	if s.Wecom == nil || s.Wecom.Status().State != wecom.StateConnected {
+		return out("inactive", true), true
+	}
+	chatID, _ := req.Val("chatId").(string)
+	if chatID == "" {
+		return out("failed", true, "message", "chatId required"), true
+	}
+	kind, _ := req.Val("kind").(string)
+	var err error
+	if kind == "text" {
+		text, _ := req.Val("text").(string)
+		err = s.Wecom.SendText(ctx, chatID, text)
+	} else {
+		fp, _ := req.Val("filePath").(string)
+		caption, _ := req.Val("caption").(string)
+		if fp == "" {
+			return out("failed", true, "message", "filePath required"), true
+		}
+		// wecom.SendFile already delivers a non-empty caption once via SendText.
+		err = s.Wecom.SendFile(ctx, chatID, fp, caption)
+	}
+	if err != nil {
+		return out("failed", true, "message", err.Error()), true
+	}
+	return out("sent", true), true
+}
+
+// wecomTranscribeText tries configured cloud STT first and falls back to local
+// whisper; missing model or empty transcript returns "" with nil error so the
+// bridge sends its brief empty-transcript notice.
+func wecomTranscribeText(ctx context.Context, audioPath string, cloud func(context.Context, string) (string, error), local func(context.Context, string) (string, error)) (string, error) {
+	p := strings.TrimSpace(audioPath)
+	if p == "" {
+		return "", nil
+	}
+	if cloud != nil {
+		if t, err := cloud(ctx, p); err == nil && strings.TrimSpace(t) != "" {
+			return strings.TrimSpace(t), nil
+		}
+	}
+	if local == nil {
+		return "", nil
+	}
+	t, err := local(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(t), nil
+}
+
+func (s *Server) wecomTranscribe(ctx context.Context, audioPath string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	defer cancel()
+	stt := &cloudstt.Service{DB: s.DB, Resolve: s.systemProxy}
+	cloud := func(c context.Context, p string) (string, error) {
+		res, err := stt.TranscribeFile(c, p)
+		if err != nil {
+			return "", err
+		}
+		if res == nil {
+			return "", nil
+		}
+		return res.Text, nil
+	}
+	local := func(c context.Context, p string) (string, error) {
+		if s.Child == nil || s.Child.Addr() == "" {
+			return "", nil
+		}
+		// Plain nodebridge HTTP uses a 10 s client timeout, too short for local
+		// whisper, so post directly on the child address under ctx (60 s budget).
+		b := jsonx.NewObject()
+		b.Set("op", "wecom-transcribe")
+		b.Set("path", p)
+		req, err := http.NewRequestWithContext(c, http.MethodPost, "http://"+s.Child.Addr()+"/__alma_go/feishu", strings.NewReader(jsonx.MarshalString(b)))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Alma-Go-Secret", s.Secret)
+		resp, err := (&http.Client{Timeout: 0}).Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Text  string `json:"text"`
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode != http.StatusOK {
+			if out.Error != "" {
+				return "", errors.New(out.Error)
+			}
+			return "", errors.New("wecom transcribe bridge HTTP " + strconv.Itoa(resp.StatusCode))
+		}
+		return out.Text, nil
+	}
+	return wecomTranscribeText(tctx, audioPath, cloud, local)
 }
 
 // pendingSendVoice is invokePendingSendVoice: the Telegram brain's pending

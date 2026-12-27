@@ -16,6 +16,7 @@ import { getAssistantResponseText, getFinalResponseText, getRoutineCardParts } f
 import { WebSocket } from 'ws';
 import { randomUUID } from 'crypto';
 import { isQuietRunReply } from './heartbeatReply';
+import { sendWecomCronText } from '../wecom-send';
 import { conversationFileNote, writeConversationFile } from '../conversationFile';
 import { forgetIntervalPhase, observeIntervalPhase, validateNativeInterval } from './liveIntervalPhases';
 import { routineReplyTo } from '../personal/replyTarget';
@@ -24,9 +25,16 @@ import type { ChatMessageReplyTo, ReasoningEffort } from '../database-schema';
 
 export type ScheduleType = 'at' | 'every' | 'cron';
 export type ExecutionMode = 'main' | 'isolated';
-export type DeliveryPlatform = 'telegram' | 'discord' | 'weixin' | 'feishu' | 'lark';
+export type DeliveryPlatform = 'telegram' | 'discord' | 'weixin' | 'feishu' | 'lark' | 'wecom';
 
-const DELIVERY_CHANNEL: Record<DeliveryPlatform, string> = { telegram: 'Telegram', discord: 'Discord', weixin: 'WeChat', feishu: 'Feishu', lark: 'Lark' };
+const DELIVERY_CHANNEL: Record<DeliveryPlatform, string> = {
+    telegram: 'Telegram',
+    discord: 'Discord',
+    weixin: 'WeChat',
+    feishu: 'Feishu',
+    lark: 'Lark',
+    wecom: 'WeCom',
+};
 
 export interface CronJobPayload {
     /** System event text injected as user message */
@@ -239,8 +247,8 @@ export function normalizeCronReasoningEffort(value: unknown): ReasoningEffort | 
 function getDeliveryPlatform(payload?: CronJobPayload): DeliveryPlatform {
     const platform = payload?.deliveryPlatform;
     if (platform === undefined || platform === 'telegram') return 'telegram';
-    if (platform === 'discord' || platform === 'weixin' || platform === 'feishu' || platform === 'lark') return platform;
-    throw new Error('deliveryPlatform must be telegram, discord, weixin, feishu or lark');
+    if (platform === 'discord' || platform === 'weixin' || platform === 'feishu' || platform === 'lark' || platform === 'wecom') return platform;
+    throw new Error('deliveryPlatform must be telegram, discord, weixin, feishu, lark or wecom');
 }
 
 // ── Run time limit ──
@@ -859,6 +867,8 @@ export class CronService {
                 return this.sendToFeishu;
             case 'lark':
                 return this.sendToLark;
+            case 'wecom':
+                return (target, text) => sendWecomCronText(target, text);
             default:
                 return this.sendToTelegram;
         }
