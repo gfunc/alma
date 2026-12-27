@@ -674,8 +674,8 @@ import { registerB72GoBridge } from './go-b72-bridge';
 import { presentationModel, registerMediaGoBridge, type ImagePickerEntry } from './go-media-bridge';
 import { goDailySummary, registerMiscGoBridge } from './go-misc-bridge';
 import { chatSend, registerChatSendGoBridge, type GoChatSendHost } from './go-chat-send-bridge';
-import { resolveChatSendPlatform, sendWecomToGo } from './wecom-send';
-import { wecomMemoryUserId } from './wecom-speaker';
+import { resolveChatSendPlatform, sendWecomToGo, sendWecomForChatRoute, sendWecomCronText } from './wecom-send';
+import { wecomTurnMemoryUserId } from './wecom-speaker';
 import { registerComputerUseGoBridge } from './go-computer-use-bridge';
 import {
     compareSteerQueues,
@@ -8370,13 +8370,19 @@ export class APIServer {
                 if (!rawChatId) return res.status(400).json({ error: 'Invalid chatId' });
                 if (!filePath) return res.status(400).json({ error: 'filePath required' });
 
-                // Explicit body platform overrides mapping; wecom never falls back to Telegram.
-                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
-                if (platform === 'wecom') {
-                    const r = await sendWecomToGo(rawChatId, { filePath, caption });
-                    if ('error' in r) return res.status(r.status).json({ error: r.error });
+                const wr = await sendWecomForChatRoute(
+                    req.body?.platform,
+                    this.detectPlatformForChatId(rawChatId),
+                    rawChatId,
+                    { filePath, caption },
+                    GO_BRIDGE_SECRET
+                );
+                if (wr) {
+                    if ('error' in wr) return res.status(wr.status).json({ error: wr.error });
                     return res.json({ ok: true });
                 }
+                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
+                if (!platform) return res.status(400).json({ error: 'Unknown platform' });
                 if (platform === 'discord') {
                     if (!this.discordBridge) return res.status(400).json({ error: 'Discord bot not active' });
                     const messageId = await this.discordBridge.sendPhoto(rawChatId, filePath, caption);
@@ -8411,12 +8417,19 @@ export class APIServer {
                 if (!rawChatId) return res.status(400).json({ error: 'Invalid chatId' });
                 if (!filePath) return res.status(400).json({ error: 'filePath required' });
 
-                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
-                if (platform === 'wecom') {
-                    const r = await sendWecomToGo(rawChatId, { filePath, caption });
-                    if ('error' in r) return res.status(r.status).json({ error: r.error });
+                const wr = await sendWecomForChatRoute(
+                    req.body?.platform,
+                    this.detectPlatformForChatId(rawChatId),
+                    rawChatId,
+                    { filePath, caption },
+                    GO_BRIDGE_SECRET
+                );
+                if (wr) {
+                    if ('error' in wr) return res.status(wr.status).json({ error: wr.error });
                     return res.json({ ok: true });
                 }
+                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
+                if (!platform) return res.status(400).json({ error: 'Unknown platform' });
                 if (platform === 'discord') {
                     if (!this.discordBridge) return res.status(400).json({ error: 'Discord bot not active' });
                     const messageId = await this.discordBridge.sendFile(rawChatId, filePath, caption);
@@ -8450,12 +8463,19 @@ export class APIServer {
                 if (!rawChatId) return res.status(400).json({ error: 'Invalid chatId' });
                 if (!filePath) return res.status(400).json({ error: 'filePath required' });
 
-                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
-                if (platform === 'wecom') {
-                    const r = await sendWecomToGo(rawChatId, { filePath, caption });
-                    if ('error' in r) return res.status(r.status).json({ error: r.error });
+                const wr = await sendWecomForChatRoute(
+                    req.body?.platform,
+                    this.detectPlatformForChatId(rawChatId),
+                    rawChatId,
+                    { filePath, caption },
+                    GO_BRIDGE_SECRET
+                );
+                if (wr) {
+                    if ('error' in wr) return res.status(wr.status).json({ error: wr.error });
                     return res.json({ ok: true });
                 }
+                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
+                if (!platform) return res.status(400).json({ error: 'Unknown platform' });
                 if (platform === 'discord') {
                     if (!this.discordBridge) return res.status(400).json({ error: 'Discord bot not active' });
                     const messageId = await this.discordBridge.sendFile(rawChatId, filePath, caption);
@@ -9075,7 +9095,7 @@ export class APIServer {
                     if (platform === 'telegram' && rawChatId.endsWith('@im.wechat')) platform = 'weixin';
                 }
                 if (platform === 'wecom') {
-                    const r = await sendWecomToGo(rawChatId, { text });
+                    const r = await sendWecomToGo(rawChatId, { text }, undefined, GO_BRIDGE_SECRET);
                     if ('error' in r) return res.status(r.status).json({ error: r.error });
                     return res.json({ ok: true });
                 }
@@ -9100,12 +9120,13 @@ export class APIServer {
                 if (!rawChatId) return res.status(400).json({ error: 'Invalid chatId' });
                 if (!filePath) return res.status(400).json({ error: 'filePath required' });
 
-                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
-                if (platform === 'wecom') {
-                    const r = await sendWecomToGo(rawChatId, { filePath });
-                    if ('error' in r) return res.status(r.status).json({ error: r.error });
+                const wr = await sendWecomForChatRoute(req.body?.platform, this.detectPlatformForChatId(rawChatId), rawChatId, { filePath }, GO_BRIDGE_SECRET);
+                if (wr) {
+                    if ('error' in wr) return res.status(wr.status).json({ error: wr.error });
                     return res.json({ ok: true });
                 }
+                const platform = resolveChatSendPlatform(req.body?.platform, this.detectPlatformForChatId(rawChatId));
+                if (!platform) return res.status(400).json({ error: 'Unknown platform' });
                 if (platform === 'discord') {
                     if (!this.discordBridge) return res.status(400).json({ error: 'Discord bot not active' });
                     const messageId = await this.discordBridge.sendFile(rawChatId, filePath, undefined);
@@ -27546,7 +27567,7 @@ Do NOT include any explanation, just output the title directly.${
             }
         }
         if (memoryPlatform === 'wecom') {
-            memoryUserId = wecomMemoryUserId(memoryPlatform, memoryUserId, lastUserMsg?.metadata);
+            memoryUserId = wecomTurnMemoryUserId(databaseService.getSqlite(), threadId, memoryUserId, assistantMessageId ?? '');
         }
         const memoryLinkedIds = memoryUserId ? this.resolveLinkedUserIds(memoryUserId) : undefined;
         if (memoryUserId) {
@@ -29330,7 +29351,7 @@ ${memoryList}`;
             if (idMatch) memUserId = `${memoryPlatformForId(memPlatform, idMatch[1])}:${idMatch[1]}`;
         }
         if (memUserId?.startsWith('wecom:')) {
-            memUserId = wecomMemoryUserId('wecom', memUserId, lastUserMessageForAnalysis?.metadata);
+            memUserId = wecomTurnMemoryUserId(databaseService.getSqlite(), threadId, memUserId, String(lastUserMessageForAnalysis?.id ?? ''));
         }
         const runMemoryRetrieval = () =>
             this.retrieveMemoriesForContext(
@@ -45232,6 +45253,7 @@ ${result.logs}
             this.cronService.setSendToTelegram((chatId, text) => this.cronSendToTelegram(chatId, text));
             this.cronService.setSendToDiscord((channelId, text) => this.cronSendToDiscord(channelId, text));
             this.cronService.setSendToWeixin((userId, text) => this.cronSendToWeixin(userId, text));
+            this.cronService.setSendToWecom((target, text) => sendWecomCronText(target, text, GO_BRIDGE_SECRET));
             this.cronService.setSendToFeishu((chatId, text) => this.cronSendToFeishu('feishu', chatId, text));
             this.cronService.setSendToLark((chatId, text) => this.cronSendToFeishu('lark', chatId, text));
             this.cronService.setPostToThread((threadId, text, meta, replyTo, cards) => this.cronPostToThread(threadId, text, meta, replyTo, cards));

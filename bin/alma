@@ -1854,7 +1854,8 @@ Usage:
   alma terminal <exec|read|write|list|create|kill>   The terminal panel's sessions (alias: term)
   alma preview <start|stop|status|detect>   Live preview server for the workspace
 
-  alma send <photo|file|audio|video|voice> [--chat <id> | --thread <id>] [--platform weixin|telegram|discord|feishu|lark|dingtalk|wecom] <path> [caption]   Send a file to a chat or thread
+  alma send <photo|file|video|voice> [--chat <id> | --thread <id>] [--platform weixin|telegram|discord|feishu|lark|dingtalk|wecom] <path> [caption]   Send a file to a chat or thread
+  alma send audio [--chat <id> | --thread <id>] [--platform telegram] <path>   Send Telegram audio (for WeCom use alma send file --platform wecom)
   alma send widget "/absolute/path/widget.html" [title]   In a herdr pane: a live page drawn in the user's Alma chat
   alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|wecom] [--chat <id>] "<text>"   Send text as is to a channel chat (--file <path|-> for a file or stdin)
   alma chat <list|history|search>      Telegram chats Alma is in
@@ -10967,7 +10968,7 @@ Without --squad: the squad of the project this folder is in.`;
                 console.error('  --bot SLUG             a routine of that bot: it wakes the bot (its soul, memory, model) and posts in');
                 console.error('                         the bot\'s DM, or --deliver-to one of its channels. A bot\'s own turn defaults to itself.');
                 console.error(
-                    '  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|wecom   external delivery channel (default: telegram; wecom targets raw userid or group chatid such as A205820)'
+                    '  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|wecom   external delivery channel (default: telegram; wecom uses raw userid or group chatid without numeric conversion)'
                 );
                 console.error('  --deliver-to CHAT_ID   send to an explicitly authorized external target; Telegram chat/group id or Discord channel id,');
                 console.error('                         WeChat user id, i.e. ALMA_CHAT_ID when a channel message triggered this turn. NOT an Alma thread id.');
@@ -12837,6 +12838,10 @@ Without --squad: the squad of the project this folder is in.`;
             console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark, dingtalk or wecom.`);
             globalThis.process.exit(1);
         }
+        if ((subcmd || '').toLowerCase() === 'audio' && p === 'wecom') {
+            console.error('wecom audio send is not supported via send audio; use alma send file --platform wecom');
+            globalThis.process.exit(1);
+        }
 
         if (voiceText !== undefined && !isVoice) {
             console.error('❌ --text only goes with `alma send voice`.');
@@ -12844,7 +12849,10 @@ Without --squad: the squad of the project this folder is in.`;
         }
         if (!subcmd || (!actualFilePath && !(isVoice && voiceText))) {
             console.error(
-                'Usage: alma send <photo|file|audio|video|voice|widget> [--chat <chatId> | --thread <threadId>] [--platform weixin|telegram|discord|feishu|lark|dingtalk|wecom] <filePath> [caption]'
+                'Usage: alma send <photo|file|video|voice|widget> [--chat <chatId> | --thread <threadId>] [--platform weixin|telegram|discord|feishu|lark|dingtalk|wecom] <filePath> [caption]'
+            );
+            console.error(
+                '       alma send audio [--chat <chatId>] [--platform telegram] <filePath>   (WeCom audio not supported: use alma send file --platform wecom)'
             );
             console.error('       alma send widget "/absolute/path/widget.html" [title]   (a live page in the herdr chat)');
             console.error(
