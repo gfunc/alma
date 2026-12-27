@@ -345,7 +345,7 @@ func TestPeoplePutRawBuiltinWritesExactRawAndKeepsShape(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dir, "rawbob.md")); err != nil || string(b) != "custom raw body\n" {
 		t.Fatalf("builtin PUT raw file = %q err=%v", b, err)
 	}
-	if strings.Contains(string(body), `"raw"`) {
-		t.Fatalf("builtin PUT response shape must not add raw key: %s", body)
+	if !strings.Contains(string(body), `"raw":"custom raw body\n"`) {
+		t.Fatalf("builtin PUT response must include exact raw key for raw writes: %s", body)
 	}
 }

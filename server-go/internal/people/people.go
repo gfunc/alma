@@ -30,6 +30,8 @@ import (
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
@@ -234,9 +236,9 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 	if s.ovActive() {
 		return s.ovList(w, r)
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
 	}
 	st, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -278,9 +280,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	if s.ovActive() {
 		return s.ovGet(w, r, name)
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
 	}
 	p, err := readPerson(dir, name)
 	if err != nil {
@@ -289,6 +291,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	if p == nil {
 		httpx.Error(w, r, 404, "Person not found")
 		return nil
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, name+".md")); rerr == nil {
+		p.Set("raw", string(b))
 	}
 	httpx.JSON(w, r, 200, p)
 	return nil
@@ -306,9 +311,23 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 	if !ok {
 		return httpx.ErrDefer
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	scope, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	p := filepath.Join(dir, name+".md")
+	if !persona.PathWithinRoot(dir, p) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
+	if appendText, hasAppend := in.Val("append").(string); hasAppend && appendText != "" {
+		next, aerr := persona.UpdateLocalFile(p, personAppendMerge(appendText))
+		if aerr != nil {
+			httpx.Error(w, r, 500, "Failed to save person: "+safePeopleOVError(aerr))
+			return nil
+		}
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, next, false))
+		return nil
 	}
 	fm := jsonx.NewObject()
 	if v := in.Val("frontmatter"); jsonx.Truthy(v) {
@@ -328,7 +347,6 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 			return httpx.ErrDefer
 		}
 	}
-	p := filepath.Join(dir, name+".md")
 	if _, ok := regular(p); !ok {
 		return httpx.ErrDefer
 	}
@@ -336,11 +354,16 @@ func (s *Service) put(w http.ResponseWriter, r *http.Request, body []byte, over 
 		return httpx.ErrDefer
 	}
 	payload := fmStr + content
-	if rawVal, hasRaw := in.Val("raw").(string); hasRaw {
+	rawVal, hasRaw := in.Val("raw").(string)
+	if hasRaw {
 		payload = rawVal
 	}
 	if err := os.WriteFile(p, []byte(payload), 0o666); err != nil {
 		return httpx.ErrDefer // nothing written (a name the OS refuses): Node's 500
+	}
+	if hasRaw || scope.Kind == memscope.ScopeBot {
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, payload, false))
+		return nil
 	}
 	out, err := readPerson(dir, name)
 	if err != nil {
@@ -391,9 +414,9 @@ func (s *Service) delete(w http.ResponseWriter, r *http.Request, _ []byte, _ boo
 	if s.ovActive() {
 		return s.ovDelete(w, r, name)
 	}
-	dir, err := s.Dir()
-	if err != nil {
-		return httpx.ErrDefer
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
 	}
 	paths := append([]string{filepath.Join(dir, name+".md")}, avatarPaths(dir, name)...)
 	if err := removeAll(paths); err != nil {

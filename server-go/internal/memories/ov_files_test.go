@@ -237,7 +237,7 @@ func TestOVUserAndArchiveHTTPWriteThroughRealOV(t *testing.T) {
 	if _, err := os.Stat(legacyLocalMem); !os.IsNotExist(err) {
 		t.Fatalf("MEMORY.md snapshot write must not clobber or create legacy ~/.config/alma/MEMORY.md: %v", err)
 	}
-	snapMem := filepath.Join(persona.ArchiveScopeCacheDir(f.dataDir, scopeDef), "MEMORY.md")
+	snapMem := filepath.Join(persona.ConfigCacheDirForDB(f.dataDir, f.db), "MEMORY.md")
 	if b, err := os.ReadFile(snapMem); err != nil || string(b) != mfc.Content {
 		t.Fatalf("MEMORY.md snapshot in ov-cache missing or bytes differ: %q err=%v", b, err)
 	}
@@ -275,11 +275,11 @@ func TestOVArchiveHTTPFailureMirrorUnchangedAnd503Readback(t *testing.T) {
 	f := newOVFilesFixture(t, func(r *http.Request, body []byte) (int, string) {
 		switch mode.Load() {
 		case modeWrite500:
-			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/content/write") {
+			if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/api/v1/content/write") || strings.HasSuffix(r.URL.Path, "/api/v1/content/batch-write")) {
 				return http.StatusInternalServerError, `{"status":"error","error":{"code":"INJECTED_OV_500"}}`
 			}
 		case modeAcked:
-			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/content/write") {
+			if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/api/v1/content/write") || strings.HasSuffix(r.URL.Path, "/api/v1/content/batch-write")) {
 				postWrites.Add(1)
 				readsToFail.Store(2)
 				return 0, ""
@@ -344,7 +344,7 @@ func TestOVArchiveHTTPFailureMirrorUnchangedAnd503Readback(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("daily append healthy seed = %d %s, want 200", st, raw)
 	}
-	snapDaily := filepath.Join(persona.ArchiveScopeCacheDir(f.dataDir, scopeDef), dailyRel)
+	snapDaily := filepath.Join(persona.ConfigCacheDirForDB(f.dataDir, f.db), dailyRel)
 	beforeSnap, err := os.ReadFile(snapDaily)
 	if err != nil {
 		t.Fatalf("daily snapshot must exist after confirmed append: %v", err)

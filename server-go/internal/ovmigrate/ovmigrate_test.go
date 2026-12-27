@@ -158,6 +158,16 @@ func TestOVMigrateIdempotentPartialFailureAndExport(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, metadata TEXT NOT NULL, thread_id TEXT, message_id TEXT, user_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, settings_data TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	ovSettingsJSON, err := json.Marshal(map[string]any{"memory": map[string]any{"source": "openviking", "openviking": map[string]any{"baseUrl": rawURL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO app_settings (id, settings_data) VALUES ('default', ?)`, string(ovSettingsJSON)); err != nil {
+		t.Fatal(err)
+	}
 	runTok := "migrun" + strconv.Itoa(int(time.Now().UnixNano()%100000000))
 	factAlpha := "fact-alpha " + runTok
 	factBeta := "fact-beta " + runTok
@@ -189,7 +199,7 @@ func TestOVMigrateIdempotentPartialFailureAndExport(t *testing.T) {
 	up := &http.Client{Timeout: 30 * time.Second}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if faultOn.Load() && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/v1/content/write") {
+		if faultOn.Load() && r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/api/v1/content/write") || strings.HasSuffix(r.URL.Path, "/api/v1/content/batch-write")) {
 			if postWrites.Add(1) == 3 {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)

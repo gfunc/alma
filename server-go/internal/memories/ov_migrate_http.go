@@ -3,30 +3,42 @@ package memories
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/httpx"
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/ovmigrate"
 	"github.com/yetone/alma/server-go/internal/persona"
 )
 
-func ovMigrateOptionsFromBody(r *http.Request, body []byte, over bool) ovmigrate.Options {
-	var botID, ws string
-	if len(bytes.TrimSpace(body)) > 0 {
-		if in, ok := httpx.JSONBody(r, body, over); ok {
-			botID, _ = in.Val("botId").(string)
-			ws, _ = in.Val("workspacePath").(string)
+func parseStrictMigrateBody(body []byte) (*jsonx.Object, bool) {
+	out := jsonx.NewObject()
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return out, true
+	}
+	var parsed any
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil, false
+	}
+	m, ok := parsed.(map[string]any)
+	if !ok || m == nil {
+		return nil, false
+	}
+	for k, v := range m {
+		if k != "botId" && k != "workspacePath" {
+			return nil, false
 		}
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		out.Set(k, s)
 	}
-	if botID == "" {
-		botID = r.URL.Query().Get("botId")
-	}
-	if ws == "" {
-		ws = r.URL.Query().Get("workspacePath")
-	}
-	return ovmigrate.Options{Scope: ovFileScope(botID, ws)}
+	return out, true
 }
 
 func (s *Service) ovMigrateHTTP(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
@@ -34,12 +46,23 @@ func (s *Service) ovMigrateHTTP(w http.ResponseWriter, r *http.Request, body []b
 		httpx.Error(w, r, 400, "memory.source is not openviking")
 		return nil
 	}
+	in, ok := parseStrictMigrateBody(body)
+	if !ok {
+		httpx.JSON(w, r, 400, map[string]any{"error": "Migration body must be a JSON object with only string botId or workspacePath fields"})
+		return nil
+	}
+	scope, dec, ok := s.resolveOVArchiveScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	if rejectToolUserOnly(w, r, dec) {
+		return nil
+	}
 	db := s.ovRawDB()
 	if db == nil {
 		httpx.Error(w, r, 500, "database is not available")
 		return nil
 	}
-	partial := ovMigrateOptionsFromBody(r, body, over)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 	b, err := s.ovBackendFor(ctx, db)
@@ -49,17 +72,19 @@ func (s *Service) ovMigrateHTTP(w http.ResponseWriter, r *http.Request, body []b
 	}
 	cfg := OpenVikingSettingsFromDB(db)
 	home, _ := os.UserHomeDir()
+	dataDir := persona.ResolveDataDir()
 	opts := ovmigrate.Options{
-		Store:    b.client,
-		Paths:    b.paths,
-		Scope:    partial.Scope,
-		LocalDir: ovLocalScopeDir(home, partial.Scope),
-		DataDir:  persona.ResolveDataDir(),
-		BaseURL:  cfg.BaseURL,
-		APIKey:   cfg.APIKey,
-		Account:  cfg.Account,
-		User:     cfg.User,
-		DB:       db,
+		Store:          b.client,
+		Paths:          b.paths,
+		Scope:          scope,
+		LocalDir:       ovLocalScopeDir(home, scope),
+		DataDir:        dataDir,
+		DestinationKey: persona.ConfigHashForDB(db),
+		BaseURL:        cfg.BaseURL,
+		APIKey:         cfg.APIKey,
+		Account:        cfg.Account,
+		User:           cfg.User,
+		DB:             db,
 	}
 	res, err := ovmigrate.Migrate(ctx, opts)
 	if err != nil {
@@ -67,23 +92,37 @@ func (s *Service) ovMigrateHTTP(w http.ResponseWriter, r *http.Request, body []b
 		return nil
 	}
 	httpx.JSON(w, r, 200, map[string]any{
-		"ok":                   true,
-		"done":                 res.Done,
-		"skipped":              res.Skipped,
-		"uploadedFiles":        res.UploadedFiles,
-		"skippedExistingFiles": res.SkippedExistingFiles,
-		"importedMemories":     res.ImportedMemories,
-		"backupDir":            res.BackupDir,
-		"donePath":             res.DonePath,
-		"memoryUris":           res.MemoryURIs,
+		"ok":                      true,
+		"done":                    res.Done,
+		"skipped":                 res.Skipped,
+		"uploadedFiles":           res.UploadedFiles,
+		"skippedExistingFiles":    res.SkippedExistingFiles,
+		"importedMemories":        res.ImportedMemories,
+		"skippedExistingMemories": res.SkippedExistingMemories,
+		"skippedUserScoped":       res.SkippedUserScoped,
+		"skippedTemporary":        res.SkippedTemporary,
+		"conflictFiles":           res.ConflictFiles,
+		"backupDir":               res.BackupDir,
+		"donePath":                res.DonePath,
+		"memoryUris":              res.MemoryURIs,
 	})
 	return nil
 }
 
 func (s *Service) ovMigrateStatusHTTP(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
-	q := r.URL.Query()
-	scope := ovFileScope(q.Get("botId"), q.Get("workspacePath"))
-	opts := ovmigrate.Options{Scope: scope, DataDir: persona.ResolveDataDir()}
+	scope, _, ok := s.resolveOVArchiveScope(w, r, nil)
+	if !ok {
+		return nil
+	}
+	dataDir := persona.ResolveDataDir()
+	opts := ovmigrate.Options{Scope: scope, DataDir: dataDir}
+	if db := s.ovRawDB(); db != nil {
+		cfg := OpenVikingSettingsFromDB(db)
+		opts.DestinationKey = persona.ConfigHashForDB(db)
+		opts.BaseURL = cfg.BaseURL
+		opts.Account = cfg.Account
+		opts.User = cfg.User
+	}
 	st := ovmigrate.Status(opts)
 	httpx.JSON(w, r, 200, map[string]any{
 		"done":              st.Done,
@@ -100,6 +139,13 @@ func (s *Service) ovExportHTTP(w http.ResponseWriter, r *http.Request, body []by
 	in, ok := httpx.JSONBody(r, body, over)
 	if !ok {
 		httpx.Error(w, r, 400, "Invalid JSON body")
+		return nil
+	}
+	scope, dec, ok := s.resolveOVArchiveScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	if rejectToolUserOnly(w, r, dec) {
 		return nil
 	}
 	dir, _ := in.Val("dir").(string)
@@ -120,7 +166,6 @@ func (s *Service) ovExportHTTP(w http.ResponseWriter, r *http.Request, body []by
 		return nil
 	}
 	cfg := OpenVikingSettingsFromDB(db)
-	scope := ovFileScope(bodyStringOr(in, r, "botId"), bodyStringOr(in, r, "workspacePath"))
 	res, err := ovmigrate.Export(ctx, ovmigrate.ExportOptions{
 		Store:   b.client,
 		Paths:   b.paths,

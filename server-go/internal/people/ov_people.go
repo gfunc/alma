@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/turnauth"
 )
 
 func (s *Service) dbForOV() *sql.DB {
@@ -45,30 +47,85 @@ func personScope(botID string) memscope.Scope {
 	return memscope.Scope{Kind: memscope.ScopeDefault}
 }
 
-func botIDFromRequest(r *http.Request, in *jsonx.Object) string {
+func (s *Service) resolvePeopleScope(w http.ResponseWriter, r *http.Request, in *jsonx.Object) (memscope.Scope, string, bool) {
+	tok := r.Header.Get("X-Alma-Turn-Token")
+	if tok == "" && in != nil {
+		if s, ok := in.Val("turnToken").(string); ok {
+			tok = s
+		}
+	}
+	toolCallID := r.Header.Get("X-Alma-Tool-Call-Id")
+	threadID := strings.TrimSpace(r.Header.Get("X-Alma-Thread-Id"))
+
+	botIDRaw := ""
+	botSet := false
 	if in != nil {
-		if b, ok := in.Val("botId").(string); ok && b != "" {
-			return b
+		if v, ok := in.Get("botId"); ok && v != nil {
+			s, isStr := v.(string)
+			if !isStr {
+				httpx.Error(w, r, 400, "botId must be a string")
+				return memscope.Scope{}, "", false
+			}
+			botIDRaw, botSet = s, true
 		}
 	}
-	if r != nil {
-		if b := r.URL.Query().Get("botId"); b != "" {
-			return b
-		}
-		if b := r.Header.Get("X-Alma-Bot-Id"); b != "" {
-			return b
+	if !botSet && r.URL.Query().Has("botId") {
+		botIDRaw = r.URL.Query().Get("botId")
+		botSet = true
+	}
+	if !botSet && tok == "" && toolCallID == "" {
+		if hb := r.Header.Get("X-Alma-Bot-Id"); hb != "" {
+			botIDRaw = hb
+			botSet = true
 		}
 	}
-	return ""
+
+	dec := turnauth.AuthorizeScope(turnauth.ScopeInput{
+		Token:      tok,
+		ToolCallID: toolCallID,
+		ThreadID:   threadID,
+		BotID:      botIDRaw,
+		BotIDSet:   botSet,
+	}, turnauth.Verify, nil)
+	if !dec.OK {
+		httpx.JSON(w, r, dec.Status, map[string]any{"error": dec.Err})
+		return memscope.Scope{}, "", false
+	}
+	if botSet && !turnauth.ValidateBotID(botIDRaw) {
+		httpx.Error(w, r, 400, "invalid botId")
+		return memscope.Scope{}, "", false
+	}
+	if !turnauth.ValidateBotID(dec.BotID) {
+		httpx.Error(w, r, 400, "invalid botId")
+		return memscope.Scope{}, "", false
+	}
+	scope := personScope(dec.BotID)
+	dir, err := s.dirForScope(scope)
+	if err != nil {
+		httpx.Error(w, r, 500, "Failed to get people")
+		return scope, "", false
+	}
+	return scope, dir, true
 }
 
 func (s *Service) dirForScope(scope memscope.Scope) (string, error) {
 	if scope.Kind == memscope.ScopeBot {
+		if scope.BotID == "" || scope.BotID == "alma" || !turnauth.ValidateBotID(scope.BotID) {
+			return "", errors.New("invalid botId for people scope")
+		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		return filepath.Join(home, ".config", "alma", "bots", scope.BotID, "people"), nil
+		botsRoot := filepath.Join(home, ".config", "alma", "bots")
+		dir := filepath.Join(botsRoot, scope.BotID, "people")
+		if !persona.PathWithinRoot(botsRoot, dir) {
+			return "", errors.New("people path outside bots root")
+		}
+		return dir, nil
+	}
+	if s.Dir == nil {
+		return DefaultDir()
 	}
 	return s.Dir()
 }
@@ -83,31 +140,29 @@ func archiveHomeForDir(dir string) string {
 	return h
 }
 
-func (s *Service) ovArchiveStore(ctx context.Context, botID string) (*persona.ArchiveStore, memscope.Scope, string, error) {
-	scope := personScope(botID)
-	dir, err := s.dirForScope(scope)
-	if err != nil {
-		return nil, scope, "", err
-	}
+func (s *Service) ovArchiveStore(ctx context.Context, scope memscope.Scope, dir string) (*persona.ArchiveStore, error) {
 	db := s.dbForOV()
 	if db == nil {
-		return nil, scope, dir, errors.New("people openviking: database is not available")
+		return nil, errors.New("people openviking: database is not available")
 	}
 	c, paths, ns, err := persona.ResolveOVClient(ctx, db)
 	if err != nil {
-		return nil, scope, dir, err
+		return nil, err
 	}
 	home := archiveHomeForDir(dir)
 	if scope.Kind == memscope.ScopeBot {
 		home, _ = os.UserHomeDir()
 	}
+	dataDir := persona.ResolveDataDir()
 	return &persona.ArchiveStore{
 		Client:    c,
 		Paths:     paths,
 		Namespace: ns,
-		DataDir:   persona.ResolveDataDir(),
+		DataDir:   dataDir,
 		Home:      home,
-	}, scope, dir, nil
+		CacheDir:  persona.ConfigCacheDirForDB(dataDir, db),
+		CfgHash:   persona.ConfigHashForDB(db),
+	}, nil
 }
 
 func safePeopleOVError(err error) string {
@@ -155,19 +210,22 @@ func personJSONFromRaw(dir, name, raw string, synced bool) *jsonx.Object {
 }
 
 func (s *Service) ovList(w http.ResponseWriter, r *http.Request) error {
-	scope := personScope(botIDFromRequest(r, nil))
-	dir, err := s.dirForScope(scope)
-	if err != nil {
-		httpx.Error(w, r, 500, "Failed to get people")
+	_, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
 		return nil
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+	st, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		httpx.JSON(w, r, 200, []any{})
+		return nil
+	}
+	if err != nil || !st.IsDir() {
+		httpx.Error(w, r, 500, "Failed to list people")
 		return nil
 	}
 	names, err := readDirNames(dir)
 	if err != nil {
-		httpx.JSON(w, r, 200, []any{})
+		httpx.Error(w, r, 500, "Failed to list people")
 		return nil
 	}
 	out := []any{}
@@ -185,14 +243,23 @@ func (s *Service) ovList(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Service) ovGet(w http.ResponseWriter, r *http.Request, name string) error {
+	scope, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
+	}
+	rel := "people/" + name + ".md"
+	if !persona.ValidateArchiveRel(rel) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	st, scope, dir, err := s.ovArchiveStore(ctx, botIDFromRequest(r, nil))
+	st, err := s.ovArchiveStore(ctx, scope, dir)
 	if err != nil {
 		httpx.Error(w, r, 502, safePeopleOVError(err))
 		return nil
 	}
-	res, err := st.SyncMirror(ctx, scope, "people/"+name+".md")
+	res, err := st.SyncMirror(ctx, scope, rel)
 	if err != nil {
 		ovPeopleWriteError(w, r, err)
 		return nil
@@ -211,6 +278,33 @@ func (s *Service) ovPut(w http.ResponseWriter, r *http.Request, name string, bod
 		httpx.Error(w, r, 400, "Invalid JSON body")
 		return nil
 	}
+	rel := "people/" + name + ".md"
+	if !persona.ValidateArchiveRel(rel) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
+	scope, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	st, err := s.ovArchiveStore(ctx, scope, dir)
+	if err != nil {
+		httpx.Error(w, r, 502, safePeopleOVError(err))
+		return nil
+	}
+
+	if appendText, hasAppend := in.Val("append").(string); hasAppend && appendText != "" {
+		res, uerr := st.Update(ctx, scope, rel, nil, personAppendMerge(appendText))
+		if uerr != nil {
+			ovPeopleWriteError(w, r, uerr)
+			return nil
+		}
+		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, res.Content, res.Synced))
+		return nil
+	}
+
 	var full string
 	if raw, ok := in.Val("raw").(string); ok {
 		full = raw
@@ -240,14 +334,7 @@ func (s *Service) ovPut(w http.ResponseWriter, r *http.Request, name string, bod
 		}
 		full = fmStr + content
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	st, scope, dir, err := s.ovArchiveStore(ctx, botIDFromRequest(r, in))
-	if err != nil {
-		httpx.Error(w, r, 502, safePeopleOVError(err))
-		return nil
-	}
-	res, err := st.Write(ctx, scope, "people/"+name+".md", full, nil)
+	res, err := st.Write(ctx, scope, rel, full, nil)
 	if err != nil {
 		ovPeopleWriteError(w, r, err)
 		return nil
@@ -257,14 +344,23 @@ func (s *Service) ovPut(w http.ResponseWriter, r *http.Request, name string, bod
 }
 
 func (s *Service) ovDelete(w http.ResponseWriter, r *http.Request, name string) error {
+	scope, dir, ok := s.resolvePeopleScope(w, r, nil)
+	if !ok {
+		return nil
+	}
+	rel := "people/" + name + ".md"
+	if !persona.ValidateArchiveRel(rel) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	st, scope, dir, err := s.ovArchiveStore(ctx, botIDFromRequest(r, nil))
+	st, err := s.ovArchiveStore(ctx, scope, dir)
 	if err != nil {
 		httpx.Error(w, r, 502, safePeopleOVError(err))
 		return nil
 	}
-	if err := st.Delete(ctx, scope, "people/"+name+".md"); err != nil {
+	if err := st.Delete(ctx, scope, rel); err != nil {
 		ovPeopleWriteError(w, r, err)
 		return nil
 	}
@@ -304,16 +400,24 @@ func (s *Service) appendRoute(w http.ResponseWriter, r *http.Request, body []byt
 		httpx.Error(w, r, 400, "text is required")
 		return nil
 	}
-	botID := botIDFromRequest(r, in)
+	scope, dir, ok := s.resolvePeopleScope(w, r, in)
+	if !ok {
+		return nil
+	}
+	rel := "people/" + name + ".md"
+	if !persona.ValidateArchiveRel(rel) {
+		httpx.Error(w, r, 400, "Invalid person name")
+		return nil
+	}
 	if s.ovActive() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		st, scope, dir, err := s.ovArchiveStore(ctx, botID)
+		st, err := s.ovArchiveStore(ctx, scope, dir)
 		if err != nil {
 			httpx.Error(w, r, 502, safePeopleOVError(err))
 			return nil
 		}
-		res, err := st.Update(ctx, scope, "people/"+name+".md", nil, personAppendMerge(text))
+		res, err := st.Update(ctx, scope, rel, nil, personAppendMerge(text))
 		if err != nil {
 			ovPeopleWriteError(w, r, err)
 			return nil
@@ -321,13 +425,11 @@ func (s *Service) appendRoute(w http.ResponseWriter, r *http.Request, body []byt
 		httpx.JSON(w, r, 200, personJSONFromRaw(dir, name, res.Content, res.Synced))
 		return nil
 	}
-	scope := personScope(botID)
-	dir, err := s.dirForScope(scope)
-	if err != nil {
-		httpx.Error(w, r, 500, "Failed to save person")
+	p := filepath.Join(dir, name+".md")
+	if !persona.PathWithinRoot(dir, p) {
+		httpx.Error(w, r, 400, "Invalid person name")
 		return nil
 	}
-	p := filepath.Join(dir, name+".md")
 	next, err := persona.UpdateLocalFile(p, personAppendMerge(text))
 	if err != nil {
 		httpx.Error(w, r, 500, "Failed to save person: "+safePeopleOVError(err))

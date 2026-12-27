@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/openviking"
 	"github.com/yetone/alma/server-go/internal/persona"
+	"github.com/yetone/alma/server-go/internal/turnauth"
 )
 
 type FileStore interface {
@@ -32,11 +34,16 @@ type FileStore interface {
 	DeleteFile(ctx context.Context, uri string, recursive bool) error
 }
 
+type ifAbsentFileStore interface {
+	WriteIfAbsent(ctx context.Context, rootURI, uri, content string, tags []string, vectorsOnly bool) (bool, openviking.FileContent, error)
+}
+
 type MemoryRow struct {
 	ID       string
 	Content  string
 	Metadata string
 	BotID    string
+	UserID   string
 }
 
 type Options struct {
@@ -46,6 +53,7 @@ type Options struct {
 	LocalDir          string
 	DataDir           string
 	ScopeKey          string
+	DestinationKey    string
 	BaseURL           string
 	APIKey            string
 	Account           string
@@ -53,18 +61,23 @@ type Options struct {
 	HTTPClient        *http.Client
 	DB                *sql.DB
 	ListLocalMemories func() ([]MemoryRow, error)
+	MoveFn            func(oldpath, newpath string) error
 	Now               func() time.Time
 }
 
 type Result struct {
-	Done                 bool
-	Skipped              bool
-	UploadedFiles        int
-	SkippedExistingFiles int
-	ImportedMemories     int
-	BackupDir            string
-	DonePath             string
-	MemoryURIs           []string
+	Done                    bool
+	Skipped                 bool
+	UploadedFiles           int
+	SkippedExistingFiles    int
+	ImportedMemories        int
+	SkippedExistingMemories int
+	SkippedUserScoped       int
+	SkippedTemporary        int
+	ConflictFiles           int
+	BackupDir               string
+	DonePath                string
+	MemoryURIs              []string
 }
 
 type StatusInfo struct {
@@ -114,13 +127,51 @@ type doneDoc struct {
 	Memories    int    `json:"memories"`
 }
 
+type moveRecord struct {
+	Rel    string `json:"rel"`
+	Src    string `json:"src"`
+	Dst    string `json:"dst"`
+	SHA256 string `json:"sha256"`
+	Done   bool   `json:"done"`
+}
+
+func isSafeStateSegment(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func safeStateSegment(s string) string {
+	if isSafeStateSegment(s) {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "h-" + hex.EncodeToString(sum[:])[:16]
+}
+
+func destinationKey(opts Options) string {
+	if strings.TrimSpace(opts.DestinationKey) != "" {
+		return safeStateSegment(opts.DestinationKey)
+	}
+	sum := sha256.Sum256([]byte(strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/") + "\n" + opts.Account + "\n" + opts.User))
+	return "h-" + hex.EncodeToString(sum[:])[:16]
+}
+
 func scopeStateName(opts Options) string {
 	if opts.ScopeKey != "" {
-		return opts.ScopeKey
+		return safeStateSegment(opts.ScopeKey)
 	}
 	switch opts.Scope.Kind {
 	case memscope.ScopeBot:
-		return "bot-" + opts.Scope.BotID
+		return safeStateSegment("bot-" + opts.Scope.BotID)
 	case memscope.ScopeWorkspace:
 		sum := sha256.Sum256([]byte(opts.Scope.WorkspacePath))
 		return "ws-" + hex.EncodeToString(sum[:])[:16]
@@ -129,12 +180,20 @@ func scopeStateName(opts Options) string {
 	}
 }
 
+func stateDir(opts Options) string {
+	return filepath.Join(opts.DataDir, "ov-migration", destinationKey(opts))
+}
+
 func DonePath(opts Options) string {
-	return filepath.Join(opts.DataDir, "ov-migration", scopeStateName(opts)+".json")
+	return filepath.Join(stateDir(opts), scopeStateName(opts)+".json")
 }
 
 func ProgressPath(opts Options) string {
-	return filepath.Join(opts.DataDir, "ov-migration", scopeStateName(opts)+".progress.json")
+	return filepath.Join(stateDir(opts), scopeStateName(opts)+".progress.json")
+}
+
+func movesJournalPath(opts Options) string {
+	return filepath.Join(stateDir(opts), scopeStateName(opts)+".moves.json")
 }
 
 var (
@@ -221,10 +280,21 @@ func writeBytesAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-func loadProgress(path string) progressDoc {
+func loadProgress(path string) (progressDoc, error) {
 	p := progressDoc{Files: map[string]fileProgress{}, Memories: map[string]string{}}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &p)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return p, nil
+		}
+		return progressDoc{}, err
+	}
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "null" || trimmed == "" {
+		return progressDoc{}, errors.New("ovmigrate: progress file is not a JSON object")
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return progressDoc{}, err
 	}
 	if p.Files == nil {
 		p.Files = map[string]fileProgress{}
@@ -232,7 +302,7 @@ func loadProgress(path string) progressDoc {
 	if p.Memories == nil {
 		p.Memories = map[string]string{}
 	}
-	return p
+	return p, nil
 }
 
 func readDone(path string) (doneDoc, bool) {
@@ -250,11 +320,17 @@ func readDone(path string) (doneDoc, bool) {
 func Status(opts Options) StatusInfo {
 	key := DonePath(opts)
 	_, done := readDone(key)
-	p := loadProgress(ProgressPath(opts))
+	p, perr := loadProgress(ProgressPath(opts))
+	if perr != nil {
+		p = progressDoc{Files: map[string]fileProgress{}, Memories: map[string]string{}}
+	}
 	stateMu.Lock()
 	r := running[key]
 	le := lastErrors[key]
 	stateMu.Unlock()
+	if le == "" && perr != nil {
+		le = safeErr(perr)
+	}
 	return StatusInfo{
 		Done:              done,
 		Running:           r,
@@ -349,14 +425,101 @@ func botFromMeta(meta string) string {
 	return b
 }
 
+func userIDFromMeta(meta string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(meta), &m) != nil || m == nil {
+		return ""
+	}
+	u, _ := m["userId"].(string)
+	return strings.TrimSpace(u)
+}
+
+func isNonZeroExpiry(v any) bool {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		return s != "" && s != "0"
+	case float64:
+		return x != 0
+	}
+	return false
+}
+
+func isTemporaryOrExpiringMeta(meta string) bool {
+	var m map[string]any
+	if json.Unmarshal([]byte(meta), &m) != nil || m == nil {
+		return false
+	}
+	if d, _ := m["durability"].(string); d == "temporary" {
+		return true
+	}
+	if isNonZeroExpiry(m["expiresAt"]) || isNonZeroExpiry(m["expires_at"]) {
+		return true
+	}
+	switch tv := m["tags"].(type) {
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok && s == "durability=temporary" {
+				return true
+			}
+		}
+	case string:
+		if strings.Contains(tv, "durability=temporary") {
+			return true
+		}
+	}
+	return false
+}
+
+func (o Options) memoriesHasUserIDColumn() (bool, error) {
+	rows, err := o.DB.Query(`PRAGMA table_info(memories)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	has := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == "user_id" {
+			has = true
+		}
+	}
+	return has, rows.Err()
+}
+
 func (o Options) localMemories() ([]MemoryRow, error) {
 	if o.ListLocalMemories != nil {
-		return o.ListLocalMemories()
+		rows, err := o.ListLocalMemories()
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			if rows[i].BotID == "" {
+				rows[i].BotID = botFromMeta(rows[i].Metadata)
+			}
+			if rows[i].UserID == "" {
+				rows[i].UserID = userIDFromMeta(rows[i].Metadata)
+			}
+		}
+		return rows, nil
 	}
 	if o.DB == nil {
 		return nil, nil
 	}
-	rows, err := o.DB.Query(`SELECT id, content, metadata FROM memories`)
+	hasUserID, err := o.memoriesHasUserIDColumn()
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT id, content, metadata FROM memories`
+	if hasUserID {
+		query = `SELECT id, content, metadata, COALESCE(user_id, '') FROM memories`
+	}
+	rows, err := o.DB.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -364,10 +527,18 @@ func (o Options) localMemories() ([]MemoryRow, error) {
 	var out []MemoryRow
 	for rows.Next() {
 		var r MemoryRow
-		if err := rows.Scan(&r.ID, &r.Content, &r.Metadata); err != nil {
+		if hasUserID {
+			err = rows.Scan(&r.ID, &r.Content, &r.Metadata, &r.UserID)
+		} else {
+			err = rows.Scan(&r.ID, &r.Content, &r.Metadata)
+		}
+		if err != nil {
 			return nil, err
 		}
 		r.BotID = botFromMeta(r.Metadata)
+		if r.UserID == "" {
+			r.UserID = userIDFromMeta(r.Metadata)
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -391,18 +562,95 @@ func moveFileVerify(src, dst string) error {
 	return os.Remove(src)
 }
 
+func writeIfAbsentStore(ctx context.Context, store FileStore, rootURI, uri, content string, tags []string, vectorsOnly bool) (bool, openviking.FileContent, error) {
+	if ia, ok := store.(ifAbsentFileStore); ok {
+		return ia.WriteIfAbsent(ctx, rootURI, uri, content, tags, vectorsOnly)
+	}
+	fc, found, rerr := store.ReadFile(ctx, uri)
+	if rerr != nil {
+		return false, openviking.FileContent{}, rerr
+	}
+	if found {
+		return false, fc, nil
+	}
+	wfc, werr := store.WriteFile(ctx, uri, content, "replace", tags, vectorsOnly, nil)
+	return werr == nil, wfc, werr
+}
+
+func mirrorHomeForMigrate(opts Options) string {
+	clean := filepath.Clean(opts.LocalDir)
+	switch opts.Scope.Kind {
+	case memscope.ScopeBot:
+		suffix := string(filepath.Separator) + filepath.Join(".config", "alma", "bots", opts.Scope.BotID)
+		if strings.HasSuffix(clean, suffix) {
+			return strings.TrimSuffix(clean, suffix)
+		}
+	case memscope.ScopeDefault:
+		suffix := string(filepath.Separator) + filepath.Join(".config", "alma")
+		if strings.HasSuffix(clean, suffix) {
+			return strings.TrimSuffix(clean, suffix)
+		}
+	}
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+func migrateCfgHash(opts Options) string {
+	return persona.ConfigHash(opts.BaseURL, opts.Account, opts.User)
+}
+
+func sha256HexBytes(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func rollbackMoves(journal []moveRecord, completedThrough int, journalPath string) error {
+	var firstErr error
+	for j := completedThrough; j >= 0; j-- {
+		if !journal[j].Done {
+			continue
+		}
+		rec := journal[j]
+		if rerr := moveFileVerify(rec.Dst, rec.Src); rerr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("rollback move %s back failed: %w", rec.Rel, rerr)
+			}
+			continue
+		}
+		back, rerr := os.ReadFile(rec.Src)
+		if rerr != nil || sha256HexBytes(back) != rec.SHA256 {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("rollback byte verification failed for %s", rec.Rel)
+			}
+			continue
+		}
+		journal[j].Done = false
+	}
+	if werr := writeJSONAtomic(journalPath, journal); werr != nil && firstErr == nil {
+		firstErr = werr
+	}
+	return firstErr
+}
+
 func Migrate(ctx context.Context, opts Options) (Result, error) {
 	donePath := DonePath(opts)
+	progressPath := ProgressPath(opts)
 	res := Result{DonePath: donePath}
 	if opts.Store == nil || opts.LocalDir == "" || opts.DataDir == "" {
 		return res, errors.New("ovmigrate: Store, LocalDir and DataDir are required")
+	}
+	if opts.Scope.Kind == memscope.ScopeBot && (opts.Scope.BotID == "" || !turnauth.ValidateBotID(opts.Scope.BotID)) {
+		return res, errors.New("ovmigrate: invalid scope botId")
 	}
 	mu := lockForKey(donePath)
 	mu.Lock()
 	defer mu.Unlock()
 
 	if d, ok := readDone(donePath); ok {
-		p := loadProgress(ProgressPath(opts))
+		p, _ := loadProgress(progressPath)
+		if p.Files == nil {
+			p.Files = map[string]fileProgress{}
+		}
 		uris := make([]string, 0, len(p.Memories))
 		for _, u := range p.Memories {
 			uris = append(uris, u)
@@ -421,8 +669,13 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	defer setRunning(donePath, false)
 	setLastError(donePath, "")
 
-	p := loadProgress(ProgressPath(opts))
-	saveProgress := func() error { return writeJSONAtomic(ProgressPath(opts), p) }
+	p, perr := loadProgress(progressPath)
+	if perr != nil {
+		err := fmt.Errorf("ovmigrate: failed to load progress file: %w", perr)
+		setLastError(donePath, safeErr(err))
+		return res, err
+	}
+	saveProgress := func() error { return writeJSONAtomic(progressPath, p) }
 
 	allRels, legacyMoveRels, err := collectLocalArchiveRels(opts)
 	if err != nil {
@@ -430,55 +683,81 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 
+	cfgHash := migrateCfgHash(opts)
+	cacheDir := persona.SnapshotCacheDirForConfig(opts.DataDir, opts.BaseURL, opts.Account, opts.User)
 	ast := &persona.ArchiveStore{
 		Client:    opts.Store,
 		Paths:     opts.Paths,
-		Namespace: opts.BaseURL,
+		Namespace: opts.BaseURL + "\n" + cfgHash,
 		DataDir:   opts.DataDir,
+		Home:      mirrorHomeForMigrate(opts),
+		CacheDir:  cacheDir,
+		CfgHash:   cfgHash,
+	}
+
+	rootURIFromRel := func(uri, rel string) string {
+		return strings.TrimSuffix(uri, "/"+rel)
 	}
 
 	for _, rel := range allRels {
 		src := filepath.Join(opts.LocalDir, filepath.FromSlash(rel))
+		if !persona.PathWithinRoot(opts.LocalDir, src) {
+			err := errors.New("ovmigrate: local archive path escaped LocalDir")
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
 		b, rerr := os.ReadFile(src)
 		if rerr != nil {
 			setLastError(donePath, safeErr(rerr))
 			return res, rerr
 		}
-		sum := sha256.Sum256(b)
-		hash := hex.EncodeToString(sum[:])
-		if fp, ok := p.Files[rel]; ok && fp.SHA256 == hash && (fp.Status == "uploaded" || fp.Status == "exists") {
-			res.SkippedExistingFiles++
-			continue
-		}
+		hash := sha256HexBytes(b)
 		uri, uerr := opts.Paths.ArchiveFileURI(opts.Scope, rel)
 		if uerr != nil {
 			setLastError(donePath, safeErr(uerr))
 			return res, uerr
 		}
-		existing, found, rerr := opts.Store.ReadFile(ctx, uri)
-		if rerr != nil {
-			setLastError(donePath, safeErr(rerr))
-			return res, rerr
+
+		if fp, ok := p.Files[rel]; ok && fp.SHA256 == hash && (fp.Status == "uploaded" || fp.Status == "exists") {
+			_, found, verr := opts.Store.ReadFile(ctx, uri)
+			if verr != nil {
+				setLastError(donePath, safeErr(verr))
+				return res, verr
+			}
+			if found {
+				res.SkippedExistingFiles++
+				continue
+			}
 		}
-		if found {
-			if cerr := ast.ConfirmLocal(opts.Scope, rel, existing.Content, existing.TimestampVersion, uri); cerr != nil {
-				setLastError(donePath, safeErr(cerr))
-				return res, cerr
-			}
-			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "exists"}
-			res.SkippedExistingFiles++
-		} else {
-			wfc, werr := opts.Store.WriteFile(ctx, uri, string(b), "create", []string{"source=alma-migrated"}, true, nil)
-			if werr != nil {
-				setLastError(donePath, safeErr(werr))
-				return res, werr
-			}
-			if cerr := ast.ConfirmLocal(opts.Scope, rel, wfc.Content, wfc.TimestampVersion, uri); cerr != nil {
-				setLastError(donePath, safeErr(cerr))
-				return res, cerr
-			}
-			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "uploaded"}
+
+		created, fc, werr := writeIfAbsentStore(ctx, opts.Store, rootURIFromRel(uri, rel), uri, string(b), []string{"source=alma-migrated"}, true)
+		if werr != nil {
+			setLastError(donePath, safeErr(werr))
+			return res, werr
+		}
+		if created {
 			res.UploadedFiles++
+			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "uploaded"}
+			if cerr := ast.ConfirmLocal(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
+				setLastError(donePath, safeErr(cerr))
+				return res, cerr
+			}
+		} else {
+			res.SkippedExistingFiles++
+			p.Files[rel] = fileProgress{SHA256: hash, URI: uri, Status: "exists"}
+			isMirrorRel := rel == "USER.md" || strings.HasPrefix(rel, "people/")
+			if isMirrorRel && fc.Content != string(b) {
+				res.ConflictFiles++
+				if cerr := ast.RecordSnapshot(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
+					setLastError(donePath, safeErr(cerr))
+					return res, cerr
+				}
+			} else {
+				if cerr := ast.ConfirmLocal(opts.Scope, rel, fc.Content, fc.TimestampVersion, uri); cerr != nil {
+					setLastError(donePath, safeErr(cerr))
+					return res, cerr
+				}
+			}
 		}
 		if serr := saveProgress(); serr != nil {
 			setLastError(donePath, safeErr(serr))
@@ -498,24 +777,35 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	seenHash := map[string]bool{}
 	wantBot := ""
 	if opts.Scope.Kind == memscope.ScopeBot {
-		wantBot = opts.Scope.BotID
+		wantBot = turnauth.NormalizeBotID(opts.Scope.BotID)
 	}
 	for _, r := range memRows {
 		if isActivityMeta(r.Metadata) {
 			continue
 		}
-		b := r.BotID
+		b := strings.TrimSpace(r.BotID)
 		if b == "" {
 			b = botFromMeta(r.Metadata)
 		}
+		if b == "alma" {
+			b = ""
+		}
 		if b != wantBot {
+			continue
+		}
+		if strings.TrimSpace(r.UserID) != "" || userIDFromMeta(r.Metadata) != "" {
+			res.SkippedUserScoped++
+			continue
+		}
+		if isTemporaryOrExpiringMeta(r.Metadata) {
+			res.SkippedTemporary++
 			continue
 		}
 		c := strings.TrimSpace(r.Content)
 		if c == "" {
 			continue
 		}
-		sum := sha256.Sum256([]byte(c))
+		sum := sha256.Sum256([]byte("mig1\n" + wantBot + "\n" + c))
 		h := hex.EncodeToString(sum[:])
 		if seenHash[h] {
 			continue
@@ -526,26 +816,33 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	sort.Slice(items, func(i, j int) bool { return items[i].hash < items[j].hash })
 
 	memTags := []string{"source=alma", "alma-migrated=true"}
-	if opts.Scope.Kind == memscope.ScopeBot && opts.Scope.BotID != "" {
-		memTags = append(memTags, "bot="+opts.Scope.BotID)
+	if wantBot != "" {
+		memTags = append(memTags, "bot="+wantBot)
 	}
+	explicitRoot := strings.TrimRight(opts.Paths.ExplicitDirURI(), "/")
 	dirty := false
 	for i, it := range items {
 		if u, ok := p.Memories[it.hash]; ok && u != "" {
-			continue
-		}
-		_, found, rerr := opts.Store.ReadFile(ctx, it.uri)
-		if rerr != nil {
-			setLastError(donePath, safeErr(rerr))
-			return res, rerr
-		}
-		if !found {
-			if _, werr := opts.Store.WriteFile(ctx, it.uri, it.content, "create", memTags, true, nil); werr != nil {
-				_ = saveProgress()
-				setLastError(donePath, safeErr(werr))
-				return res, werr
+			_, found, verr := opts.Store.ReadFile(ctx, u)
+			if verr != nil {
+				setLastError(donePath, safeErr(verr))
+				return res, verr
 			}
+			if found {
+				res.SkippedExistingMemories++
+				continue
+			}
+		}
+		created, _, werr := writeIfAbsentStore(ctx, opts.Store, explicitRoot, it.uri, it.content, memTags, true)
+		if werr != nil {
+			_ = saveProgress()
+			setLastError(donePath, safeErr(werr))
+			return res, werr
+		}
+		if created {
 			res.ImportedMemories++
+		} else {
+			res.SkippedExistingMemories++
 		}
 		p.Memories[it.hash] = it.uri
 		dirty = true
@@ -570,21 +867,26 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 	sort.Strings(uris)
 	res.MemoryURIs = uris
 
-	backupDir := ""
+	moveFn := opts.MoveFn
+	if moveFn == nil {
+		moveFn = moveFileVerify
+	}
 	now := opts.now().UTC().Format("20060102T150405Z")
 	var moves []string
 	for _, rel := range legacyMoveRels {
-		if regularFile(filepath.Join(opts.LocalDir, filepath.FromSlash(rel))) {
+		src := filepath.Join(opts.LocalDir, filepath.FromSlash(rel))
+		if regularFile(src) {
 			moves = append(moves, rel)
 		}
 	}
 	if len(moves) > 0 {
-		if err := os.MkdirAll(filepath.Join(opts.DataDir, "ov-backup"), 0o755); err != nil {
+		backupRoot := filepath.Join(opts.DataDir, "ov-backup")
+		if err := os.MkdirAll(backupRoot, 0o755); err != nil {
 			setLastError(donePath, safeErr(err))
 			return res, err
 		}
-		base := filepath.Join(opts.DataDir, "ov-backup", now)
-		backupDir = base
+		base := filepath.Join(backupRoot, now)
+		backupDir := base
 		for n := 1; ; n++ {
 			err := os.Mkdir(backupDir, 0o755)
 			if err == nil {
@@ -596,25 +898,56 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 			}
 			backupDir = base + "-" + strconv.Itoa(n)
 		}
-		for _, rel := range moves {
+		journalPath := movesJournalPath(opts)
+		journal := make([]moveRecord, len(moves))
+		for i, rel := range moves {
 			src := filepath.Join(opts.LocalDir, filepath.FromSlash(rel))
 			dst := filepath.Join(backupDir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				setLastError(donePath, safeErr(err))
-				return res, err
+			b, rerr := os.ReadFile(src)
+			if rerr != nil {
+				_ = os.Remove(backupDir)
+				setLastError(donePath, safeErr(rerr))
+				return res, rerr
 			}
-			if err := moveFileVerify(src, dst); err != nil {
-				setLastError(donePath, safeErr(err))
-				return res, err
+			journal[i] = moveRecord{Rel: rel, Src: src, Dst: dst, SHA256: sha256HexBytes(b), Done: false}
+		}
+		if err := writeJSONAtomic(journalPath, journal); err != nil {
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		rollbackThrough := func(through int, cause error) (Result, error) {
+			rbErr := rollbackMoves(journal, through, journalPath)
+			_ = os.Remove(filepath.Join(backupDir, "memory"))
+			_ = os.Remove(backupDir)
+			err := cause
+			if rbErr != nil {
+				err = errors.Join(cause, rbErr)
+			}
+			setLastError(donePath, safeErr(err))
+			return res, err
+		}
+		for i := range journal {
+			dst := journal[i].Dst
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return rollbackThrough(i-1, err)
+			}
+			if err := moveFn(journal[i].Src, dst); err != nil {
+				_ = os.Remove(dst)
+				return rollbackThrough(i-1, err)
+			}
+			journal[i].Done = true
+			if err := writeJSONAtomic(journalPath, journal); err != nil {
+				return rollbackThrough(i, err)
 			}
 		}
+		res.BackupDir = backupDir
 	}
 
 	d := doneDoc{
 		Done:        true,
 		CompletedAt: opts.now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		ScopeKey:    scopeStateName(opts),
-		BackupDir:   backupDir,
+		BackupDir:   res.BackupDir,
 		Files:       len(allRels),
 		Memories:    len(p.Memories),
 	}
@@ -623,8 +956,6 @@ func Migrate(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 	res.Done = true
-	res.BackupDir = backupDir
-	res.ImportedMemories = len(p.Memories)
 	return res, nil
 }
 
@@ -701,12 +1032,64 @@ func (o ExportOptions) listArchiveRels(ctx context.Context, rootURI string) ([]s
 	return rels, nil
 }
 
+func ensureSafeExportParents(absDir, parentDir, realRoot string) error {
+	if !persona.PathWithinRoot(absDir, parentDir) {
+		return errors.New("ovmigrate export: parent outside export dir")
+	}
+	relParent, err := filepath.Rel(absDir, parentDir)
+	if err != nil {
+		return err
+	}
+	cur := absDir
+	if relParent != "." {
+		for _, part := range strings.Split(relParent, string(filepath.Separator)) {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			st, lerr := os.Lstat(cur)
+			if lerr == nil {
+				if st.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("ovmigrate export: parent component is a symlink: %s", cur)
+				}
+				if !st.IsDir() {
+					return fmt.Errorf("ovmigrate export: parent component is not a directory: %s", cur)
+				}
+				continue
+			}
+			if !errors.Is(lerr, fs.ErrNotExist) {
+				return lerr
+			}
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				if !errors.Is(err, fs.ErrExist) {
+					return err
+				}
+			}
+		}
+	}
+	realParent, err := filepath.EvalSymlinks(parentDir)
+	if err != nil {
+		return err
+	}
+	if !persona.PathWithinRoot(realRoot, realParent) {
+		return errors.New("ovmigrate export: resolved parent escaped real export root")
+	}
+	return nil
+}
+
 func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 	out := ExportResult{Files: []string{}}
 	if opts.Store == nil || strings.TrimSpace(opts.Dir) == "" || strings.TrimSpace(opts.BaseURL) == "" {
 		return out, errors.New("ovmigrate export: Store, Dir and BaseURL are required")
 	}
 	absDir, err := filepath.Abs(opts.Dir)
+	if err != nil {
+		return out, err
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return out, err
+	}
+	realRoot, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
 		return out, err
 	}
@@ -720,6 +1103,17 @@ func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 		return out, err
 	}
 	for _, rel := range rels {
+		if _, verr := opts.Paths.ArchiveFileURI(opts.Scope, rel); verr != nil {
+			return out, verr
+		}
+		dst := filepath.Join(absDir, filepath.FromSlash(rel))
+		if !persona.PathWithinRoot(absDir, dst) {
+			return out, errors.New("ovmigrate export: target path outside export dir")
+		}
+		parentDir := filepath.Dir(dst)
+		if err := ensureSafeExportParents(absDir, parentDir, realRoot); err != nil {
+			return out, err
+		}
 		uri := rootURI + "/" + rel
 		fc, found, rerr := opts.Store.ReadFile(ctx, uri)
 		if rerr != nil {
@@ -728,7 +1122,6 @@ func Export(ctx context.Context, opts ExportOptions) (ExportResult, error) {
 		if !found {
 			continue
 		}
-		dst := filepath.Join(absDir, filepath.FromSlash(rel))
 		if werr := writeBytesAtomic(dst, []byte(fc.Content)); werr != nil {
 			return out, werr
 		}

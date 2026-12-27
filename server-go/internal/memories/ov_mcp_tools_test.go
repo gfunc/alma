@@ -7,7 +7,6 @@ import (
 )
 
 func TestOpenVikingReadOnlyMCPFilterDefaultDeny(t *testing.T) {
-	// Real 18 tools reported by OpenViking v0.5.10 /mcp tools/list, plus synthetic dispatch/write names.
 	all := []string{
 		"find_mcp_tools", "invoke_mcp_tool", "find", "search", "read", "download", "list", "tree",
 		"remember", "write", "edit", "add_resource", "add_skill", "grep", "session_history", "glob",

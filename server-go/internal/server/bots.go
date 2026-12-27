@@ -24,11 +24,13 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/msgtree"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
 	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 	"github.com/yetone/alma/server-go/internal/toolgen"
 	"github.com/yetone/alma/server-go/internal/turnprep"
+	"github.com/yetone/alma/server-go/internal/turnprompt"
 	"github.com/yetone/alma/server-go/internal/xmas"
 )
 
@@ -668,7 +670,7 @@ func (s *Server) botPromptOverrides(ctx context.Context, threadID string, e turn
 	if bot != nil && !bot.IsDefault {
 		out.SoulPath = bot.SoulPath
 		out.MemoryDir = s.Bots.Registry.MemoryDir(bot)
-		out.IdentityPrompt = botIdentityPrompt(bot, out.MemoryDir)
+		out.IdentityPrompt = turnprompt.BotIdentityPromptForSource(botIdentityPrompt(bot, out.MemoryDir), out.MemoryDir, persona.MemorySourceFromDB(s.DB()) == "openviking")
 	}
 	src := e.Source()
 	if roomID != "" || src == "bot-room" || src == "team-bot" {
@@ -695,7 +697,7 @@ func (s *Server) threadBotPrompt(ctx context.Context, threadID string) (string, 
 		return "", "", ""
 	}
 	mem := s.Bots.Registry.MemoryDir(bot)
-	return bot.SoulPath, mem, botIdentityPrompt(bot, mem)
+	return bot.SoulPath, mem, turnprompt.BotIdentityPromptForSource(botIdentityPrompt(bot, mem), mem, persona.MemorySourceFromDB(s.DB()) == "openviking")
 }
 
 // botIdentityPrompt tells a bot who it is and where its own memory and

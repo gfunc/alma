@@ -2,15 +2,21 @@ package bots
 
 import (
 	"bufio"
+	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/memscope"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
@@ -244,6 +250,20 @@ func registerMemoryRoutes(reg *router.Registry, deps RoutesDeps) {
 		if bot == nil {
 			return nil
 		}
+		if botOVActive(bots) {
+			scope := botArchiveScope(bot)
+			res, err := readBotArchiveFile(r.Context(), bots, scope, "MEMORY.md")
+			if err != nil {
+				return writeBotOVError(w, r, err)
+			}
+			mem, err := bots.ReadMemory(bot)
+			if err != nil {
+				return writeErr(w, r, err)
+			}
+			mem.Memory = res.Content
+			httpx.JSON(w, r, http.StatusOK, mem)
+			return nil
+		}
 		mem, err := bots.ReadMemory(bot)
 		if err != nil {
 			return writeErr(w, r, err)
@@ -265,6 +285,30 @@ func registerMemoryRoutes(reg *router.Registry, deps RoutesDeps) {
 		content, ok := m["content"].(string)
 		if !ok {
 			return writeErr(w, r, berr(400, "content is required"))
+		}
+		if botOVActive(bots) {
+			if len(content) > maxMemoryBytes {
+				return writeErr(w, r, berr(413, "MEMORY.md is too large (1 MB at most)"))
+			}
+			scope := botArchiveScope(bot)
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			st, err := botArchiveStore(ctx, bots)
+			if err != nil {
+				return writeBotOVError(w, r, err)
+			}
+			res, werr := st.Write(ctx, scope, "MEMORY.md", content, nil)
+			if werr != nil {
+				return writeBotOVError(w, r, werr)
+			}
+			mem, err := bots.ReadMemory(bot)
+			if err != nil {
+				return writeErr(w, r, err)
+			}
+			mem.Memory = res.Content
+			bots.emitChange()
+			httpx.JSON(w, r, http.StatusOK, mem)
+			return nil
 		}
 		if err := bots.WriteMemory(bot, content); err != nil {
 			return writeErr(w, r, err)
@@ -357,4 +401,96 @@ func RoutineBelongsTo(bot *BotProfile, payload map[string]any) bool {
 		return id == ""
 	}
 	return id == bot.ID || id == bot.Slug
+}
+
+func botRegDB(r *Registry) *sql.DB {
+	if r == nil || r.getDB == nil {
+		return nil
+	}
+	return r.getDB()
+}
+
+func botOVActive(r *Registry) bool {
+	db := botRegDB(r)
+	return db != nil && persona.MemorySourceFromDB(db) == "openviking"
+}
+
+func botArchiveScope(bot *BotProfile) memscope.Scope {
+	if bot == nil || bot.IsDefault || bot.ID == DefaultBotID || bot.ID == "alma" {
+		return memscope.Scope{Kind: memscope.ScopeDefault}
+	}
+	return memscope.Scope{Kind: memscope.ScopeBot, BotID: bot.ID}
+}
+
+func botArchiveStore(ctx context.Context, r *Registry) (*persona.ArchiveStore, error) {
+	db := botRegDB(r)
+	if db == nil {
+		return nil, errors.New("bots openviking: database is not available")
+	}
+	c, paths, ns, err := persona.ResolveOVClient(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	home, _ := os.UserHomeDir()
+	dataDir := persona.ResolveDataDir()
+	return &persona.ArchiveStore{
+		Client:    c,
+		Paths:     paths,
+		Namespace: ns,
+		DataDir:   dataDir,
+		Home:      home,
+		CacheDir:  persona.ConfigCacheDirForDB(dataDir, db),
+		CfgHash:   persona.ConfigHashForDB(db),
+	}, nil
+}
+
+func readBotArchiveFile(ctx context.Context, r *Registry, scope memscope.Scope, rel string) (persona.ArchiveReadResult, error) {
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	st, err := botArchiveStore(rctx, r)
+	if err != nil {
+		return persona.ArchiveReadResult{}, err
+	}
+	return st.SyncMirror(rctx, scope, rel)
+}
+
+func safeBotOVErrorText(err error) string {
+	if err == nil {
+		return "openviking archive error"
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	if len(s) > 300 {
+		s = s[:300]
+	}
+	return s
+}
+
+func writeBotOVError(w http.ResponseWriter, r *http.Request, err error) error {
+	var bad *persona.ArchiveBadRequestError
+	if errors.As(err, &bad) {
+		return writeErr(w, r, berr(400, safeBotOVErrorText(err)))
+	}
+	var conf *persona.ArchiveConflictError
+	if errors.As(err, &conf) {
+		return writeErr(w, r, berr(409, "Archive version conflict, reload before retry"))
+	}
+	var rb *persona.ArchiveReadbackError
+	if errors.As(err, &rb) {
+		return writeErr(w, r, berr(503, "Archive write acknowledged but readback failed"))
+	}
+	return writeErr(w, r, berr(502, safeBotOVErrorText(err)))
+}
+
+func readBotUserContent(ctx context.Context, reg *Registry, bot *BotProfile) string {
+	if bot == nil || bot.IsDefault || !botOVActive(reg) {
+		if bot == nil {
+			return ""
+		}
+		return reg.ReadUser(bot)
+	}
+	res, err := readBotArchiveFile(ctx, reg, botArchiveScope(bot), "USER.md")
+	if err != nil {
+		return reg.ReadUser(bot)
+	}
+	return res.Content
 }

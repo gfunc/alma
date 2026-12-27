@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,11 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 	if _, err := db.Exec(`ALTER TABLE chat_threads ADD COLUMN parent_thread_id TEXT`); err != nil {
 		t.Logf("chat_threads parent_thread_id note: %v", err)
 	}
-	if err := ovWriteSettings(db, ovBaseSettings(rawURL, key)); err != nil {
+	var proxyHold atomic.Bool
+	ovProxy := u4fxHoldProxy(t, rawURL, &proxyHold)
+	pURL := strings.TrimRight(ovProxy.URL, "/")
+	t.Logf("same_endpoint_controllable_proxy_url=%s backend_raw_url=%s", pURL, rawURL)
+	if err := ovWriteSettings(db, ovBaseSettings(pURL, key)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -226,8 +231,8 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 		{URI: botAURI, Path: filepath.Join(home, ".config", "alma", "bots", "botLiveA", "USER.md")},
 		{URI: botBURI, Path: filepath.Join(home, ".config", "alma", "bots", "botLiveB", "USER.md")},
 		{URI: pplURI, Path: filepath.Join(home, ".config", "alma", "people", personName+".md")},
-		{URI: memURI, Path: filepath.Join(dataDir, "ov-cache", "default", "MEMORY.md")},
-		{URI: dailyURI, Path: filepath.Join(dataDir, "ov-cache", "default", "memory", "2026-12-27.md")},
+		{URI: memURI, Path: filepath.Join(persona.ConfigCacheDirForDB(dataDir, db), "MEMORY.md")},
+		{URI: dailyURI, Path: filepath.Join(persona.ConfigCacheDirForDB(dataDir, db), "memory", "2026-12-27.md")},
 	}
 	pyRun(t, pyCompare, rawURL, key, pyChecks1, "PY_OV_VERIFY_ALL_OK=True")
 
@@ -265,6 +270,55 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 	}
 	t.Logf("warm_turn_prompt_ok system_len=%d file_mem_len=%d cli_guidance_present=true", len(warmTurn.Result.SystemPrompt), len(warmTurn.Result.FileMemoryContext))
 
+	proxyHold.Store(true)
+	t.Logf("same_endpoint_outage_proxy_hold=true configured_base_url_unchanged=%s", pURL)
+
+	t0 := time.Now()
+	st, raw, _ = liveHTTP(t, srv, http.MethodPost, persona.BridgePath, personaBody)
+	personaElapsed := time.Since(t0)
+	if st != 200 {
+		t.Fatalf("same-endpoint blackhole persona HTTP status = %d body=%s", st, raw)
+	}
+	var bhP struct {
+		Result *persona.Context `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &bhP); err != nil || bhP.Result == nil {
+		t.Fatalf("same-endpoint blackhole persona decode: err=%v body=%s", err, raw)
+	}
+	if *bhP.Result != *warmP.Result {
+		t.Fatalf("same-endpoint blackhole persona result differs from warm normal result:\nwarm=%+v\nbh  =%+v", *warmP.Result, *bhP.Result)
+	}
+	if personaElapsed > 850*time.Millisecond {
+		t.Fatalf("same-endpoint blackhole persona HTTP elapsed %v > 850ms budget", personaElapsed)
+	}
+	t.Logf("same_endpoint_blackhole_persona_http status=200 elapsed_ms=%.3f byte_identical_to_warm=true", float64(personaElapsed.Microseconds())/1000.0)
+
+	t1 := time.Now()
+	st, raw, _ = liveHTTP(t, srv, http.MethodPost, turnprompt.BridgePath, turnBody)
+	turnElapsed := time.Since(t1)
+	if st != 200 {
+		t.Fatalf("same-endpoint blackhole turn/prompt HTTP status = %d body=%s", st, raw)
+	}
+	var bhTurn struct {
+		Result *turnprompt.Prompt `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &bhTurn); err != nil || bhTurn.Result == nil {
+		t.Fatalf("same-endpoint blackhole turn/prompt decode: err=%v", err)
+	}
+	if bhTurn.Result.FileMemoryContext != warmTurn.Result.FileMemoryContext || bhTurn.Result.SystemPrompt != warmTurn.Result.SystemPrompt {
+		t.Fatalf("same-endpoint blackhole turn/prompt prompt differs from warm normal")
+	}
+	if turnElapsed > 850*time.Millisecond {
+		t.Fatalf("same-endpoint blackhole turn/prompt HTTP elapsed %v > 850ms budget", turnElapsed)
+	}
+	t.Logf("same_endpoint_blackhole_turn_prompt_http status=200 elapsed_ms=%.3f byte_identical_to_warm=true", float64(turnElapsed.Microseconds())/1000.0)
+	mirrorGlobal := filepath.Join(home, ".config", "alma", "USER.md")
+	if !persona.OwnerMirrorAllowed(db, mirrorGlobal, dataDir) {
+		t.Fatal("same-endpoint outage must keep OwnerMirrorAllowed true")
+	}
+	t.Logf("same_endpoint_owner_mirror_allowed=true")
+	proxyHold.Store(false)
+
 	bhLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -291,53 +345,39 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 		}
 	}()
 	bhURL := "http://" + bhLn.Addr().String()
-	bhSettings := ovBaseSettings(bhURL, key)
-	if err := ovWriteSettings(db, bhSettings); err != nil {
+	if err := ovWriteSettings(db, ovBaseSettings(bhURL, key)); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("blackhole_base_url=%s", bhURL)
+	t.Logf("cross_endpoint_blackhole_base_url=%s", bhURL)
 
-	t0 := time.Now()
+	t2 := time.Now()
 	st, raw, _ = liveHTTP(t, srv, http.MethodPost, persona.BridgePath, personaBody)
-	personaElapsed := time.Since(t0)
+	crossElapsed := time.Since(t2)
 	if st != 200 {
-		t.Fatalf("blackhole persona HTTP status = %d body=%s", st, raw)
+		t.Fatalf("cross-endpoint blackhole persona HTTP status = %d body=%s", st, raw)
 	}
-	var bhP struct {
+	var xP struct {
 		Result *persona.Context `json:"result"`
 	}
-	if err := json.Unmarshal(raw, &bhP); err != nil || bhP.Result == nil {
-		t.Fatalf("blackhole persona decode: err=%v body=%s", err, raw)
+	if err := json.Unmarshal(raw, &xP); err != nil || xP.Result == nil {
+		t.Fatalf("cross-endpoint blackhole persona decode: err=%v body=%s", err, raw)
 	}
-	if *bhP.Result != *warmP.Result {
-		t.Fatalf("blackhole persona result differs from warm normal result:\nwarm=%+v\nbh  =%+v", *warmP.Result, *bhP.Result)
+	if strings.Contains(xP.Result.UserContext, "Live global profile marker alpha") || strings.Contains(xP.Result.FileMemoryContext, memCuratedMarker) || strings.Contains(xP.Result.FileMemoryContext, todayNoteMarker) {
+		t.Fatalf("cross-endpoint degraded persona leaked tenant A content: %+v", xP.Result)
 	}
-	if personaElapsed > 850*time.Millisecond {
-		t.Fatalf("blackhole persona HTTP elapsed %v > 850ms budget", personaElapsed)
+	if crossElapsed > 850*time.Millisecond {
+		t.Fatalf("cross-endpoint blackhole persona HTTP elapsed %v > 850ms budget", crossElapsed)
 	}
-	t.Logf("blackhole_persona_http status=200 elapsed_ms=%.3f byte_identical_to_warm=true", float64(personaElapsed.Microseconds())/1000.0)
-
-	t1 := time.Now()
+	if persona.OwnerMirrorAllowed(db, mirrorGlobal, dataDir) {
+		t.Fatal("cross-endpoint switch must set OwnerMirrorAllowed false until new tenant mirror synced")
+	}
 	st, raw, _ = liveHTTP(t, srv, http.MethodPost, turnprompt.BridgePath, turnBody)
-	turnElapsed := time.Since(t1)
-	if st != 200 {
-		t.Fatalf("blackhole turn/prompt HTTP status = %d body=%s", st, raw)
+	if st != 200 || strings.Contains(string(raw), memCuratedMarker) || strings.Contains(string(raw), "Live global profile marker alpha") {
+		t.Fatalf("cross-endpoint turn prompt leaked A content or failed: st=%d body=%.300s", st, raw)
 	}
-	var bhTurn struct {
-		Result *turnprompt.Prompt `json:"result"`
-	}
-	if err := json.Unmarshal(raw, &bhTurn); err != nil || bhTurn.Result == nil {
-		t.Fatalf("blackhole turn/prompt decode: err=%v", err)
-	}
-	if bhTurn.Result.FileMemoryContext != warmTurn.Result.FileMemoryContext || bhTurn.Result.SystemPrompt != warmTurn.Result.SystemPrompt {
-		t.Fatalf("blackhole turn/prompt prompt differs from warm normal")
-	}
-	if turnElapsed > 850*time.Millisecond {
-		t.Fatalf("blackhole turn/prompt HTTP elapsed %v > 850ms budget", turnElapsed)
-	}
-	t.Logf("blackhole_turn_prompt_http status=200 elapsed_ms=%.3f byte_identical_to_warm=true", float64(turnElapsed.Microseconds())/1000.0)
+	t.Logf("cross_endpoint_isolation_ok persona_leak=false turn_leak=false owner_mirror_allowed=false elapsed_ms=%.3f", float64(crossElapsed.Microseconds())/1000.0)
 
-	if err := ovWriteSettings(db, ovBaseSettings(rawURL, key)); err != nil {
+	if err := ovWriteSettings(db, ovBaseSettings(pURL, key)); err != nil {
 		t.Fatal(err)
 	}
 

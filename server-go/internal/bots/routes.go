@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
@@ -389,6 +390,18 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		return nil
 	})
 
+	reg.Handle("GET", "/api/bots/:id/user", Group, false, func(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+		bot, err := bots.GetBot(r.Context(), router.Param(r, "id"))
+		if err != nil {
+			return writeErr(w, r, err)
+		}
+		if bot == nil {
+			return writeErr(w, r, berr(404, "Bot not found"))
+		}
+		httpx.JSON(w, r, http.StatusOK, map[string]any{"botId": bot.ID, "content": readBotUserContent(r.Context(), bots, bot)})
+		return nil
+	})
+
 	// A bot's own USER.md: who it talks with, when that isn't the owner.
 	// Saved blank, it reads the shared one again.
 	reg.Handle("PUT", "/api/bots/:id/user", Group, true, func(w http.ResponseWriter, r *http.Request, body []byte, _ bool) error {
@@ -406,6 +419,31 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		content, ok := m["content"].(string)
 		if !ok {
 			return writeErr(w, r, berr(400, "content is required"))
+		}
+		if botOVActive(bots) {
+			if bot.IsDefault || bot.ID == DefaultBotID {
+				return writeErr(w, r, berr(400, "This bot reads the shared USER.md"))
+			}
+			scope := botArchiveScope(bot)
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			st, err := botArchiveStore(ctx, bots)
+			if err != nil {
+				return writeBotOVError(w, r, err)
+			}
+			outContent := ""
+			if strings.TrimSpace(content) != "" {
+				res, werr := st.Write(ctx, scope, "USER.md", content, nil)
+				if werr != nil {
+					return writeBotOVError(w, r, werr)
+				}
+				outContent = res.Content
+			} else if derr := st.Delete(ctx, scope, "USER.md"); derr != nil {
+				return writeBotOVError(w, r, derr)
+			}
+			bots.emitChange()
+			httpx.JSON(w, r, http.StatusOK, map[string]any{"botId": bot.ID, "content": outContent})
+			return nil
 		}
 		if err := bots.WriteUser(bot, content); err != nil {
 			return writeErr(w, r, err)
@@ -984,7 +1022,7 @@ func botDetailPayload(reg *Registry, ctx context.Context, bot *BotProfile) map[s
 	_ = json.Unmarshal(b, &out)
 	out["soul"] = reg.ReadSoul(bot)
 	if !bot.IsDefault {
-		out["user"] = reg.ReadUser(bot) // absent: nothing to edit
+		out["user"] = readBotUserContent(ctx, reg, bot) // absent: nothing to edit
 	}
 	out["groups"] = groups
 	return out
