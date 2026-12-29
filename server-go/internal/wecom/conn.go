@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -246,14 +247,45 @@ func (l *link) dialLoop() {
 	}
 }
 
+// Tencent's gateway matches Sec-WebSocket-Key case-sensitively and 404s canonical Sec-Websocket-Key.
+var wsExactHeaderNames = [...][2]string{
+	{"Sec-Websocket-Key", "Sec-WebSocket-Key"},
+	{"Sec-Websocket-Version", "Sec-WebSocket-Version"},
+	{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+}
+
+type casePreservingTransport struct {
+	base http.RoundTripper
+}
+
+func (t casePreservingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if clone.Header == nil {
+		clone.Header = make(http.Header)
+	}
+	for _, pair := range wsExactHeaderNames {
+		if vals, ok := clone.Header[pair[0]]; ok {
+			delete(clone.Header, pair[0])
+			clone.Header[pair[1]] = vals
+		}
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
 func botWSDial(ctx context.Context, rawURL string) (*websocket.Conn, error) {
-	ws, _, err := websocket.Dial(ctx, rawURL, nil)
+	ws, _, err := websocket.Dial(ctx, rawURL, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: casePreservingTransport{base: http.DefaultTransport}},
+	})
 	return ws, err
 }
 
 func (l *link) dial(gen uint64) (*session, error) {
 	dctx, cancel := context.WithTimeout(l.ctx, l.s.dialTimeout)
-	ws, _, err := websocket.Dial(dctx, l.s.botURL(), nil)
+	ws, err := botWSDial(dctx, l.s.botURL())
 	cancel()
 	if err != nil {
 		return nil, err

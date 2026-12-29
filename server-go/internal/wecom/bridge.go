@@ -397,7 +397,7 @@ func (l *link) wsConnectOnce() bool {
 		return false
 	}
 	dctx, dcancel := context.WithTimeout(l.ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dctx, wsURL, nil)
+	conn, err := botWSDial(dctx, wsURL)
 	dcancel()
 	if err != nil {
 		l.logf("WS error: %v", err)
