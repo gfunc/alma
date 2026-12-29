@@ -233,7 +233,7 @@ func newU4fxMyGoApp(t *testing.T, source string, handler http.HandlerFunc) (*App
 func TestU4FixMyGoEditorFailedGETSaveBlocked(t *testing.T) {
 	fake := &u4fxMyGoFake{source: "openviking", userContent: "SERVER USER V1", userVersion: 4, userGetFail: true}
 	a, frames, _, _ := newU4fxMyGoApp(t, "openviking", fake.handler(t))
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 8)
 
 	tt.ClickAt(d6RowButton(t, tt, "About you", "Open"))
@@ -257,7 +257,7 @@ func TestU4FixMyGoEditorFailedGETSaveBlocked(t *testing.T) {
 func TestU4FixMyGoEditor409PreservesExternalAndDraftWithExpectedVersion(t *testing.T) {
 	fake := &u4fxMyGoFake{source: "openviking", userContent: "REMOTE USER V1", userVersion: 3}
 	a, frames, _, _ := newU4fxMyGoApp(t, "openviking", fake.handler(t))
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 8)
 
 	tt.ClickAt(d6RowButton(t, tt, "About you", "Open"))
@@ -312,7 +312,7 @@ func TestU4FixMyGoEditorEscapeDuringSaveKeepsModalOpenAndDraft(t *testing.T) {
 	gate := make(chan struct{})
 	fake := &u4fxMyGoFake{source: "openviking", userContent: "REMOTE USER ESC", userVersion: 2, putGate: gate}
 	a, frames, _, _ := newU4fxMyGoApp(t, "openviking", fake.handler(t))
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 8)
 
 	tt.ClickAt(d6RowButton(t, tt, "About you", "Open"))
@@ -348,7 +348,7 @@ func TestU4FixMyGoEditorEscapeDuringSaveKeepsModalOpenAndDraft(t *testing.T) {
 func TestU4FixMyGoDailyNotesOVOpensArchiveEditor(t *testing.T) {
 	fake := &u4fxMyGoFake{source: "openviking", fileContent: map[string]string{}, fileVersion: map[string]int64{}}
 	a, frames, opened, home := newU4fxMyGoApp(t, "openviking", fake.handler(t))
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 8)
 
 	today := time.Now().Format("2006-01-02")
