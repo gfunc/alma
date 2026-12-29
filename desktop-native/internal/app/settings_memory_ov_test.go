@@ -162,7 +162,8 @@ func TestMemoryOVSwitchBackConfirmDialogChinese(t *testing.T) {
 	var mu sync.Mutex
 	var puts []string
 	a, ch := newUnloadedSettingsApp(t, "memory", ovSettingsFakeHandler(t, "openviking", &mu, &puts))
-	i18n.SetLanguage("zh")
+	fxWithSys(t, "zh-CN")
+	fxWithLang(t, "zh")
 	tt := ui.NewTester(a.SettingsView, 980, 3000)
 	if !pumpUntilSettings(t, tt, ch, func() bool { return a.sw.local != nil && a.sw.str("memory.source") == "openviking" }) {
 		t.Fatal("zh settings did not load memory.source=openviking")

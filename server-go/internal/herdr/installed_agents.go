@@ -115,9 +115,13 @@ func WslProbeScript() string {
 
 // WslProbeArgs is wslProbeArgs: wsl.exe's arguments, the probe in the
 // distro user's own login shell.
-func WslProbeArgs(distro string) []string {
+func WslProbeArgs(distro string) []string { return wslLogin(distro, WslProbeScript()) }
+
+// wslLogin is wsl.exe's arguments for a script in the distro user's own
+// login shell, whose rc files set its PATH and proxy.
+func wslLogin(distro, script string) []string {
 	login := `s=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7); exec "${s:-${SHELL:-/bin/sh}}" -ilc "$0"`
-	return []string{"-d", distro, "-e", "sh", "-c", login, WslProbeScript()}
+	return []string{"-d", distro, "-e", "sh", "-c", login, script}
 }
 
 var posixRoot = lazyre.New(`^/[^\\/]|^/$`)
@@ -237,11 +241,19 @@ func NewInstalledAgents(o InstalledAgentsOptions) *InstalledAgents {
 	return &InstalledAgents{o: o, wsl: map[string]*wslRun{}}
 }
 
+// runProbe runs a login shell to ask it something, in a session of its own
+// with no terminal. An interactive shell with one that is not in front stops
+// its whole process group (SIGTTIN): that was the server itself, when Alma
+// was started from a terminal in the background.
 func runProbe(ctx context.Context, name string, args []string, dir string, env []string) string {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir, cmd.Env = dir, env
 	cmd.WaitDelay = time.Second
-	worktreeProcAttr(cmd)
+	installerProcAttr(cmd)
+	cmd.Cancel = func() error {
+		killInstaller(cmd)
+		return nil
+	}
 	out, _ := cmd.Output()
 	if len(out) > 1<<20 {
 		out = out[:1<<20]
@@ -443,6 +455,9 @@ func (s *Service) installedAgentsRoute(w http.ResponseWriter, r *http.Request, _
 	out := obj("installed", installed)
 	if rt.AgentSetup != nil {
 		out.Set("installable", stringsAny(rt.AgentSetup.Installable()))
+	}
+	if list := rt.Accounts.List(); rt.CoreSource != nil && len(list) > 0 {
+		out.Set("accounts", accountsJSON(list))
 	}
 	httpx.JSON(w, r, http.StatusOK, out)
 	return nil

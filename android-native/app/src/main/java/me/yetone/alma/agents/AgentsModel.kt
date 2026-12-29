@@ -22,6 +22,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import me.yetone.alma.chat.PromptInfo
+import me.yetone.alma.networking.AlmaApi
 import me.yetone.alma.networking.Backend
 import me.yetone.alma.networking.BackendSocket
 import me.yetone.alma.networking.DeliveryUnknown
@@ -30,9 +32,15 @@ import me.yetone.alma.networking.Idempotency
 import me.yetone.alma.networking.isLinkDrop
 import me.yetone.alma.relay.SocketMessage
 import me.yetone.alma.support.JsonValue
+import me.yetone.alma.support.L10n
 import kotlin.coroutines.coroutineContext
 
-class AgentError(override val message: String, val code: String? = null) : Exception(message) {
+class AgentError(message: String, val code: String? = null) : Exception(message) {
+    /** What went wrong. The server's words for a conversation another app has
+     *  open are English (X: @elespitter). */
+    override val message: String =
+        if (code == "open_elsewhere") L10n.tr("This conversation is open in another app, such as ChatGPT on that computer, so Codex can't write to it here. Close it there, then send again.") else message
+
     /** The message was refused because the agent waits on the person
      *  (`agent_blocked`; herdr-core's own "t13 is blocked (permission)").
      *  Those words are herdr-core's, never the user's to read (X: @_Orion0o). */
@@ -95,13 +103,25 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
     /** User- or agent-defined tab groups kept by the host (/api/herdr/groups);
      *  null when the host is an older Alma without groups. */
     var groups by mutableStateOf<Map<String, me.yetone.alma.chat.ThreadGroup>?>(null); private set
+    /** Smart Classification state kept by the host (/api/herdr/smart-categories). */
+    var smartCategories by mutableStateOf(me.yetone.alma.threads.SmartCategoriesState.Empty); private set
+    var smartCategoriesLoaded by mutableStateOf(false); private set
+    private var smartSeq = 0
     /** Chats put off until later kept by the host (/api/herdr/later);
      *  null when the host is an older Alma without synced Later. */
     var later by mutableStateOf<Map<String, java.time.Instant>?>(null); private set
+    /** The chats marked Done and when, kept by the host (/api/herdr/done),
+     *  which brings each back once something happens in it; null when the
+     *  host is an older Alma without Done. Only a person marks a chat: an
+     *  agent that finished is `AgentStatus.Done`, another thing. */
+    var doneTabs by mutableStateOf<Map<String, java.time.Instant>?>(null); private set
     /** The agents a new tab can start on the computer (its
      *  /api/herdr/agents); null when it can't tell, or is an older Alma,
      *  and the menus list every kind. */
     var installed by mutableStateOf<Set<String>?>(null); private set
+    /** The further logins its Claude Code and Codex can start on, from the
+     *  same answer; empty on an older Alma. */
+    var accounts by mutableStateOf<List<HerdrAccount>>(emptyList()); private set
 
     /** The agents for a New Tab or New Workspace menu: the installed ones,
      *  every kind when that isn't known (Discord: flyingcrp). */
@@ -128,12 +148,19 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
      *  Settled with its dot (T3's quiet Completed), so scheduled checks
      *  finishing every few minutes don't bury Working. */
     val needsYou: List<HerdrPane>
-        get() = waitingOnYou(snapshot, handled)
+        get() = waitingOnYou(snapshot, handled, putAwayDone(snapshot))
 
     /** Finished chats not opened since, newest first: news, not requests,
      *  so they stay out of Needs You, but the queue walks them after it. */
     val doneUnread: List<HerdrPane>
-        get() = doneUnread(snapshot, readDone)
+        get() = doneUnread(snapshot, readDone, putAwayDone(snapshot))
+
+    /** The tabs of the chats marked Done, with those listed under them. */
+    internal fun putAwayDone(snapshot: HerdrSnapshot): Set<String> {
+        val done = doneTabs
+        if (done.isNullOrEmpty()) return emptySet()
+        return AgentAttention.away(done, AgentSwarmTeam.under(snapshot, swarms))
+    }
 
     /** What to go through next, one chat each: what waits on you, then
      *  finished chats not yet read. A question leaves once answered, a
@@ -256,6 +283,8 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
     /** Design mockups and tests: [snap] as if the computer had sent it; not
      *  [live], the computer isn't answering and this is last time's. */
     internal fun devLanded(m: Map<String, HerdrLanded>) { landed = m }
+
+    internal fun devMigration(j: JsonValue) { migration = HerdrMigration.from(j) }
 
     internal fun devShow(snap: HerdrSnapshot, live: Boolean = true) {
         snapshot = snap
@@ -596,7 +625,9 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         loadMutes()
         loadPins()
         loadGroups()
+        loadSmartCategories()
         loadLater()
+        loadDone()
         scope.launch { loadAgents() }
         var wait = 1.0
         // A socket that just closed redials once straight away before the
@@ -701,10 +732,14 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
             }
             // Another phone or computer pinned or unpinned a chat or workspace.
             "pins" -> takePins(j)
+            "accounts" -> refreshAgents()
             // Another phone, computer or agent updated chat groups.
             "groups" -> j["groups"]?.obj?.let { takeGroups(it) }
+            // Smart Classification state updated on host.
+            "smart_categories" -> j["state"]?.let { takeSmartCategories(it) }
             // Another phone or computer updated Later tabs.
             "later" -> takeLater(j)
+            "done" -> takeDone(j)
             // Moving the old herdr's chats into Herdr Core: on connect and as it goes.
             "migrate" -> HerdrMigration.from(j).let { if (it != migration) migration = it }
             "moved" -> HerdrMoved.from(j)?.let { takeMoved(it) }
@@ -950,6 +985,11 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         return r.json?.get("commands")?.array.orEmpty().mapNotNull { AgentCommand.from(it) }
     }
 
+    /** The prompts saved on this computer, for the "/" list; null when it
+     *  doesn't answer. */
+    suspend fun prompts(): List<PromptInfo>? =
+        try { AlmaApi(backend).prompts() } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+
     /** What the pane's agent takes after "@" or "$" (Claude Code's
      *  subagents, codex's skills), from its folders on the computer; none
      *  from one too old to say. */
@@ -1045,11 +1085,13 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
          *  on the new chat's page, AgentLaunch.kt). */
         args: List<String> = emptyList(),
         permissionMode: String? = null,
+        /** The login it starts on (HerdrAccount.id); null: the default. */
+        account: String? = null,
         onStep: ((WorktreeStep) -> Unit)? = null,
     ): CreatedTab? {
         // The computer runs it all when it can: a phone that goes to its
         // Home Screen while the agent starts no longer leaves half a chat.
-        launchOnComputer(workspace, cwd, agent, worktree, prompt, args, permissionMode, onStep)?.let { launched ->
+        launchOnComputer(workspace, cwd, agent, worktree, prompt, args, permissionMode, account, onStep)?.let { launched ->
             val paneID = launched.paneID ?: return null
             val promptError = launched.promptError
             if (promptError != null) {
@@ -1121,6 +1163,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         prompt: String,
         args: List<String>,
         permissionMode: String? = null,
+        account: String? = null,
         onStep: ((WorktreeStep) -> Unit)?,
     ): Launched? {
         val id = "launch-" + java.util.UUID.randomUUID().toString()
@@ -1132,6 +1175,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         }
         if (args.isNotEmpty()) fields += "args" to args
         if (!permissionMode.isNullOrEmpty()) fields += "permission_mode" to permissionMode
+        if (account != null) fields += "account" to account
         val body = JsonValue.of(*fields.toTypedArray())
         if (onStep != null) worktreeSteps[id] = onStep
         try {
@@ -1203,12 +1247,13 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
      *  available shell"), which in a big repo takes seconds, so it's asked
      *  again until the prompt is up; the page opens meanwhile. A herdr or
      *  Mac without it, or a shell that never settles, gets the command typed. */
-    private suspend fun startAndWait(agent: AgentKind, paneID: String, fallbackOnTimeout: Boolean, args: List<String> = emptyList(), permissionMode: String? = null): String? {
+    private suspend fun startAndWait(agent: AgentKind, paneID: String, fallbackOnTimeout: Boolean, args: List<String> = emptyList(), permissionMode: String? = null, account: String? = null): String? {
         val name = agent.raw + "-" + java.util.UUID.randomUUID().toString().take(8).lowercase()
         var lastError: AgentError? = null
         val params = mutableMapOf<String, Any?>("name" to name, "kind" to agent.raw, "pane_id" to paneID)
         if (args.isNotEmpty()) params["args"] = args
         if (permissionMode == "ask" || permissionMode == "bypass") params["permission_mode"] = permissionMode
+        if (account != null) params["account"] = account
         for (attempt in 0 until 60) {
             try {
                 rpc("agent.start", params)
@@ -1223,7 +1268,8 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
                 throw e
             }
         }
-        if (!fallbackOnTimeout && lastError != null && !lacksMethod(lastError)) throw lastError
+        // The bare command would start on the default login.
+        if (lastError != null && (account != null || (!fallbackOnTimeout && !lacksMethod(lastError)))) throw lastError
         rpc("pane.send_text", mapOf("pane_id" to paneID, "text" to (listOf(agent.raw) + args).joinToString(" ") { shellWord(it) }))
         rpc("pane.send_keys", mapOf("pane_id" to paneID, "keys" to listOf("enter")))
         if (!fallbackOnTimeout && lastError != null) {
@@ -1303,6 +1349,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
     private var pinsSeq = 0
     private var groupsSeq = 0
     private var laterSeq = 0
+    private var doneSeq = 0
     private var archiveSeq = 0
     /** Bumped to ask again before the minute is up. */
     private var prAsk = 0
@@ -1556,6 +1603,9 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
      *  list shows under its coordinator's row, not again beside it
      *  (X: Miaouqb5l). */
     var swarms by mutableStateOf<List<AgentSwarmTeam>>(emptyList()); private set
+    /** The Alma chats whose agents are herdr chats on this computer. */
+    var almaLeads by mutableStateOf<List<AgentAlmaLead>>(emptyList()); private set
+    internal fun devAlmaLeads(leads: JsonValue) { almaLeads = AgentAlmaLead.all(leads) }
     private var swarmLoop: Job? = null
     /** False once the computer's Alma turned GET /api/herdr/swarms away. */
     private var swarmsSupported = true
@@ -1597,6 +1647,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         val l = try { backend.get("/api/lead/all") } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
         if (l != null && l.isOK) next = next + AgentSwarmTeam.leadTeams(l.json?.get("leads"))
         if (seq != swarmsSeq) return
+        if (l != null && l.isOK) AgentAlmaLead.all(l.json?.get("leads")).let { if (it != almaLeads) almaLeads = it }
         if (next != swarms) swarms = next
     }
 
@@ -1690,6 +1741,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         val r = try { backend.get("/api/herdr/agents") } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
         if (seq != agentsSeq || r == null || !r.isOK) return
         installed = r.json?.get("installed")?.array?.mapNotNull { it.string }?.toSet()?.takeIf { it.isNotEmpty() }
+        accounts = r.json?.get("accounts")?.array?.mapNotNull(HerdrAccount::from).orEmpty()
     }
 
     /** Reads the installed agents again for a menu just opened, so one
@@ -1804,14 +1856,16 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         }
     }
 
-    /** Has the computer's Alma move the old herdr's chats into Herdr Core,
-     *  installing or starting Herdr Core first. /ws/herdr says how it goes. */
-    fun migrate() {
-        val begun = (migration ?: HerdrMigration()).begun()
+    /** Has the computer's Alma move every chat into Herdr Core, installing or
+     *  starting Herdr Core first, or back into the herdr TUI. /ws/herdr says
+     *  how it goes. */
+    fun moveAll(way: HerdrMigration.Way) {
+        val begun = (migration ?: HerdrMigration()).begun(way)
         migration = begun
         scope.launch {
             val message = try {
-                val r = backend.post("/api/herdr/migrate", JsonValue.of())
+                val r = if (way == HerdrMigration.Way.Core) backend.post("/api/herdr/migrate", JsonValue.of())
+                else backend.post("/api/herdr/move-to-tui", JsonValue.of("all" to true))
                 if (r.isOK) {
                     r.json?.takeIf { it["type"]?.string == "migrate" }?.let { migration = HerdrMigration.from(it) }
                     return@launch
@@ -1822,7 +1876,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
             } catch (e: Throwable) {
                 me.yetone.alma.support.ErrorText.of(e, e.toString())
             }
-            migration = begun.copy(running = false, error = message, finished = true)
+            migration = begun.failed(way, message)
         }
     }
 
@@ -1909,6 +1963,85 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         }
     }
 
+    private fun takeSmartCategories(json: JsonValue?) {
+        if (json == null || json is JsonValue.Null) return
+        smartCategories = me.yetone.alma.threads.SmartCategoriesState.from(json)
+        smartCategoriesLoaded = true
+    }
+
+    suspend fun loadSmartCategories() {
+        val seq = ++smartSeq
+        val r = try { backend.get("/api/herdr/smart-categories") } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+        if (seq != smartSeq) return
+        r?.takeIf { it.isOK }?.json?.let { takeSmartCategories(it) }
+    }
+
+    suspend fun classifySmartCategories(
+        mode: String = "recluster",
+        language: String = me.yetone.alma.threads.smartClassifyLanguageTag(),
+    ) {
+        smartSeq += 1
+        smartCategories = smartCategories.copy(running = true, error = "", errorCode = "")
+        val fields = mutableListOf<Pair<String, Any?>>("mode" to mode)
+        if (language.isNotEmpty()) fields += "language" to language
+        try {
+            val r = backend.post("/api/herdr/smart-categories/classify", JsonValue.of(*fields.toTypedArray()))
+            if (r.isOK && r.json != null) {
+                takeSmartCategories(r.json)
+            } else {
+                val msg = r.json?.get("error")?.let { it.string ?: it["message"]?.string }
+                    ?: "The computer answered with HTTP ${r.status}."
+                smartCategories = smartCategories.copy(running = false, error = msg, errorCode = "failed")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            smartCategories = smartCategories.copy(
+                running = false,
+                error = me.yetone.alma.support.ErrorText.of(e, e.message ?: "Smart classification failed."),
+                errorCode = "failed",
+            )
+        }
+    }
+
+    suspend fun assignSmartCategory(tabId: String, categoryId: String) {
+        val seq = ++smartSeq
+        val r = try {
+            backend.put("/api/herdr/smart-categories", JsonValue.of("assign" to JsonValue.of("id" to tabId, "categoryId" to categoryId)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (seq == smartSeq && r?.isOK == true) r.json?.let { takeSmartCategories(it) }
+    }
+
+    suspend fun renameSmartCategory(id: String, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val seq = ++smartSeq
+        val r = try {
+            backend.put("/api/herdr/smart-categories", JsonValue.of("rename" to JsonValue.of("id" to id, "name" to trimmed)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (seq == smartSeq && r?.isOK == true) r.json?.let { takeSmartCategories(it) }
+    }
+
+    suspend fun removeSmartCategory(id: String) {
+        val seq = ++smartSeq
+        val r = try {
+            backend.put("/api/herdr/smart-categories", JsonValue.of("remove" to JsonValue.of("id" to id)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (seq == smartSeq && r?.isOK == true) r.json?.let { takeSmartCategories(it) }
+    }
+
     private suspend fun loadLater() {
         val seq = ++laterSeq
         val r = try { backend.get("/api/herdr/later") } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
@@ -1917,27 +2050,38 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
     }
 
     private fun takeLater(json: JsonValue?): Boolean {
-        val raw = json?.get("tabs")?.obj ?: return false
+        later = tabDates(json) ?: return false
+        return true
+    }
+
+    /** The host's map of tabs to unix ms. */
+    private fun tabDates(json: JsonValue?): Map<String, java.time.Instant>? {
+        val raw = json?.get("tabs")?.obj ?: return null
         val next = LinkedHashMap<String, java.time.Instant>(raw.size)
         for ((tabId, value) in raw) {
             val tid = tabId.trim()
             val ms = value.double?.takeIf { it.isFinite() && it > 0.0 } ?: continue
             if (tid.isNotEmpty()) next[tid] = java.time.Instant.ofEpochMilli(kotlin.math.round(ms).toLong())
         }
-        later = next
-        return true
+        return next
     }
 
     fun setLater(tabId: String, until: java.time.Instant?) {
         val prev = later ?: return
         laterSeq += 1
         later = if (until != null) prev + (tabId to until) else prev - tabId
+        // Put off, it is Done no longer: the host does the same.
+        val marked = until != null && doneTabs?.containsKey(tabId) == true
+        if (marked) {
+            doneSeq += 1
+            doneTabs = doneTabs.orEmpty() - tabId
+        }
         val body = if (until != null) {
             JsonValue.of("tab" to tabId, "until" to until.toEpochMilli())
         } else {
             JsonValue.of("tab" to tabId, "until" to null)
         }
-        putLater(body, rollback = prev)
+        putLater(body, rollback = prev, marked = marked)
     }
 
     fun setAllLater(tabs: Map<String, java.time.Instant>) {
@@ -1949,7 +2093,7 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         putLater(JsonValue.of("tabs" to map), rollback = prev)
     }
 
-    private fun putLater(body: JsonValue, rollback: Map<String, java.time.Instant>? = null) {
+    private fun putLater(body: JsonValue, rollback: Map<String, java.time.Instant>? = null, marked: Boolean = false) {
         val seq = laterSeq
         scope.launch {
             val r = try { backend.put("/api/herdr/later", body) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
@@ -1959,7 +2103,54 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
             } else {
                 if (rollback != null && seq == laterSeq) later = rollback
                 loadLater()
+                if (marked) loadDone()
             }
+        }
+    }
+
+    private suspend fun loadDone() {
+        val seq = ++doneSeq
+        val r = try { backend.get("/api/herdr/done") } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+        if (seq != doneSeq) return
+        r?.takeIf { it.isOK }?.json?.let { takeDone(it) }
+    }
+
+    private fun takeDone(json: JsonValue?): Boolean {
+        doneTabs = tabDates(json) ?: return false
+        return true
+    }
+
+    /** Dev only: the stand-in computer keeps these marks. */
+    internal fun devDone(tabs: Map<String, java.time.Instant>) { doneTabs = tabs }
+
+    /** Marks a chat Done on the computer, or puts it back in the list. `at`
+     *  gives back a mark it had before (an undo). A chat marked Done is put
+     *  off no longer. The computer won't take one that works or asks. */
+    suspend fun setDone(tabId: String, done: Boolean, at: java.time.Instant? = null) {
+        val prev = doneTabs
+        val put = later?.get(tabId)
+        val seq = ++doneSeq
+        doneTabs = if (done) prev.orEmpty() + (tabId to (at ?: java.time.Instant.now())) else prev.orEmpty() - tabId
+        if (done && put != null) {
+            laterSeq += 1
+            later = later.orEmpty() - tabId
+        }
+        try {
+            val r = backend.put("/api/herdr/done", JsonValue.of("tab" to tabId, "done" to (if (done && at != null) at.toEpochMilli() else done)))
+            val json = r.json
+            if (!r.isOK || json?.get("tabs")?.obj == null) {
+                if (json?.get("error")?.get("code")?.string == "busy") throw AgentError(L10n.tr("This chat isn't finished yet"))
+                throw AgentError(L10n.tr("The computer answered with HTTP ${r.status}."))
+            }
+            if (seq == doneSeq) takeDone(json)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (seq == doneSeq) doneTabs = prev
+            if (done && put != null) later = later.orEmpty() + (tabId to put)
+            loadDone()
+            if (done && put != null) loadLater()
+            throw e
         }
     }
 
@@ -2223,9 +2414,9 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
             "The CI checks are failing on PR #${pr.number}. Find the failed run with `gh pr checks ${pr.number}` and read its log with `gh run view <run-id> --log-failed`, fix what broke, then commit and push to this branch."
 
         /** Finished agents not opened since, newest first. */
-        internal fun doneUnread(snapshot: HerdrSnapshot, readDone: Set<String>): List<HerdrPane> =
+        internal fun doneUnread(snapshot: HerdrSnapshot, readDone: Set<String>, away: Set<String> = emptySet()): List<HerdrPane> =
             snapshot.panes
-                .filter { it.agent != null && it.agentStatus == AgentStatus.Done && it.id !in readDone }
+                .filter { it.agent != null && it.agentStatus == AgentStatus.Done && it.id !in readDone && it.tabID !in away }
                 .sortedByDescending { it.lastActive ?: java.time.Instant.MIN }
 
         /** Needs You, then the finished chats not yet read: one pane a tab. */
@@ -2247,10 +2438,11 @@ class AgentsModel(val backend: Backend, private val scope: CoroutineScope, val c
         }
 
         /** Needs You out of a snapshot: every question and the agents that
-         *  quit, less a finished agent and what was handled. */
-        internal fun waitingOnYou(snapshot: HerdrSnapshot, handled: Set<String>): List<HerdrPane> =
+         *  quit, less a finished agent, what was handled and `away`, the
+         *  chats marked Done: the host takes one out as soon as it asks. */
+        internal fun waitingOnYou(snapshot: HerdrSnapshot, handled: Set<String>, away: Set<String> = emptySet()): List<HerdrPane> =
             snapshot.needsYou.filter { pane ->
-                if (pane.agent != null && pane.agentStatus == AgentStatus.Done) false
+                if (pane.agent != null && pane.agentStatus == AgentStatus.Done || pane.tabID in away) false
                 else pane.attentionKey?.let { it !in handled } ?: true
             }
 
@@ -2317,6 +2509,8 @@ internal fun chatKeepsThrough(code: String, since: Long, now: Long, graceMs: Lon
 class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) {
     /** A send's words on their way from the composer to their bubble. */
     val flight = me.yetone.alma.design.SendFlight()
+    /** The same bubble going on: into the queue, and out of it. */
+    val handover = BubbleHandover()
 
     sealed class Phase {
         data object Loading : Phase()
@@ -2356,6 +2550,26 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
     /** Sent from the phone and shown at once, before the transcript or the
      *  queue has it: a slow tunnel must not make a sent message look lost. */
     var sending by mutableStateOf<List<HerdrChatItem>>(emptyList()); private set
+    /** Those of [sending] that went out while others waited in the agent's
+     *  queue: each is the last of these from the press of Send on, not a
+     *  message of the chat that moves there a second later. */
+    var asChip by mutableStateOf<Set<String>>(emptySet()); private set
+    /** What a message of the transcript or the queue was shown as when it
+     *  went out from here, by its id there: one message is one row from the
+     *  press of Send on (postmortem/629). */
+    var sentAs by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    /** The queue as the computer last said it. [queued] is less those the
+     *  transcript has already: it says the one before the other. */
+    private var saidQueued: List<HerdrQueuedMessage> = emptyList()
+    /** Queued messages the transcript took in, which the queue may still have. */
+    private var takenIn: List<HerdrTakenIn> = emptyList()
+    /** Those of [queued] the queue has let go of and the transcript doesn't
+     *  have yet, by their ids there, till when they are kept. */
+    private var letGo: Map<String, Long> = emptyMap()
+    private var letSeq = 0
+    /** When what [takenIn] or [letGo] says is over: the page looks again then
+     *  ([settleQueued]). */
+    internal var unsettled by mutableStateOf<Long?>(null); private set
     /** The last row the chat held when each shown message was sent (by its
      *  id): a fresh page has the message only after that row. */
     private val sentAfter = HashMap<String, String>()
@@ -2726,7 +2940,7 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
                 end = maxOf(end, page.end)
             }
             shownSession = session
-            applyQueued(HerdrQueuedMessage.list(json?.get("queued")))
+            applyQueued(HerdrQueuedMessage.list(json?.get("queued")), fresh = replaced)
             val parsedTodos = AgentPlan.parse(json?.get("todos"))
             hasServerTodos = parsedTodos != null
             if (parsedTodos != null) {
@@ -2974,12 +3188,151 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
         return index.containsKey(id)
     }
 
-    private fun applyQueued(list: List<HerdrQueuedMessage>) {
-        if (list == queued) return
-        val known = queued.map { it.id }.toSet()
-        queued = list
-        for (q in list) if (q.id !in known) arrived(AgentQueued.display(q.text))
+    /** What waits over the composer: the agent's queue, and after it what was
+     *  just sent to join it. */
+    val waiting: List<HerdrQueuedMessage>
+        get() = if (asChip.isEmpty()) queued else queued + sending.filter { it.id in asChip }.map { HerdrQueuedMessage(it.id, it.text ?: "") }
+
+    /** What is shown as sent among the messages. */
+    val chatSending: List<HerdrChatItem> get() = if (asChip.isEmpty()) sending else sending.filter { it.id !in asChip }
+
+    /** The one bubble a waiting message is, whatever the agent calls it. */
+    fun chipKey(id: String): String = sentAs[id] ?: id
+
+    /** What waits, as the stack over the composer shows it. */
+    val chips: List<QueuedChip> get() = waiting.map { QueuedChip(chipKey(it.id), it.text) }
+
+    /** The computer says [list] is what waits. [fresh]: the conversation was
+     *  read anew with it, so it has what the queue let go of. */
+    internal fun applyQueued(list: List<HerdrQueuedMessage>, now: Long = nowMs(), fresh: Boolean = false) {
+        saidQueued = list
+        // The queue is empty a moment before its words are here: what waits
+        // stays until then, or they would be nowhere.
+        if (takingBack && !fresh) return
+        val (told, taken) = herdrUntaken(list, takenIn, now)
+        takenIn = taken
+        val was = queued
+        val keys = was.map { chipKey(it.id) }
+        val pairs = herdrPaired(was, told, sending.map { herdrSendKey(it.text) })
+        val next = told.toMutableList()
+        val names = HashMap(sentAs)
+        for (q in was) names.remove(q.id)
+        // Said by its id, one message can have the id another had before it.
+        told.forEachIndexed { j, q -> pairs[j]?.let { i -> if (keys[i] != q.id) names[q.id] = keys[i] else names.remove(q.id) } }
+        val used = names.values.toHashSet()
+        pairs.values.mapTo(used) { keys[it] }
+        val left = if (fresh) emptyList() else (was.indices - pairs.values.toSet()).filter { letGo.getOrDefault(was[it].id, now + LET_MS) > now }
+        val still = HashMap<String, Long>()
+        for (i in left) {
+            val old = was[i]
+            val until = letGo[old.id]
+            val id = if (until != null) old.id else "left-${letSeq++}"
+            next.add(minOf(i, next.size), if (until != null) old else old.copy(id = id))
+            still[id] = until ?: (now + LET_MS)
+            names[id] = keys[i]
+            used += keys[i]
+        }
+        val new = told.filterIndexed { j, _ -> j !in pairs }
+        for (q in new) {
+            names.remove(q.id)
+            if (q.id in used) names[q.id] = "${q.id}#${letSeq++}"
+        }
+        letGo = still
+        queued = next
+        val here = next.mapTo(HashSet()) { it.id }
+        sentAs = names.filterKeys { it in here || index.containsKey(it) }
+        for (q in new) {
+            val chips = asChip
+            val id = arrived(q.id, AgentQueued.display(q.text)) ?: continue
+            if (id in chips) continue
+            handover.move(BubbleHandover.Spot(BubbleHandover.Place.Chat, id), BubbleHandover.Spot(BubbleHandover.Place.Queue, id), q.text, flight)
+        }
+        settleAt()
     }
+
+    private fun settleAt() {
+        unsettled = (takenIn.map { it.until } + letGo.values).minOrNull()
+    }
+
+    /** Looks at the queue again once what was kept from showing, or kept
+     *  showing, no longer is. The page runs this anew with each [unsettled]. */
+    internal suspend fun settleQueued() {
+        val at = unsettled ?: return
+        delay((at - nowMs()).coerceAtLeast(0) + 1)
+        applyQueued(saidQueued)
+    }
+
+    /** The transcript has one of the queued messages: it is out of the queue
+     *  now, whatever the computer still says of it for a moment, and its
+     *  bubble comes from where it waited. False: it wasn't one of these. */
+    private fun tookIn(item: HerdrChatItem): Boolean {
+        if (queued.isEmpty()) return false
+        val words = herdrSendKey(item.text)
+        var i = queued.indexOfFirst { herdrSendKey(it.text) == words }
+        val exact = i >= 0
+        // Reworded, it is the one the queue has just let go of.
+        if (!exact && letGo.isNotEmpty() && sending.none { herdrSendKey(it.text) == words }) i = queued.indexOfFirst { it.id in letGo }
+        if (i < 0) return false
+        val q = queued[i]
+        val key = chipKey(q.id)
+        // Several that waited are taken in as one message.
+        val gone = if (exact) setOf(q.id) else setOf(q.id) + queued.filter { it.id in letGo && herdrSendKey(it.text) in words }.map { it.id }
+        queued = queued.filter { it.id !in gone }
+        sentAs = sentAs - gone + (item.id to key)
+        if (q.id !in letGo) isOut(words, HerdrTakenIn.HOLD_MS)
+        letGo = letGo - gone
+        settleAt()
+        leftQueue(key, item)
+        return true
+    }
+
+    /** One of these words is out of the queue, whatever the computer still
+     *  says of it for a moment. */
+    private fun isOut(words: String, hold: Long) {
+        val now = nowMs()
+        val had = saidQueued.count { herdrSendKey(it.text) == words } - takenIn.count { it.words == words && it.until > now }
+        // Said to be out already: the next with these words is a new one.
+        if (had > 0) takenIn = takenIn + HerdrTakenIn(words, had, now + hold)
+    }
+
+    /** The agent is asked for its queue back (AgentQueueEdit.kt). */
+    private var takingBack = false
+
+    /** What waits stays on the page until [tookBack]. */
+    fun takeBack() { takingBack = true }
+
+    /** The agent answered. [gave]: the words are about to be the field's, and
+     *  what waited goes there. */
+    fun tookBack(gave: Boolean) {
+        takingBack = false
+        if (gave) {
+            val back = queued.filter { it.id !in letGo }
+            // Several come back as one: there is no one place each goes to.
+            back.singleOrNull()?.let { handover.leave(BubbleHandover.Spot(BubbleHandover.Place.Queue, chipKey(it.id)), it.text, back = true, flight) }
+            for (q in back) isOut(herdrSendKey(q.text), 3_000)
+            queued = queued - back.toSet()
+        }
+        applyQueued(saidQueued)
+    }
+
+    private fun leftQueue(key: String, item: HerdrChatItem) {
+        handover.move(BubbleHandover.Spot(BubbleHandover.Place.Queue, key), BubbleHandover.Spot(BubbleHandover.Place.Chat, key), item.text ?: "", flight)
+    }
+
+    private fun pruneSentAs() {
+        if (sentAs.isEmpty()) return
+        val here = queued.map { it.id }.toSet()
+        val kept = sentAs.filterKeys { index.containsKey(it) || it in here }
+        if (kept.size != sentAs.size) sentAs = kept
+    }
+
+    /** Takes [ids] off what is shown as sent. */
+    private fun drop(ids: Set<String>) {
+        sending = sending.filter { it.id !in ids }
+        if (asChip.isNotEmpty()) asChip = asChip - ids
+    }
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000
 
     /** What a `/model` or `/effort` just sent will make it, until the
      *  transcript says so itself. */
@@ -3016,7 +3369,11 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
             time = java.time.Instant.now(),
         )
         items.lastOrNull()?.id?.let { sentAfter[item.id] = it }
+        if (!working) asked = item.time
+        // A picture, a quote or a command isn't one of the queue's lines.
+        val joins = (queued.isNotEmpty() || asChip.isNotEmpty()) && !text.startsWith("/") && BubbleHandover.words(text) != null
         sending = sending + item
+        if (joins) asChip = asChip + item.id
         appendCount += 1
         return item.id
     }
@@ -3035,7 +3392,7 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
             do {
                 delay(hold)
             } while (waitingForTranscript && System.currentTimeMillis() - since < hold * 90)
-            sending = sending.filter { it.id != id }
+            drop(setOf(id))
         }
     }
 
@@ -3049,30 +3406,46 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
             is Phase.Unavailable -> p.code == "transcript_not_found" || p.code == "no_agent_session"
         }
 
-    /** The computer didn't take it. */
-    fun unsend(id: String) {
-        sending = sending.filter { it.id != id }
+    /** The computer didn't take it. [back]: its words alone go back to the
+     *  field, which is given them in the same turn. */
+    fun unsend(id: String, back: Boolean = false) {
+        sending.firstOrNull { it.id == id }?.let {
+            val place = if (id in asChip) BubbleHandover.Place.Queue else BubbleHandover.Place.Chat
+            handover.leave(BubbleHandover.Spot(place, id), it.text ?: "", back, flight)
+        }
+        drop(setOf(id))
     }
 
-    /** The real message is here: the one shown for it goes. The transcript
-     *  may have reworded it (a paste, a path), so failing a match the
-     *  oldest one goes. */
-    private fun arrived(text: String?) {
-        if (sending.isEmpty()) return
+    /** When a message last went to the agent at rest. */
+    private var asked: java.time.Instant? = null
+
+    /** When the turn now at work was asked for. The agent is at work a
+     *  moment before the transcript has the message that set it to work, and
+     *  the last one there started the turn before: its age stood in the bar
+     *  for that moment (5:10, then 0:01). */
+    val turnAsked: java.time.Instant?
+        get() = listOfNotNull(items.lastOrNull { it.kind == HerdrChatItem.Kind.User && !it.queued }?.time, asked).maxOrNull()
+
+    /** The real message is here, as [id]: the one shown for it goes, and
+     *  [sentAs] says it is the same. The transcript may have reworded it (a
+     *  paste, a path), so failing a match the oldest one goes, unless it is
+     *  one the agent had queued: that one is taken in, and what was sent
+     *  since is still on its way. Returns what it was shown as. */
+    private fun arrived(id: String, text: String?): String? {
+        if (sending.isEmpty()) return null
         val key = herdrSendKey(text)
-        val i = sending.indexOfFirst { herdrSendKey(it.text) == key }
-        if (i >= 0) {
-            sending = sending.filterIndexed { j, _ -> j != i }
-        } else if (text != null) {
-            sending = sending.drop(1)
-        }
+        var at = sending.indexOfFirst { herdrSendKey(it.text) == key }
+        if (at < 0 && text != null && queued.none { it.id != id && herdrSendKey(it.text) == key }) at = 0
+        val was = sending.getOrNull(at)?.id ?: return null
+        drop(setOf(was))
+        sentAs = sentAs + (id to was)
+        return was
     }
 
     /** A slash command's row is here. Only the bubble of that command goes:
      *  one typed on the computer says nothing of a message on its way. */
     private fun ran(item: HerdrChatItem) {
-        val i = sending.indexOfFirst { herdrStandsFor(item, it.text) }
-        if (i >= 0) sending = sending.filterIndexed { j, _ -> j != i }
+        sending.firstOrNull { herdrStandsFor(item, it.text) }?.let { drop(setOf(it.id)) }
     }
 
     private fun replace(all: List<HerdrChatItem>) {
@@ -3082,11 +3455,15 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
         val m = HashMap<String, Int>()
         list.forEachIndexed { i, it -> m[it.id] = i }
         index = m
+        pruneSentAs()
         if (sending.isNotEmpty()) {
-            val kept = herdrUnmatchedSends(sending, list, sentAfter)
-            if (kept.size != sending.size) sending = kept
-            val ids = kept.map { it.id }.toSet()
-            sentAfter.keys.retainAll(ids)
+            val had = herdrMatchedSends(sending, list, sentAfter, sentAs.keys)
+            if (had.isNotEmpty()) {
+                // A command is a notice there, drawn another way.
+                sentAs = sentAs + had.entries.filter { list[it.value].kind == HerdrChatItem.Kind.User }.associate { list[it.value].id to it.key }
+                drop(had.keys)
+            }
+            sentAfter.keys.retainAll(sending.map { it.id }.toSet())
         }
     }
 
@@ -3097,7 +3474,12 @@ class AgentChatModel(val paneID: String, private val cache: AgentCache? = null) 
         } else {
             index[item.id] = list.size
             list.add(item)
-            if (item.kind == HerdrChatItem.Kind.User) arrived(item.text) else if (item.command == "input") ran(item)
+            if (item.kind == HerdrChatItem.Kind.User) {
+                // The queue's first: of the same words said twice, the one
+                // that waited is the one taken in.
+                val chips = asChip
+                if (!tookIn(item)) arrived(item.id, item.text)?.let { if (it in chips) leftQueue(it, item) }
+            } else if (item.command == "input") ran(item)
         }
     }
 }
@@ -3165,13 +3547,74 @@ internal fun herdrSendKey(text: String?): String {
  *  was at the top of the page the chat opened on minutes later, so its sent
  *  bubble stayed at the bottom under the agent's work — the message twice. */
 internal fun herdrUnmatchedSends(sending: List<HerdrChatItem>, list: List<HerdrChatItem>, after: Map<String, String>): List<HerdrChatItem> {
-    if (sending.isEmpty()) return sending
+    val had = herdrMatchedSends(sending, list, after)
+    return if (had.isEmpty()) sending else sending.filter { it.id !in had }
+}
+
+/** Which of [list] each shown message is, by its id. [taken]: rows that
+ *  stand for a message sent before. */
+internal fun herdrMatchedSends(sending: List<HerdrChatItem>, list: List<HerdrChatItem>, after: Map<String, String>, taken: Set<String> = emptySet()): Map<String, Int> {
     val used = HashSet<Int>()
-    return sending.filter { s ->
+    val out = LinkedHashMap<String, Int>()
+    for (s in sending) {
         val anchor = after[s.id]?.let { a -> list.indexOfFirst { it.id == a } } ?: -1
-        val hit = (anchor + 1 until list.size).firstOrNull { i -> i !in used && herdrStandsFor(list[i], s.text) }
-        if (hit == null) true else { used.add(hit); false }
+        val hit = (anchor + 1 until list.size).firstOrNull { i -> i !in used && list[i].id !in taken && herdrStandsFor(list[i], s.text) } ?: continue
+        used.add(hit)
+        out[s.id] = hit
     }
+    return out
+}
+
+/** A queued message the transcript took in. By its words: agy counts its
+ *  queue's ids from the front, so they are others once one has left. */
+internal data class HerdrTakenIn(
+    val words: String,
+    /** How many with these words the queue had, this one among them. */
+    val had: Int,
+    /** When it counts as said again if it is still there. */
+    val until: Long,
+) {
+    companion object { const val HOLD_MS = 1_000L }
+}
+
+/** How long a message the queue let go of stays where it waited: the agent
+ *  writes that down first, and the message itself a moment later (Claude
+ *  Code: 15 ms as a rule, a second at the worst). */
+internal const val LET_MS = 600L
+
+/** Which of [was] each of [list] is, by their places there. By its words
+ *  before its id: agy's ids count from the front, so one message has the id
+ *  another had a moment ago. [sent]: the words on their way there. */
+internal fun herdrPaired(was: List<HerdrQueuedMessage>, list: List<HerdrQueuedMessage>, sent: List<String> = emptyList()): Map<Int, Int> {
+    if (was.isEmpty() || list.isEmpty()) return emptyMap()
+    val had = was.map { herdrSendKey(it.text) }
+    val words = list.map { herdrSendKey(it.text) }
+    val free = was.indices.toMutableSet()
+    val out = HashMap<Int, Int>()
+    fun pass(same: (Int, Int) -> Boolean) {
+        for (j in list.indices) {
+            if (j in out) continue
+            val i = free.firstOrNull { same(it, j) } ?: continue
+            free.remove(i)
+            out[j] = i
+        }
+    }
+    pass { i, j -> was[i].id == list[j].id && had[i] == words[j] }
+    pass { i, j -> had[i] == words[j] }
+    // Said another way: agy cuts a line short.
+    pass { i, j -> was[i].id == list[j].id && words[j] !in sent }
+    return out
+}
+
+/** [list] less those the transcript has already, and which of these the
+ *  queue may go on having. */
+internal fun herdrUntaken(list: List<HerdrQueuedMessage>, taken: List<HerdrTakenIn>, now: Long): Pair<List<HerdrQueuedMessage>, List<HerdrTakenIn>> {
+    if (taken.isEmpty()) return list to emptyList()
+    val words = list.map { herdrSendKey(it.text) }
+    val still = taken.filter { t -> t.until > now && words.count { it == t.words } >= t.had }
+    val out = HashSet<Int>()
+    for (t in still) words.indices.firstOrNull { words[it] == t.words && it !in out }?.let { out.add(it) }
+    return list.filterIndexed { i, _ -> i !in out } to still
 }
 
 /** Whether [item] is the transcript's own row of what the phone sent: a user

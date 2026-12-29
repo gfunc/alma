@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import me.yetone.alma.support.DefaultsKeyValue
 import me.yetone.alma.support.JsonValue
 import me.yetone.alma.support.KeyValue
+import me.yetone.alma.support.L10n
 
 /** A model the agent can be started on. */
 data class AgentModelOption(
@@ -109,6 +110,26 @@ data class AgentLaunchCurrent(val model: String? = null, val effort: String? = n
     }
 }
 
+/** `problem` of an empty list: the command the computer asked, and how it
+ *  went (missing, timeout, empty or failed). */
+data class AgentLaunchProblem(val code: String, val command: String, val detail: String = "") {
+    val text: String
+        get() = when (code) {
+            "missing" -> L10n.tr("“${command.substringBefore(' ')}” isn't installed there")
+            "timeout" -> L10n.tr("“$command” took too long")
+            "empty" -> L10n.tr("“$command” listed no models")
+            else -> L10n.tr("“$command” failed") + if (detail.isEmpty()) "" else ": $detail"
+        }
+
+    companion object {
+        fun from(j: JsonValue?): AgentLaunchProblem? {
+            val code = j?.get("code")?.string?.takeIf { it.isNotBlank() } ?: return null
+            val command = j["command"]?.string?.takeIf { it.isNotBlank() } ?: return null
+            return AgentLaunchProblem(code, command, j["detail"]?.string.orEmpty())
+        }
+    }
+}
+
 /** GET /api/herdr/models?agent=, decoded. */
 data class AgentLaunchCatalog(
     val models: List<AgentModelOption>,
@@ -129,6 +150,9 @@ data class AgentLaunchCatalog(
     /** The computer switches a running chat's model and level itself (OpenCode
      *  2); an older one, or OpenCode 1, doesn't say so. */
     val switch: Boolean = false,
+    /** Why there is no model to pick; null where there are some, or an older
+     *  computer doesn't say. */
+    val problem: AgentLaunchProblem? = null,
 ) {
     fun model(id: String?): AgentModelOption? = id?.let { m -> models.firstOrNull { it.id == m } }
 
@@ -292,6 +316,7 @@ data class AgentLaunchCatalog(
                 loading = j["loading"]?.bool == true,
                 defaultPermissionMode = j["defaultPermissionMode"]?.string?.takeIf { it == "ask" || it == "bypass" },
                 switch = j["switch"]?.bool == true,
+                problem = if (models.isEmpty() && j["loading"]?.bool != true) AgentLaunchProblem.from(j["problem"]) else null,
             )
         }
 
@@ -422,6 +447,11 @@ object AgentLaunchPrefs {
 
     fun save(agent: AgentKind, pick: AgentLaunchPick) = store.set(key(agent), if (pick.isDefault) null else pick.encoded())
 
+    /** The login last picked for the agent (HerdrAccount), by its id. */
+    fun loadAccount(agent: AgentKind): String? = store.get("herdr.account." + agent.raw)
+
+    fun saveAccount(agent: AgentKind, id: String?) = store.set("herdr.account." + agent.raw, id)
+
     fun savePermissionMode(agentRaw: String, mode: String) {
         if (mode != "ask" && mode != "bypass") return
         val k = keyForRaw(agentRaw)
@@ -477,6 +507,7 @@ interface AgentModelPicking {
 class AgentLaunchChoice(
     val agent: AgentKind,
     private val fetchFull: (suspend () -> AgentLaunchCatalog?)? = null,
+    private val listAccounts: () -> List<HerdrAccount> = { emptyList() },
     private val fetch: suspend () -> AgentLaunchCatalog?,
 ) : AgentModelPicking {
     /** What the computer offers; null until it answers (or if it can't). */
@@ -487,6 +518,12 @@ class AgentLaunchChoice(
     /** Explicit per-chat permission override ("ask" or "bypass"); null defers to the host default. */
     var permissionMode by mutableStateOf<String?>(AgentLaunchPrefs.loadPermissionMode(agent))
         private set
+    private var pickedAccount by mutableStateOf(AgentLaunchPrefs.loadAccount(agent))
+    /** The logins the chat can start on besides the default one. */
+    val accounts: List<HerdrAccount> get() = listAccounts()
+    /** The one it starts on; null: the default (also when the computer no
+     *  longer has the one last picked). */
+    val account: HerdrAccount? get() = pickedAccount?.let { id -> accounts.firstOrNull { it.id == id } }
     /** The user picked something here: an answer that arrives late doesn't
      *  overwrite it with the remembered one. */
     private var touched = false
@@ -593,6 +630,11 @@ class AgentLaunchChoice(
         val perm = permissionMode ?: AgentLaunchPrefs.loadPermissionMode(agent)
         pick = pick.copy(effort = e?.takeUnless { it == c.currentEffort(pick.model) }, permissionMode = perm)
         AgentLaunchPrefs.save(agent, pick)
+    }
+
+    fun chooseAccount(account: HerdrAccount?) {
+        pickedAccount = account?.id
+        AgentLaunchPrefs.saveAccount(agent, account?.id)
     }
 
     fun choosePermissionMode(mode: String) {

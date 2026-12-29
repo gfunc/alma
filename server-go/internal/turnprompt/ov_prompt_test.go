@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,12 +39,12 @@ func TestTurnPromptOVSourceGuidanceAndBuiltinUnchanged(t *testing.T) {
 	}
 	emptyField := base
 	emptyField.MemorySource = ""
-	if got := Assemble(&emptyField); got != builtinOut {
+	if got := Assemble(&emptyField); !reflect.DeepEqual(got, builtinOut) {
 		t.Fatal("empty MemorySource must produce byte-identical builtin prompt")
 	}
 	builtinNamed := base
 	builtinNamed.MemorySource = "builtin"
-	if got := Assemble(&builtinNamed); got != builtinOut {
+	if got := Assemble(&builtinNamed); !reflect.DeepEqual(got, builtinOut) {
 		t.Fatal("MemorySource=builtin must produce byte-identical builtin prompt")
 	}
 

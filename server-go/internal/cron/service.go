@@ -49,6 +49,8 @@ type Service struct {
 	// it every run failed with "No model configured" (Discord: humorce).
 	// nil or "" keeps that failure.
 	PickModel func(ctx context.Context) string
+
+	postBackMu sync.Mutex // postback.go
 	// GoOps answers an op in Go before Node is asked (G10, internal/cronops);
 	// handled=false, or a nil GoOps (the kill switch), asks Node.
 	GoOps func(op string, body *jsonx.Object) (out *jsonx.Object, handled bool, err error)
@@ -315,7 +317,10 @@ func getDeliveryPlatform(payload any) (string, error) {
 	if p == "discord" || p == "weixin" || p == "feishu" || p == "lark" || p == "dingtalk" || p == "wecom" {
 		return p.(string), nil
 	}
-	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk or wecom")
+	if p, ok := p.(string); ok && strings.HasPrefix(p, "plugin:") { // a plugin's channel (#512)
+		return p, nil
+	}
+	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk, wecom or a plugin's channel (plugin:<plugin>:<channel>)")
 }
 
 func (s *Service) applyDefaultTimezone(scheduleType any, payload any) *jsonx.Object {

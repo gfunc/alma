@@ -38,7 +38,8 @@ type settingsWindow struct {
 	local                map[string]any // the edited copy of the settings
 	saved                map[string]any // what the backend has, as local started from
 	saving               bool
-	pendingSourceRefresh *memState // refresh after memory.source PUT is acknowledged
+	sent                 map[string]any // the copy a save in flight writes
+	pendingSourceRefresh *memState      // refresh after memory.source PUT is acknowledged
 	search               string
 	tab                  string
 
@@ -180,33 +181,33 @@ var settingsTabs = []settingsTab{
 	{"workspace", "workspace.title", "Projects", snFolderOpen},
 	{"git", "settings.git.title", "Git", snGitCommit},
 	{"chat", "settings.chat.title", "Chat", snMessageCircleMore},
-	{"imageGen", "settings.imageGen.title", "Image Generation", snImage},
-	{"rtkSavings", "settings.rtk.title", "Token Savings", snZap},
+	{"imageGen", "settings.imageGen.title", "Image generation", snImage},
+	{"rtkSavings", "settings.rtk.title", "Token savings", snZap},
 	{"prompts", "settings.prompts.title", "Prompts", snSparkles},
 	{"memory", "settings.memory.title", "Memory", snBrain},
-	{"activity", "", "Activity Recorder", snActivity},
-	{"computer-use", "", "Computer Use", snCpu},
+	{"activity", "settings.activityRecorder.title", "Activity recorder", snActivity},
+	{"computer-use", "settings.computerUse.title", "Computer use", snCpu},
 	{"appshots", "", "Appshots", snCamera},
-	{"mcp", "settings.mcp.title", "MCP Servers", snPlug},
+	{"mcp", "settings.mcp.title", "MCP servers", snPlug},
 	{"skills", "settings.skills.title", "Skills", snWandSparkles},
 	{"plugins", "settings.plugins.title", "Plugins", snPuzzle},
 	{"hooks", "settings.hooks.title", "Hooks", snWebhook},
-	{"cron", "settings.cron.title", "Scheduled Tasks", snClock}, // ux25_cron.go
+	{"cron", "settings.cron.title", "Scheduled tasks", snClock}, // ux25_cron.go
 	// Voice: speech input and Read Aloud on one page (X: @gpt666666).
 	{"whisper", "settings.whisper.title", "Voice", snMic},
-	{"people", "", "People", snUsers},
-	{"websearch", "settings.webSearch.title", "Web Search", snSearch},
-	{"chromeRelay", "settings.chromeRelay.title", "Browser Extension", snMonitorSmartphone},
-	{"mobileRelay", "settings.mobileRelay.title", "Remote Access", snSmartphone},
-	{"team", "", "Team", snUsers},
-	{"ui", "settings.ui.title", "User Interface", snPalette},
-	{"themeConfig", "settings.themeConfig.title", "Color Scheme", snBrush},
+	{"people", "settings.people.title", "People", snUsers},
+	{"websearch", "settings.webSearch.title", "Web search", snSearch},
+	{"chromeRelay", "settings.chromeRelay.title", "Browser extension", snMonitorSmartphone},
+	{"mobileRelay", "settings.mobileRelay.title", "Remote access", snSmartphone},
+	{"team", "team.settings.title", "Team", snUsers},
+	{"ui", "settings.ui.title", "User interface", snPalette},
+	{"themeConfig", "settings.themeConfig.title", "Color scheme", snBrush},
 	{"network", "settings.network.title", "Network", snGlobe},
 	{"keybindings", "settings.keybindings.title", "Keybindings", snKeyboard},
 	{"secrets", "settings.secrets.title", "Secrets", snKeyRound},
 	{"data", "settings.data.title", "Data", snHardDrive},
 	{"personal", "settings.personal.title", "Personal agent", d6UserRoundCheck}, // d6_settings.go
-	{"bots", "settings.bots.title", "Bots & Rooms", snBot},                      // settings_bots.go
+	{"bots", "settings.bots.title", "Bots & rooms", snBot},                      // settings_bots.go
 	{"permissions", "settings.permissions.title", "Permissions", snShield},
 	{"usage", "settings.usage.title", "Usage", snChartColumn},
 	{"about", "settings.about.title", "About", snInfo},
@@ -281,6 +282,12 @@ func settingsMatch(t settingsTab, query string) bool {
 // showSettings opens the Settings window on tab (or keeps its tab when
 // empty), or brings it forward when it is open.
 func (a *App) showSettings(tab, anchor string) {
+	if a.rc.dock { // the remote chat's window, one a computer
+		if k := a.rc.parent.rcKid(a.rc.host); k != nil {
+			k.showSettings(tab, anchor)
+		}
+		return
+	}
 	if a.rc.parent != nil { // the host's Settings (rc_settings.go)
 		t, ok := a.rcSettingsTab(tab)
 		if !ok {
@@ -456,6 +463,26 @@ func (s *settingsWindow) seed(path string, v any) {
 	setPath(s.saved, path, deepCopy(v))
 }
 
+// revert takes back the edit of a section's key: the local copy gets what the
+// backend has, or is being sent. A key it lacks goes, so that nothing is left
+// to save.
+func (s *settingsWindow) revert(section, key string) {
+	from := s.saved
+	if s.sent != nil {
+		from = s.sent
+	}
+	had, ok := from[section].(map[string]any)
+	if v, ok := had[key]; ok {
+		s.set(section+"."+key, deepCopy(v))
+		return
+	}
+	local, _ := s.local[section].(map[string]any)
+	delete(local, key)
+	if !ok && len(local) == 0 {
+		delete(s.local, section)
+	}
+}
+
 // setPath writes a dotted path of m, making the maps on the way.
 func setPath(m map[string]any, path string, v any) {
 	keys := strings.Split(path, ".")
@@ -473,7 +500,8 @@ func setPath(m map[string]any, path string, v any) {
 // settingsDefaults are the renderer's defaults for settings a fresh
 // profile has not stored yet.
 var settingsDefaults = map[string]any{
-	"general.language":     "en",
+	// System: follow the system language until one is picked.
+	"general.language":     "",
 	"general.translateTo":  "auto",
 	"general.appIcon":      "default",
 	"general.windowsShell": "auto",
@@ -531,6 +559,7 @@ func (a *App) saveSettings() {
 		}
 	}
 	s.saving = true
+	s.sent = sent
 	s.failed = nil
 	hasMemSource := false
 	if memMap, ok := patch["memory"].(map[string]any); ok && memMap != nil {
@@ -544,6 +573,7 @@ func (a *App) saveSettings() {
 		}
 		a.update(func() {
 			s.saving = false
+			s.sent = nil
 			if s.win != nil {
 				s.win.Invalidate() // an edit made meanwhile saves next
 			}
@@ -641,10 +671,10 @@ const (
 	swSearchH     = 26     // .sess-filter
 	swTitleSize   = 14.625 // text-lg
 	swTitleLH     = 22.75
-	swCardRadius  = 12   // .settings-shell .rounded-* override
+	swCardRadius  = 7    // a control's corners, and a box's inside a card: the pick's (mgPickRadius)
 	swSearchIcon  = 13   // the sidebar search field's magnifier
 	swClearIcon   = 12   // and its clear button
-	swControlH    = 27   // Magpie's .editor input
+	swControlH    = 26   // a field, a pick, a button: one height, so a row's controls line up
 	swSidebarRMac = 19.5 // calc(26px - 0.5rem)
 )
 
@@ -682,7 +712,7 @@ func (a *App) SettingsView(c *ui.Context) {
 	a.settingsSearchKeys(c) // settings_search.go: / and ⌘F
 
 	mac := runtime.GOOS == "darwin"
-	ui.Box(c).Fill().Background(p.Background).Children(func() {
+	cgKoreanRoot(ui.Box(c).Fill().Background(p.Background)).Children(func() {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 			a.settingsSidebar(c, p, mac)
 			a.settingsMain(c, p)
@@ -860,7 +890,7 @@ func (a *App) settingsMain(c *ui.Context, p *theme.Palette) {
 			s.pageTop = b.Y // a page that fills the window (Providers) stops at its bottom
 		}
 		sc.Children(func() {
-			page := ui.Column(c).Padding(sgPagePadY, sgPagePadX)
+			page := ui.Column(c).Padding(sgPageTop, sgPagePadX, sgPagePadY, sgPagePadX)
 			if s.viewTab != s.tab {
 				s.viewTab = s.tab
 				page.Jump(viewInKey{}, 0)
@@ -924,7 +954,7 @@ func (a *App) settingsTabError(c *ui.Context, p *theme.Palette, e string) {
 		Gap(sgStep10).AlignItems(ui.Start).Children(func() {
 		ui.Icon(c, a1iCircleAlert).Size(16.25, 16.25).Shrink(0).Margin(sgStep2, 0, 0, 0).TextColor(p.Destructive)
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-			ui.Text(c, i18n.T("settings.tabRenderError", "This settings page failed to load. The error has been reported.")).
+			ui.Text(c, i18n.T("settings.tabRenderError", "This page failed to load. Try again, or pick another page.")).
 				FontSize(textSm).LineHeight(lhSm).FontWeight(500).TextColor(p.Foreground).TextAlign(ui.Start)
 			ui.Text(c, e).Margin(sgStep4, 0, 0, 0).FontSize(textXs).LineHeight(lhXs).Font(theme.FontMono).MaxLines(1).
 				TextColor(p.MutedForeground).TextAlign(ui.Start)

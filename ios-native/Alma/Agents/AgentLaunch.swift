@@ -67,6 +67,38 @@ struct AgentLaunch: Equatable, Sendable {
     /// (OpenCode 2); OpenCode 1 and an older Alma can't.
     var canSwitch = false
 
+    /// Why there is no model to pick; nil where there are some, or an older
+    /// host doesn't say.
+    var problem: Problem?
+
+    /// The command the host asked for an empty list, and how it went
+    /// (missing, timeout, empty or failed).
+    struct Problem: Equatable, Sendable {
+        var code: String
+        var command: String
+        var detail = ""
+
+        init(code: String, command: String, detail: String = "") {
+            self.code = code
+            self.command = command
+            self.detail = detail
+        }
+
+        init?(_ j: JSONValue?) {
+            guard let code = j?["code"]?.string, !code.isEmpty, let command = j?["command"]?.string, !command.isEmpty else { return nil }
+            self.init(code: code, command: command, detail: j?["detail"]?.string ?? "")
+        }
+
+        var text: String {
+            switch code {
+            case "missing": String(localized: "“\(String(command.prefix { $0 != " " }))” isn't installed there")
+            case "timeout": String(localized: "“\(command)” took too long")
+            case "empty": String(localized: "“\(command)” listed no models")
+            default: String(localized: "“\(command)” failed") + (detail.isEmpty ? "" : ": \(detail)")
+            }
+        }
+    }
+
     /// The model (an id or alias as the config has it: "opus",
     /// "claude-opus-5-5") and the level (lowercase); either may be unknown.
     struct Current: Equatable, Sendable {
@@ -109,6 +141,7 @@ struct AgentLaunch: Equatable, Sendable {
         let perm = j?["defaultPermissionMode"]?.string.flatMap { $0 == "ask" || $0 == "bypass" ? $0 : nil }
         self.init(models: models, efforts: strings(j?["efforts"]), modelArgs: strings(launch?["model"]), effortArgs: strings(launch?["effort"]),
                   current: Current(j?["current"]), loading: j?["loading"]?.bool == true, defaultPermissionMode: perm, canSwitch: j?["switch"]?.bool == true)
+        if models.isEmpty, !loading { problem = Problem(j?["problem"]) }
     }
 
     /// Applies an explicit permission mode to raw CLI args (fallback when talking to an older host).
@@ -471,12 +504,21 @@ final class AgentLaunchPicker {
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var touched = false
     @ObservationIgnored private var permTouched = false
+    @ObservationIgnored private let listAccounts: @MainActor () -> [HerdrAccount]
+    /// The login last picked for this agent; `account` is it while the
+    /// computer still has it.
+    private var pickedAccount: String?
 
-    init(agent: AgentKind, defaults: UserDefaults = .standard, launch: AgentLaunch? = nil, load: (() async -> AgentLaunch?)? = nil, loadFull: (() async -> AgentLaunch?)? = nil) {
+    static func accountKey(_ agent: String) -> String { "herdr.account.\(agent)" }
+
+    init(agent: AgentKind, defaults: UserDefaults = .standard, launch: AgentLaunch? = nil, load: (() async -> AgentLaunch?)? = nil, loadFull: (() async -> AgentLaunch?)? = nil,
+         accounts: @escaping @MainActor () -> [HerdrAccount] = { [] }) {
         self.agent = agent
         self.defaults = defaults
         self.load = load
         self.loadFull = loadFull
+        listAccounts = accounts
+        pickedAccount = defaults.string(forKey: Self.accountKey(agent.rawValue))
         let savedPerm = AgentLaunchPick.savedPermissionMode(for: agent.rawValue, in: defaults)
         self.permissionMode = savedPerm
         self.pick.permissionMode = savedPerm
@@ -524,6 +566,10 @@ final class AgentLaunchPicker {
 
     var supportsPermissionMode: Bool { true }
     var effectivePermissionMode: String { permissionMode ?? launch?.defaultPermissionMode ?? "ask" }
+    /// The logins the new chat can start on besides the default one.
+    var accounts: [HerdrAccount] { listAccounts() }
+    /// The one it starts on; nil: the default.
+    var account: HerdrAccount? { pickedAccount.flatMap { id in accounts.first { $0.id == id } } }
     var shown: Bool { launch?.canPick == true || (supportsPermissionMode && launch?.defaultPermissionMode != nil) }
     var showsModel: Bool { launch?.canPickModel == true }
     /// The levels the picked model takes; empty hides the level picker.
@@ -602,6 +648,11 @@ final class AgentLaunchPicker {
         permissionMode = mode
         pick.permissionMode = mode
         AgentLaunchPick.savePermissionMode(mode, for: agent.rawValue, in: defaults)
+    }
+
+    func choose(account: HerdrAccount?) {
+        pickedAccount = account?.id
+        defaults.set(account?.id, forKey: Self.accountKey(agent.rawValue))
     }
 
     private func set(_ next: AgentLaunchPick) {
@@ -844,6 +895,14 @@ struct AgentPickerState: Equatable {
             return hit.id
         }
         return nil
+    }
+
+    /// The name a command takes for the model in use. A transcript names a
+    /// gateway's model without its prefix, and Codex's /model knows only the
+    /// listed one (Discord: 尉迟恭).
+    static func listedName(_ model: String?, in l: AgentLaunch?) -> String? {
+        guard let model, let l else { return model }
+        return matchInCatalog(model, in: l) ?? model
     }
 
     /// Unified running-chat picker state for pi, omp, codex, and grok

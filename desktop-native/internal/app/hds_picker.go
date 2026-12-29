@@ -70,6 +70,7 @@ type hdsLaunchPref struct {
 	Model          string   `json:"model,omitempty"`
 	Effort         string   `json:"effort,omitempty"`
 	PermissionMode string   `json:"permissionMode,omitempty"`
+	Account        string   `json:"account,omitempty"`
 	Recent         []string `json:"recent,omitempty"`
 }
 
@@ -413,9 +414,12 @@ func (a *App) hdsPickerModelList(c *ui.Context, p *theme.Palette, s *hdsPicker, 
 			return true
 		})
 	})
+	why := hdsLaunchProblem(v.opts)
 	if len(sel) == 0 {
-		ui.Text(c.Key("empty"), T("herdr.launch.noModels", "No models found")).Padding(16.25, 0).TextAlign(ui.Center).
-			FontSize(textSm).LineHeight(lhSm).TextColor(p.MutedForeground)
+		if why == "" {
+			ui.Text(c.Key("empty"), T("herdr.launch.noModels", "No models found")).Padding(16.25, 0).TextAlign(ui.Center).
+				FontSize(textSm).LineHeight(lhSm).TextColor(p.MutedForeground)
+		}
 	} else {
 		ui.Scroll(c.Key("list")).MaxHeight(340).Padding(4).Children(func() {
 			si := 0
@@ -467,6 +471,9 @@ func (a *App) hdsPickerModelList(c *ui.Context, p *theme.Palette, s *hdsPicker, 
 					Padding(6.5, 8).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground.Alpha(.8))
 			}
 		})
+	}
+	if why != "" {
+		ui.Text(c.Key("problem"), why).Padding(8, 12, 10, 12).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground)
 	}
 	if len(v.actions) == 0 {
 		return

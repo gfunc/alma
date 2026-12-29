@@ -23,7 +23,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/memscope"
-	"github.com/yetone/alma/server-go/internal/people"
+	peoplepkg "github.com/yetone/alma/server-go/internal/people"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -79,7 +79,7 @@ INSERT OR IGNORE INTO chat_threads (id, is_incognito) VALUES ('live-t1', 0);
 	reg := router.New("")
 	s.Register(reg)
 	pplDir := filepath.Join(home, ".config", "alma", "people")
-	(&people.Service{Dir: func() (string, error) { return pplDir, nil }, DB: func() *sql.DB { return db }}).Register(reg)
+	(&peoplepkg.Service{Dir: func() (string, error) { return pplDir, nil }, DB: func() *sql.DB { return db }}).Register(reg)
 
 	tb := &turnprompt.Bridge{DB: func() *sql.DB { return db }}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

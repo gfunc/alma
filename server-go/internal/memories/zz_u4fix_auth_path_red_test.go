@@ -21,7 +21,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/openviking"
-	"github.com/yetone/alma/server-go/internal/people"
+	peoplepkg "github.com/yetone/alma/server-go/internal/people"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS bot_rooms (thread_id TEXT PRIMARY KEY);
 	reg := router.New("")
 	s.Register(reg)
 	pplDir := filepath.Join(home, ".config", "alma", "people")
-	(&people.Service{Dir: func() (string, error) { return pplDir, nil }, DB: func() *sql.DB { return db }}).Register(reg)
+	(&peoplepkg.Service{Dir: func() (string, error) { return pplDir, nil }, DB: func() *sql.DB { return db }}).Register(reg)
 	persona.SetDBFunc(func() *sql.DB { return db })
 	t.Cleanup(func() { persona.SetDBFunc(nil) })
 

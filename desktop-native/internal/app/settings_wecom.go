@@ -125,120 +125,105 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 		st.showToken = map[string]bool{}
 	}
 
-	sStack(c, sgCardGap, func() {
-		chCard(c.Key("wc-bot"), p, sgStackY, func() {
-			sLabel(c, p, q("botTitle", "WeCom AI Bot"))
-			on := s.on("wecom.enabled")
-			if chSwitchRow(c, p, q("enableBot", "Enable WeCom Bot"), q("enableBotDesc", "Connect Go's native WeCom bot over its long connection. Disabled by default and never dials while off."), on, nil) {
-				chUpdate(s, "wecom", "enabled", !on)
-			}
-
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("botId", "Bot ID")).Margin(0, 0, sgListItemPad, 0)
-				v := s.str("wecom.botId")
-				if chMonoInput(c.Key("wc-botid"), p, &v, "Bot ID from WeCom admin console").Changed() {
-					chUpdate(s, "wecom", "botId", v)
-				}
-			})
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("secret", "Bot Secret")).Margin(0, 0, sgListItemPad, 0)
-				ui.Row(c).Gap(sgIconX).AlignItems(ui.Start).Children(func() {
-					v := s.str("wecom.secret")
-					in := chMonoInput(c.Key("wc-secret"), p, &v, "")
-					if !st.showToken["wecom"] {
-						in.Password()
-					}
-					if in.Changed() {
-						chUpdate(s, "wecom", "secret", v)
-					}
-					if chEyeButton(c, p, st.showToken["wecom"]) {
-						st.showToken["wecom"] = !st.showToken["wecom"]
-					}
-				})
-			})
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("defaultModel", "Default Model")).Margin(0, 0, sgListItemPad, 0)
-				sDesc(c, p, q("defaultModelDesc", "Optional model override for WeCom turns. Empty uses settings chat default model."), 0)
-				v := s.str("wecom.defaultModel")
-				if chMonoInput(c.Key("wc-model"), p, &v, "provider:model (empty = chat default)").Changed() {
-					chUpdate(s, "wecom", "defaultModel", v)
-				}
-			})
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("ownerId", "Owner User ID")).Margin(0, 0, sgListItemPad, 0)
-				sDesc(c, p, q("ownerIdDesc", "Exact WeCom userid that gets owner rights. Product default is empty."), 0)
-				v := s.str("wecom.ownerId")
-				if chMonoInput(c.Key("wc-ownerid"), p, &v, "WeCom userid (e.g. your own userid)").Changed() {
-					chUpdate(s, "wecom", "ownerId", v)
-				}
-			})
-
-			wl := s.on("wecom.allowlistOnly")
-			if chSwitchRow(c, p, q("allowlistOnly", "Allowlist Only"), wecomAllowlistHelp(), wl, nil) {
-				chUpdate(s, "wecom", "allowlistOnly", !wl)
-			}
-			a.chIDList(c, p, st, "wecom", "allowedUserIds", nil, q("allowedUserIds", "Allowed User IDs"), "", q("allowedUserPh", "WeCom userid to allow"), nil)
-			a.chIDList(c, p, st, "wecom", "allowedChatIds", nil, q("allowedChatIds", "Allowed Chat IDs"), "", q("allowedChatPh", "WeCom group chatid to allow"), nil)
-
-			mo := s.on("wecom.mentionOnly")
-			if chSwitchRow(c, p, q("mentionOnly", "Mention Only (mentionOnly)"), wecomMentionHelp(), mo, nil) {
-				chUpdate(s, "wecom", "mentionOnly", !mo)
+	on := s.on("wecom.enabled")
+	sGroup(c.Key("wc-bot"), p, q("botTitle", "WeCom AI Bot"), func() {
+		if sSwitchRow(c.Key("wc-enabled"), p, q("enableBot", "Enable WeCom Bot"), q("enableBotDesc", "Connect Go's native WeCom bot over its long connection. Disabled by default and never dials while off."), on, false) {
+			chUpdate(s, "wecom", "enabled", !on)
+		}
+		sRow(c.Key("wc-botid"), p, q("botId", "Bot ID"), "", func() {
+			v := s.str("wecom.botId")
+			if chField(c.Key("id"), p, &v, "Bot ID from WeCom admin console").Label(q("botId", "Bot ID")).Changed() {
+				chUpdate(s, "wecom", "botId", v)
 			}
 		})
-
-		chCard(c.Key("wc-status"), p, sgStackY, func() {
-			sLabel(c, p, q("statusTitle", "Connection Status"))
-			stateStr := "unknown"
-			if wc.status != nil && wc.status.State != "" {
-				stateStr = wc.status.State
+		sRowOf(c.Key("wc-secret-row"), p, sRowSpec{title: q("secret", "Bot Secret"), control: func() {
+			v := s.str("wecom.secret")
+			shown := st.showToken["wecom"]
+			in := ux23Mask(chField(c.Key("tok"), p, &v, "Bot Secret"), shown).Label(q("secret", "Bot Secret"))
+			if in.Changed() {
+				chUpdate(s, "wecom", "secret", v)
 			}
-			ui.Row(c).Gap(sgIconX).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-				ui.Text(c, stateStr).FontSize(textSm).FontWeight(500).LineHeight(lhSm).TextColor(p.Foreground)
-				showReconnect := wc.status != nil && wc.status.State != "connected"
-				if showReconnect {
-					label := q("reconnect", "Reconnect")
-					if wc.reconnecting {
-						label = q("reconnecting", "Reconnecting...")
-					}
-					if chSmallButton(c.Key("wc-reconnect"), p, label, false, wc.reconnecting).Clicked() {
-						a.chWecomReconnect(wc)
-					}
-				}
-			})
-			if wc.status != nil && wc.status.LastError != "" {
-				ui.Text(c, wc.status.LastError).FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive)
+			icon := siProvEye
+			if shown {
+				icon = siProvEyeOff
 			}
-			if wc.actionErr != "" {
-				ui.Text(c, wc.actionErr).FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive)
+			if provIconBtn(c.Key("wc-reveal"), p, icon, 13, "Toggle token", "", true, false, swControlH, swControlH).Clicked() {
+				st.showToken["wecom"] = !shown
 			}
-			sDesc(c, p, q("reconnectHint", "A replaced bot stops auto-reconnecting so two instances do not kick each other. Use Reconnect to take over manually."), 0)
+		}})
+		sRow(c.Key("wc-model"), p, q("defaultModel", "Default Model"), q("defaultModelDesc", "Optional model override for WeCom turns. Empty uses settings chat default model."), func() {
+			v := s.str("wecom.defaultModel")
+			if chField(c.Key("model"), p, &v, "provider:model (empty = chat default)").Label(q("defaultModel", "Default Model")).Changed() {
+				chUpdate(s, "wecom", "defaultModel", v)
+			}
 		})
+		sRow(c.Key("wc-ownerid"), p, q("ownerId", "Owner User ID"), q("ownerIdDesc", "Exact WeCom userid that gets owner rights. Product default is empty."), func() {
+			v := s.str("wecom.ownerId")
+			if chField(c.Key("owner"), p, &v, "WeCom userid (e.g. your own userid)").Label(q("ownerId", "Owner User ID")).Changed() {
+				chUpdate(s, "wecom", "ownerId", v)
+			}
+		})
+		wl := s.on("wecom.allowlistOnly")
+		if sSwitchRow(c.Key("wc-allowlist"), p, q("allowlistOnly", "Allowlist Only"), wecomAllowlistHelp(), wl, false) {
+			chUpdate(s, "wecom", "allowlistOnly", !wl)
+		}
+		a.chIDList(c, p, st, "wecom", "allowedUserIds", q("allowedUserIds", "Allowed User IDs"), "", q("allowedUserPh", "WeCom userid to allow"), nil)
+		a.chIDList(c, p, st, "wecom", "allowedChatIds", q("allowedChatIds", "Allowed Chat IDs"), "", q("allowedChatPh", "WeCom group chatid to allow"), nil)
+		mo := s.on("wecom.mentionOnly")
+		if sSwitchRow(c.Key("wc-mention"), p, q("mentionOnly", "Mention Only (mentionOnly)"), wecomMentionHelp(), mo, false) {
+			chUpdate(s, "wecom", "mentionOnly", !mo)
+		}
+	})
 
-		chCard(c.Key("wc-testsend"), p, sgStackY, func() {
-			sLabel(c, p, q("testCardTitle", "Send a Test Message"))
-			sDesc(c, p, q("testCardDesc", "Sends a proactive text to a raw WeCom userid or group chatid through the connected bot."), 0)
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("testChatLabel", "Target Chat ID")).Margin(0, 0, sgListItemPad, 0)
-				v := wc.testChat
-				_ = chMonoInput(c.Key("wc-test-chat"), p, &v, "WeCom userid or chatid")
-				wc.testChat = v
-			})
-			ui.Column(c).Children(func() {
-				sLabel(c, p, q("testTextLabel", "Message Text")).Margin(0, 0, sgListItemPad, 0)
-				v := wc.testText
-				_ = chMonoInput(c.Key("wc-test-text"), p, &v, "Message text")
-				wc.testText = v
-			})
-			if chSmallButton(c.Key("wc-test-send"), p, q("testSendBtn", "Test Send"), false, wc.sending).Clicked() {
+	sGroup(c.Key("wc-status"), p, q("statusTitle", "Connection Status"), func() {
+		stateStr := "unknown"
+		if wc.status != nil && wc.status.State != "" {
+			stateStr = wc.status.State
+		}
+		sRow(c.Key("wc-state"), p, stateStr, "", func() {
+			showReconnect := wc.status != nil && wc.status.State != "connected"
+			if showReconnect {
+				label := q("reconnect", "Reconnect")
+				if wc.reconnecting {
+					label = q("reconnecting", "Reconnecting...")
+				}
+				if sButton(c.Key("wc-reconnect"), p, btnOutlineSm, label, wc.reconnecting).Clicked() {
+					a.chWecomReconnect(wc)
+				}
+			}
+		})
+		if wc.status != nil && wc.status.LastError != "" {
+			sHint(c, p, wc.status.LastError, 0)
+		}
+		if wc.actionErr != "" {
+			sHint(c, p, wc.actionErr, 0)
+		}
+		sHint(c, p, q("reconnectHint", "A replaced bot stops auto-reconnecting so two instances do not kick each other. Use Reconnect to take over manually."), 0)
+	})
+
+	sGroup(c.Key("wc-testsend"), p, q("testCardTitle", "Send a Test Message"), func() {
+		sHint(c, p, q("testCardDesc", "Sends a proactive text to a raw WeCom userid or group chatid through the connected bot."), 0)
+		sRow(c.Key("wc-test-chat-row"), p, q("testChatLabel", "Target Chat ID"), "", func() {
+			v := wc.testChat
+			chField(c.Key("tc"), p, &v, "WeCom userid or chatid").Label(q("testChatLabel", "Target Chat ID"))
+			wc.testChat = v
+		})
+		sRow(c.Key("wc-test-text-row"), p, q("testTextLabel", "Message Text"), "", func() {
+			v := wc.testText
+			chField(c.Key("tt"), p, &v, "Message text").Label(q("testTextLabel", "Message Text"))
+			wc.testText = v
+		})
+		sRow(c.Key("wc-test-btn-row"), p, q("testSendBtn", "Test Send"), "", func() {
+			if sButton(c.Key("wc-test-send"), p, btnOutlineSm, q("testSendBtn", "Test Send"), wc.sending).Clicked() {
 				a.chWecomTestSend(wc)
 			}
-			if wc.testMsg != "" {
-				col := p.Destructive
-				if wc.testOK {
-					col = chGreen
-				}
-				ui.Text(c, wc.testMsg).FontSize(textXs).LineHeight(lhXs).TextColor(col)
-			}
 		})
+		if wc.testMsg != "" {
+			col := p.Destructive
+			if wc.testOK {
+				col = p.Primary
+			}
+			ui.Text(c, wc.testMsg).FontSize(textXs).LineHeight(lhXs).TextColor(col)
+		}
 	})
 }
