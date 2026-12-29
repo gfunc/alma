@@ -246,6 +246,11 @@ func (l *link) dialLoop() {
 	}
 }
 
+func botWSDial(ctx context.Context, rawURL string) (*websocket.Conn, error) {
+	ws, _, err := websocket.Dial(ctx, rawURL, nil)
+	return ws, err
+}
+
 func (l *link) dial(gen uint64) (*session, error) {
 	dctx, cancel := context.WithTimeout(l.ctx, l.s.dialTimeout)
 	ws, _, err := websocket.Dial(dctx, l.s.botURL(), nil)

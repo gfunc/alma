@@ -1,9 +1,15 @@
 package wecom
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -415,4 +421,103 @@ func TestEnabledWithoutCredentialsIsAnErrorAndDialsNothing(t *testing.T) {
 	if d, _, _ := r.g.Stats(); d != 0 {
 		t.Fatalf("dials = %d without credentials, want 0", d)
 	}
+}
+
+func TestBotWSDialSendsExactWebSocketKeyCasing(t *testing.T) {
+	rawURL := newCaseSensitiveWSServer(t)
+
+	t.Run("negative control plain dial gets 404", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, resp, err := websocket.Dial(ctx, rawURL, nil)
+		if conn != nil {
+			conn.CloseNow()
+		}
+		if err == nil {
+			t.Fatal("plain websocket.Dial succeeded against case-sensitive server")
+		}
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		if status != http.StatusNotFound {
+			t.Fatalf("plain websocket.Dial status = %d, err = %v; want 404", status, err)
+		}
+	})
+
+	t.Run("botWSDial succeeds", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := botWSDial(ctx, rawURL)
+		if err != nil {
+			t.Fatalf("botWSDial failed: %v", err)
+		}
+		if conn == nil {
+			t.Fatal("botWSDial returned nil conn without error")
+		}
+		if err := conn.Close(websocket.StatusNormalClosure, ""); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+}
+
+func newCaseSensitiveWSServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveCaseSensitiveHandshake(conn)
+		}
+	}()
+
+	return "ws://" + ln.Addr().String()
+}
+
+func serveCaseSensitiveHandshake(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var block []byte
+	chunk := make([]byte, 1024)
+	for !bytes.Contains(block, []byte("\r\n\r\n")) {
+		n, err := conn.Read(chunk)
+		if n > 0 {
+			block = append(block, chunk[:n]...)
+			if len(block) > 64<<10 {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+
+	if !bytes.Contains(block, []byte("Sec-WebSocket-Key:")) || bytes.Contains(block, []byte("Sec-Websocket-Key:")) {
+		_, _ = io.WriteString(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+
+	var key string
+	for _, line := range strings.Split(string(block), "\r\n") {
+		if strings.HasPrefix(line, "Sec-WebSocket-Key:") {
+			key = strings.TrimSpace(strings.TrimPrefix(line, "Sec-WebSocket-Key:"))
+			break
+		}
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n")
+
+	buf := make([]byte, 256)
+	_, _ = conn.Read(buf)
+	_, _ = conn.Write([]byte{0x88, 0x02, 0x03, 0xe8})
 }
