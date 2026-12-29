@@ -1318,7 +1318,11 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
         if (options?.userId) {
             memoryRows = this.db.select().from(memories).where(eq(memories.userId, options.userId)).all();
         } else if (options?.userId === '') {
-            memoryRows = this.db.select().from(memories).where(sql`COALESCE(${memories.userId}, '') = ''`).all();
+            memoryRows = this.db
+                .select()
+                .from(memories)
+                .where(sql`COALESCE(${memories.userId}, '') = ''`)
+                .all();
         } else {
             memoryRows = this.db.select().from(memories).all();
         }
