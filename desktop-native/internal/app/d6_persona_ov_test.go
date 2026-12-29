@@ -175,7 +175,7 @@ func d6OVClickLast(t *testing.T, tt *ui.Tester, label string) {
 func TestD6PersonaOVModalEditorUserAndMemory(t *testing.T) {
 	fake := &d6OVFakeAPI{}
 	a, frames, opened := newD6OVTestApp(t, "openviking", fake)
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 10)
 	if !tt.HasText("About you") {
 		t.Fatalf("personal card not rendered: %v", tt.Texts())
@@ -245,7 +245,7 @@ func TestD6PersonaOVModalEditorUserAndMemory(t *testing.T) {
 func TestD6PersonaBuiltinStillUsesExternalOpen(t *testing.T) {
 	fake := &d6OVFakeAPI{}
 	a, frames, opened := newD6OVTestApp(t, "builtin", fake)
-	tt := ui.NewTester(a.SettingsView, 900, 680)
+	tt := ui.NewTester(a.SettingsView, 900, 1800)
 	frames(tt, 10)
 	tt.ClickAt(d6RowButton(t, tt, "About you", "Open"))
 	frames(tt, 2)
