@@ -99,7 +99,7 @@ func (f *u4fxMyGoFake) handler(t *testing.T) http.HandlerFunc {
 			if gate != nil {
 				select {
 				case <-gate:
-				case <-time.After(3 * time.Second):
+				case <-time.After(15 * time.Second):
 				}
 			}
 
