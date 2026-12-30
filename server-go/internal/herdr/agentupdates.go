@@ -40,6 +40,7 @@ func npm(pkg string) string { return fmt.Sprintf(npmLatest, pkg) }
 var agentUpdates = []agentUpdate{
 	{Kind: "claude", Args: []string{"update"}, Latest: npm("@anthropic-ai/claude-code")},
 	{Kind: "codex", Args: []string{"update"}, Latest: npm("@openai/codex")},
+	{Kind: "kimi", Args: []string{"update", "--yes"}, Latest: npm("@moonshot-ai/kimi-code")},
 	{Kind: "pi", Args: []string{"update", "--self"}, Latest: npm("@earendil-works/pi-coding-agent")},
 	{Kind: "omp", Args: []string{"update"}, Latest: npm("@oh-my-pi/pi-coding-agent")},
 	{Kind: "amp", Args: []string{"update"}, Latest: npm("@ampcode/cli")},
@@ -65,7 +66,7 @@ func agentUpdateOf(kind string) *agentUpdate {
 // agentNames are the kinds' names as the apps show them (desktop-native
 // herdr.AgentKinds).
 var agentNames = map[string]string{
-	"claude": "Claude Code", "codex": "Codex", "pi": "pi", "omp": "omp", "amp": "Amp",
+	"claude": "Claude Code", "codex": "Codex", "kimi": "Kimi Code", "pi": "pi", "omp": "omp", "amp": "Amp",
 	"opencode": "OpenCode", "devin": "Devin", "hermes": "Hermes", "agy": "Antigravity", "grok": "Grok Build",
 }
 

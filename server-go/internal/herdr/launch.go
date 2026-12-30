@@ -65,11 +65,12 @@ type launchState struct {
 
 type launchReq struct {
 	id, workspace, cwd, agent, agentName, account, prompt string
-	worktree                                     bool
-	args                                         []string
-	permissionMode                               string
-	group                                        *ThreadGroup
+	worktree                                              bool
+	args                                                  []string
+	permissionMode                                        string
+	group                                                 *ThreadGroup
 }
+
 // launchCall is one call as POST /api/herdr/rpc makes it: its result, or
 // herdr's error (code, message), or the bridge's.
 func (s *Service) launchCall(method string, params *jsonx.Object) (any, *RPCError) {
@@ -147,7 +148,7 @@ func (s *Service) launchRoute(w http.ResponseWriter, r *http.Request, body []byt
 		return nil
 	}
 	if req.agent != "" && !slices.Contains(taskAgents, req.agent) {
-		rpcError(w, r, 400, "bad_request", "agent is claude, codex, pi, omp, amp, opencode, devin, hermes, agy or grok")
+		rpcError(w, r, 400, "bad_request", "agent is claude, codex, kimi, pi, omp, amp, opencode, devin, hermes, agy or grok")
 		return nil
 	}
 	if req.agentName == "" {
