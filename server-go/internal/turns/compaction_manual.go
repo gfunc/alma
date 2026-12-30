@@ -70,6 +70,11 @@ func (r *Runner) ServeCompactManual(w http.ResponseWriter, req *http.Request) {
 		refuse()
 		return
 	}
+	// Node persists this compaction itself, so persistCompaction never sees
+	// it: PreCompact runs here, before Go knows whether it can summarize.
+	if r.PreCompact != nil {
+		r.PreCompact(body.ThreadID)
+	}
 	tag := "[ManualCompact]"
 	if body.Purpose == "token-limit" {
 		tag = "[TokenLimit:Compact]"

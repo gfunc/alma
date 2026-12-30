@@ -2635,6 +2635,11 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.memories.Register(r)
+	if s.Threads != nil { // OpenViking archives a thread's session before Go compacts it
+		if tr, ok := s.Threads.Turns.(*turns.Runner); ok && tr != nil {
+			tr.PreCompact = s.memories.PreCompactOpenViking
+		}
+	}
 	if s.afterTurn != nil { // G5c-3: a Go turn's memory extraction
 		s.afterTurn.Memory = func(ctx context.Context, threadID string, at *nodebridge.TurnAfterTurn) (*jsonx.Object, error) {
 			return s.memories.AfterTurn(ctx, memories.TurnMemory{
