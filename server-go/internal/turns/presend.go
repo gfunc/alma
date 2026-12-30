@@ -577,7 +577,7 @@ func (t *turn) presendPersist(ctx context.Context, threadID string, res *UICompa
 	call.Set("compactedMessageCount", res.CompactedMessageCount)
 	call.Set("originalTokens", orig)
 	call.Set("compactedTokens", w.comp)
-	clues, err := t.r.persistCompaction(ctx, jsonx.Marshal(w.body))
+	clues, err := t.r.persistCompaction(ctx, threadID, jsonx.Marshal(w.body))
 	if t.nodeLess() {
 		// Node holds no side of the turn to take the call: the post-commit
 		// indexing and the broadcasts are Go's (the idle driver's turns).
@@ -613,10 +613,14 @@ func (t *turn) presendPersist(ctx context.Context, threadID string, res *UICompa
 	return nil
 }
 
-// persistCompaction is PersistCompaction, or Node's when unset.
-func (r *Runner) persistCompaction(ctx context.Context, body []byte) ([]string, error) {
+// persistCompaction is PersistCompaction of threadID's compaction, or Node's
+// when unset. PreCompact runs first, only when Go writes.
+func (r *Runner) persistCompaction(ctx context.Context, threadID string, body []byte) ([]string, error) {
 	if r.PersistCompaction == nil {
 		return nil, errPresendNode
+	}
+	if r.PreCompact != nil {
+		r.PreCompact(threadID)
 	}
 	return r.PersistCompaction(ctx, r.DB(), body)
 }

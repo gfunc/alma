@@ -464,6 +464,51 @@ func (c *Client) EnsureSessionPolicy(ctx context.Context, sessionID string, poli
 	return nil
 }
 
+// CommitResult is CommitSession's answer.
+type CommitResult struct {
+	SessionID string
+	// Archived is true when OpenViking moved the session's pending messages
+	// into an archive and queued their memory extraction (TaskID). False when
+	// there was nothing to archive (Reason "no_messages" or
+	// "all_within_keep_window"): nothing failed, the session is just current.
+	Archived bool
+	TaskID   string
+	Reason   string
+}
+
+// CommitSession archives the session's pending messages and queues their
+// memory extraction. The request waits for the archive (file writes under
+// OpenViking's session lock, up to 30s when another commit holds it); the
+// extraction LLM runs on after the answer and keeps going whatever the
+// caller's context does.
+func (c *Client) CommitSession(ctx context.Context, sessionID string) (CommitResult, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return CommitResult{}, errors.New("openviking: sessionID must not be empty")
+	}
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/commit"
+	env, status, err := c.call(ctx, http.MethodPost, path, nil, map[string]any{})
+	if err != nil {
+		return CommitResult{}, err
+	}
+	if status != http.StatusOK || env.Status != "ok" {
+		return CommitResult{}, c.apiFailure("commit session", status, env)
+	}
+	var raw struct {
+		SessionID string  `json:"session_id"`
+		Archived  bool    `json:"archived"`
+		TaskID    *string `json:"task_id"`
+		Reason    string  `json:"reason"`
+	}
+	if err := json.Unmarshal(env.Result, &raw); err != nil {
+		return CommitResult{}, errors.New("openviking: decode commit result failed")
+	}
+	res := CommitResult{SessionID: raw.SessionID, Archived: raw.Archived, Reason: raw.Reason}
+	if raw.TaskID != nil {
+		res.TaskID = *raw.TaskID
+	}
+	return res, nil
+}
+
 func (c *Client) AppendSessionMessages(ctx context.Context, sessionID string, messages []Message) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return errors.New("openviking: sessionID must not be empty")
