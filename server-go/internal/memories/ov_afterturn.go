@@ -791,7 +791,7 @@ func (s *Service) afterTurnOpenViking(ctx context.Context, db *sql.DB, in TurnMe
 
 	s.maybePruneOldTurnState(db, time.Now())
 
-	b, err := s.ovBackendFor(jctx, db)
+	b, sessionID, err := s.ovSessionFor(jctx, db, in.ThreadID)
 	if err != nil {
 		if !eligible {
 			log.Printf("[Memory] OpenViking AfterTurn backend unavailable on skipped turn (state markers omitted): %v", err)
@@ -801,12 +801,6 @@ func (s *Service) afterTurnOpenViking(ctx context.Context, db *sql.DB, in TurnMe
 		s.extractFailed(ovHealthChosen, ovHealthModel, "", err)
 		return nil, nil
 	}
-
-	botID := ""
-	if s.ThreadBot != nil && in.ThreadID != "" {
-		botID, _ = s.ThreadBot(jctx, in.ThreadID)
-	}
-	sessionID := b.paths.SessionID(botID, in.ThreadID)
 	nowMS := time.Now().UnixMilli()
 
 	unlock := s.lockOVSession(b.scopeKey + "\n" + sessionID)

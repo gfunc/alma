@@ -166,6 +166,7 @@ func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodGet, "/api/memories/:id", Group, false, s.getDispatch)
 	r.Handle(http.MethodGet, "/api/memories/sleep/runs", Group, false, s.sleepRuns)
 	r.Handle(http.MethodPost, "/api/memories/ov-afterturn", Group, true, s.ovAfterTurnHTTP)
+	r.Handle(http.MethodPost, "/api/memories/openviking/commit", Group, true, s.ovCommitHTTP)
 	s.registerOVArchive(r)
 	s.registerWrites(r)
 	s.registerRebuild(r)
