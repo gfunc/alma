@@ -122,8 +122,8 @@ func TestKimiLaunchAndTaskKindAccepted(t *testing.T) {
 		reg, _ := hubReg(f)
 		w, err := routetest.Do(t, reg, http.MethodPost, "/api/herdr/task", `{"agent":"kimi","pane":"p1","text":"go","thread_id":"t1"}`)
 		body := w.Body.String()
-		if err == nil && w.Code == http.StatusBadRequest && strings.Contains(body, "agent is ") {
-			t.Errorf("POST /api/herdr/task rejected kimi with bad_request: %s", body)
+		if err != nil || w.Code != http.StatusOK || strings.Contains(body, "agent is ") {
+			t.Errorf("POST /api/herdr/task rejected kimi at kind gate: code=%d err=%v body=%s", w.Code, err, body)
 		}
 		wBad, errBad := routetest.Do(t, reg, http.MethodPost, "/api/herdr/task", `{"agent":"kimi-not-a-kind","text":"go"}`)
 		if errBad != nil || wBad.Code != http.StatusBadRequest {

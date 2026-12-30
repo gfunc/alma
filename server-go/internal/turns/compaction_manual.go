@@ -70,8 +70,7 @@ func (r *Runner) ServeCompactManual(w http.ResponseWriter, req *http.Request) {
 		refuse()
 		return
 	}
-	// Node persists this compaction itself, so persistCompaction never sees
-	// it: PreCompact runs here, before Go knows whether it can summarize.
+	// Node persists manual compaction itself, so PreCompact runs before summary generation.
 	if r.PreCompact != nil {
 		r.PreCompact(body.ThreadID)
 	}

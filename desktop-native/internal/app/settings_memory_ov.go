@@ -42,7 +42,6 @@ type ovConfigField struct {
 	placeholder             string
 	kind                    ovFieldKind
 	lo, hi, scale           float64
-	unit                    string
 	unset                   bool
 }
 
@@ -62,7 +61,7 @@ func ovConfigFieldRow(c *ui.Context, p *theme.Palette, s *settingsWindow, st *me
 	desc := T("settings.memory."+f.descKey, f.descFallback)
 	switch f.kind {
 	case ovFieldNumber:
-		s.numRow(c, p, "", f.path, title, desc, f.unit, f.lo, f.hi, f.scale)
+		s.numRow(c, p, "", f.path, title, desc, "", f.lo, f.hi, f.scale)
 	case ovFieldSecret:
 		sRowOf(c.Key(f.path), p, sRowSpec{title: title, desc: desc, control: func() {
 			ux23Mask(s.netSInput(c, p, f.path, f.placeholder, false, f.unset).Width(sTextW), st.ovShowKey).Label(title)

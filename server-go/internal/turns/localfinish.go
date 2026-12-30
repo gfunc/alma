@@ -746,6 +746,9 @@ func (t *turn) persistLiveCompaction(ctx context.Context, raw json.RawMessage, b
 	truncated := isTruncationSummary(summary)
 	orig, _ := live.Val("originalTokens").(float64)
 	comp, _ := live.Val("compactedTokens").(float64)
+	if t.r.PreCompact != nil {
+		t.r.PreCompact(p.ThreadID)
+	}
 	t.r.PersistLiveCompaction(ctx, LiveCompactionWrite{
 		ThreadID: p.ThreadID, BubbleID: bubbleID, EarlierBubbleIDs: earlier, Live: live, HistoryUIIDs: history,
 		TurnStartedAtMs: p.TurnStartedAtMs, Truncated: truncated, OnlyIfLast: cutShort,

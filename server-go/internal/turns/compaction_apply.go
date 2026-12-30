@@ -551,6 +551,9 @@ func (c *midTurnCompaction) applyInGo(ctx context.Context, o ai.PrepareStepOptio
 		}
 	} else {
 		// Node's ledger and rows follow the broadcasts above, as in its own order.
+		if apply.Persist != nil && len(apply.Persist.CompactedMessageIDs) > 0 && c.preCompact != nil {
+			c.preCompact(c.threadID)
+		}
 		if err := a.threads.Fence(ctx); err != nil {
 			log.Printf("[turns] fence: %v", err)
 		}

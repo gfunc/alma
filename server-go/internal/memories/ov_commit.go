@@ -14,19 +14,12 @@ import (
 	"github.com/yetone/alma/server-go/internal/openviking"
 )
 
-// ovCommitTimeout outlives both of OpenViking's own bounds on a commit: its
-// session lock wait (30s) and the client's request timeout (30s).
-const ovCommitTimeout = 45 * time.Second
+// Budget covers outbox flush retries plus OpenViking's 30s commit lock; callers only wait ovPreCompactWait.
+const ovCommitTimeout = 150 * time.Second
 
-// ovPreCompactWait is how long a compaction waits for its OpenViking commit
-// before going on; the commit then finishes on its own.
 var ovPreCompactWait = 3 * time.Second
 
-// commitOpenViking flushes the thread's outbox to OpenViking, then commits
-// (archives) the session, both under the session lock after-turn appends
-// take, so nothing is appended between the flush and the commit. Nothing is
-// sent when OpenViking is not the memory source or the thread never reached
-// it: Archived is false then, as it is when OpenViking had nothing to archive.
+// Flush and commit run under the after-turn session lock.
 func (s *Service) commitOpenViking(ctx context.Context, threadID string) (openviking.CommitResult, error) {
 	db := s.ovRawDB()
 	if db == nil || !s.ovActive() {
@@ -49,22 +42,16 @@ func (s *Service) commitOpenViking(ctx context.Context, threadID string) (openvi
 	return b.client.CommitSession(ctx, sessionID)
 }
 
-// ovSessionHasReceipts reports whether Alma ever appended to the session. A
-// thread that never did (incognito, memory off) has nothing to commit, and
-// OpenViking does not know the session.
+// Threads never appended to OpenViking have no OV session to commit.
 func ovSessionHasReceipts(db *sql.DB, scopeKey, sessionID string) (bool, error) {
 	var exists int
 	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM openviking_v2_receipts WHERE scope_key = ? AND session_id = ?)`, scopeKey, sessionID).Scan(&exists)
 	return exists != 0, err
 }
 
-// PreCompactOpenViking is the turns runner's PreCompact hook: commit the
-// thread's OpenViking session before Alma persists a compaction, so
-// OpenViking archives the transcript Alma is about to fold into a summary.
-// It waits up to ovPreCompactWait; past that the compaction goes on and the
-// commit finishes on its own, on a context of its own so a stopped turn
-// cannot cancel it. Failures are logged, never returned: memory must not
-// fail or stall a compaction.
+// PreCompactOpenViking flushes and starts committing the thread's OV session, waiting at most ovPreCompactWait.
+// Past that budget the commit keeps running on a detached context (cancel mid-commit interrupts OV's file write phase)
+// and compaction proceeds.
 func (s *Service) PreCompactOpenViking(threadID string) {
 	if !s.ovActive() {
 		return

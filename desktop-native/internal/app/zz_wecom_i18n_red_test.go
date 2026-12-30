@@ -157,8 +157,8 @@ func TestWecomPageChineseI18nAndLayout(t *testing.T) {
 	if len(tt.FindAll("connected")) != 0 {
 		t.Errorf("raw state string connected shown as standalone text")
 	}
-	if n := len(tt.FindAll("Test Send")); n > 1 {
-		t.Errorf("Test Send text appears %d times, want at most 1", n)
+	if n := len(tt.FindAll("Test Send")); n != 0 {
+		t.Errorf("legacy Test Send text appears %d times, want 0", n)
 	}
 	for _, gone := range []string{"(mentionOnly)", "Connect Go's native", "Toggle token", "WeCom userid to allow"} {
 		if tt.HasText(gone) {
@@ -239,8 +239,8 @@ func TestWecomPageEnglishI18n(t *testing.T) {
 	if len(tt.FindAll("connected")) != 0 {
 		t.Errorf("raw lowercase connected shown instead of localized Connected")
 	}
-	if n := len(tt.FindAll("Test Send")); n > 1 {
-		t.Errorf("duplicate Test Send label+button text appears %d times", n)
+	if n := len(tt.FindAll("Test Send")); n != 0 {
+		t.Errorf("legacy Test Send text appears %d times, want 0", n)
 	}
 	for _, gone := range []string{"(mentionOnly)", "Connect Go's native", "Toggle token"} {
 		if tt.HasText(gone) {

@@ -2635,7 +2635,7 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.memories.Register(r)
-	if s.Threads != nil { // OpenViking archives a thread's session before Go compacts it
+	if s.Threads != nil {
 		if tr, ok := s.Threads.Turns.(*turns.Runner); ok && tr != nil {
 			tr.PreCompact = s.memories.PreCompactOpenViking
 		}

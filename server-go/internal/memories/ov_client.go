@@ -51,9 +51,6 @@ func (s *Service) ovActive() bool {
 	return ovMemorySource(s.ovRawDB())
 }
 
-// ovSessionFor is the backend and the OpenViking session a thread's messages
-// belong to: the one after-turn appends to and commit archives. A bot's
-// thread is its own session (ThreadBot's botID).
 func (s *Service) ovSessionFor(ctx context.Context, db *sql.DB, threadID string) (*ovBackend, string, error) {
 	b, err := s.ovBackendFor(ctx, db)
 	if err != nil {

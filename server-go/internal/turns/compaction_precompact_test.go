@@ -15,7 +15,6 @@ import (
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
 
-// recorder is the order a test's hooks ran in.
 type recorder struct {
 	mu    sync.Mutex
 	order []string
@@ -33,8 +32,6 @@ func (r *recorder) snapshot() []string {
 	return append([]string(nil), r.order...)
 }
 
-// compactRecorderRunner is TestG454ManualCompact's runner with PreCompact and
-// PersistCompaction recording into one order.
 func compactRecorderRunner(rec *recorder, preCompact func(string)) *Runner {
 	db := new(sql.DB)
 	return &Runner{
@@ -54,7 +51,6 @@ func compactRecorderRunner(rec *recorder, preCompact func(string)) *Runner {
 	}
 }
 
-// compactionWriteThread is the thread a PersistCompaction body names.
 func compactionWriteThread(body []byte) string {
 	v, err := jsonx.Parse(body)
 	if err != nil {
@@ -68,8 +64,6 @@ func compactionWriteThread(body []byte) string {
 	return t
 }
 
-// PreCompact runs once per compaction, before its marks are written and with
-// the thread it compacts; a runner without one compacts as before.
 func TestManualCompactRunsPreCompactBeforePersist(t *testing.T) {
 	t.Setenv("ALMA_NODE_COMPACT_MANUAL", "")
 	t.Setenv("ALMA_NODE_COMPACT", "")
@@ -110,9 +104,6 @@ func TestManualCompactWithoutPreCompactIsUnchanged(t *testing.T) {
 	}
 }
 
-// The Node-driven manual compaction (Node asks Go for the summary, then
-// persists itself) never reaches persistCompaction, so it tells PreCompact
-// as soon as it takes the call, before it knows whether Go can summarize.
 func TestServeCompactManualRunsPreCompactBeforePlanning(t *testing.T) {
 	t.Setenv("ALMA_NODE_COMPACT_MANUAL", "")
 	t.Setenv("ALMA_NODE_COMPACT", "")
@@ -158,7 +149,7 @@ func TestBridgePersistedMidTurnCompactionRunsPreCompact(t *testing.T) {
 			threadID:              "t-bridge",
 			turnHistoryModelCount: 10,
 			keepRecent:            2,
-			uiMessages:            json.RawMessage(`[{"id":"m1"},{"id":"m2"},{"id":"m3"}]`),
+			uiMessages:            json.RawMessage(`[{"id":"u1","role":"user"},{"id":"a1","role":"assistant"},{"id":"u2","role":"user"},{"id":"a2","role":"assistant"},{"id":"u3","role":"user"},{"id":"a3","role":"assistant"}]`),
 		},
 		preCompact: func(threadID string) { rec.add("pre-compact " + threadID) },
 	}

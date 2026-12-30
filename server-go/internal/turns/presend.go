@@ -613,8 +613,7 @@ func (t *turn) presendPersist(ctx context.Context, threadID string, res *UICompa
 	return nil
 }
 
-// persistCompaction is PersistCompaction of threadID's compaction, or Node's
-// when unset. PreCompact runs first, only when Go writes.
+// persistCompaction writes via PersistCompaction when set, running PreCompact first.
 func (r *Runner) persistCompaction(ctx context.Context, threadID string, body []byte) ([]string, error) {
 	if r.PersistCompaction == nil {
 		return nil, errPresendNode

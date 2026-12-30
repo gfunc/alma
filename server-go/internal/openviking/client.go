@@ -464,23 +464,16 @@ func (c *Client) EnsureSessionPolicy(ctx context.Context, sessionID string, poli
 	return nil
 }
 
-// CommitResult is CommitSession's answer.
 type CommitResult struct {
 	SessionID string
-	// Archived is true when OpenViking moved the session's pending messages
-	// into an archive and queued their memory extraction (TaskID). False when
-	// there was nothing to archive (Reason "no_messages" or
-	// "all_within_keep_window"): nothing failed, the session is just current.
+	// Archived is false (with Reason) when OpenViking had nothing new to archive, which is not an error.
 	Archived bool
 	TaskID   string
 	Reason   string
 }
 
-// CommitSession archives the session's pending messages and queues their
-// memory extraction. The request waits for the archive (file writes under
-// OpenViking's session lock, up to 30s when another commit holds it); the
-// extraction LLM runs on after the answer and keeps going whatever the
-// caller's context does.
+// CommitSession waits for OpenViking's archive write; extraction runs in OpenViking
+// after the response and is unaffected by later caller cancellation.
 func (c *Client) CommitSession(ctx context.Context, sessionID string) (CommitResult, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return CommitResult{}, errors.New("openviking: sessionID must not be empty")

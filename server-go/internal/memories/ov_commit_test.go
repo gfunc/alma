@@ -104,9 +104,7 @@ func (f *fakeOV) paths() []string {
 	return out
 }
 
-// commitFixture is a Service on the fake with OpenViking as the memory
-// source. The backend (which asks the fake /health once) is resolved lazily,
-// so a test that proves OpenViking is never contacted stays at zero requests.
+// Backend resolves lazily so tests asserting zero OV requests see none.
 type commitFixture struct {
 	t    *testing.T
 	ov   *fakeOV
@@ -245,7 +243,7 @@ func TestOVCommitHTTPNeverCommitsPastUnsentOutbox(t *testing.T) {
 }
 
 func TestOVCommitHTTPReportsSkippedWithoutError(t *testing.T) {
-	ov := newFakeOV(t) // commitArchived false: OpenViking answers "skipped"/"no_messages"
+	ov := newFakeOV(t)
 	f := newCommitFixture(t, ov, ovServiceOpts{})
 	const sent = "th-commit-sent"
 	const fresh = "th-commit-fresh"
@@ -384,7 +382,7 @@ func TestOVCommitConcurrentWithAfterTurnAppendsEverythingOnce(t *testing.T) {
 	f := newCommitFixture(t, ov, ovServiceOpts{})
 	const threadID = "th-commit-mixed"
 	ovInsertThreadRow(t, f.db, threadID, false, "")
-	f.seedReceipt(threadID) // the session is known to OpenViking, so every commit goes through
+	f.seedReceipt(threadID)
 	const turns = 6
 	var lastIDs []string
 	for i := 1; i <= turns; i++ {
@@ -453,8 +451,7 @@ func TestPreCompactOpenVikingReturnsWithinBudgetAndLetsTheCommitFinish(t *testin
 	if n := len(ov.requests()); n == 0 {
 		t.Fatal("the commit request never left before the hook returned")
 	}
-	// OpenViking finishes the held commit after the hook has returned, and
-	// the wait running out did not cancel it.
+
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && !ov.commitDone.Load() {
 		time.Sleep(20 * time.Millisecond)
@@ -478,7 +475,6 @@ func TestPreCompactOpenVikingWithFastCommitWaitsForIt(t *testing.T) {
 	f.seedPending(threadID, 2)
 
 	f.s.PreCompactOpenViking(threadID)
-	// Returned with the commit done: /commit was answered before the hook gave the compaction back.
 	if !ov.commitDone.Load() {
 		t.Fatalf("fast commit not finished when the hook returned; requests=%v", ov.paths())
 	}
