@@ -605,7 +605,7 @@ func (t *turn) persistMidTurnCompaction(ctx context.Context, persist *nodebridge
 		ToolOutputsClearedThrough: persist.ToolOutputsClearedThrough,
 	}
 	w := newCompactionWriteWithLive(threadID, res, persist.OriginalTokenCount, persist.CompactedTokenCount, rows, liveBubbleID)
-	clues, err := t.r.persistCompaction(pctx, jsonx.Marshal(w.body))
+	clues, err := t.r.persistCompaction(pctx, threadID, jsonx.Marshal(w.body))
 	if err != nil {
 		log.Printf("[AutoCompact:prepareStep] Failed to persist compaction: %v", err)
 		return

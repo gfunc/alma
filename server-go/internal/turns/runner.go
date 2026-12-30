@@ -218,6 +218,12 @@ type Runner struct {
 	// for a Node-less turn: the indexing and the rows' broadcasts
 	// (threadshttp.Service.PresendPersisted).
 	PresendPersisted func(ctx context.Context, threadID, indicatorID string, compacted, clues []string)
+	// PreCompact, when set, runs before a compaction of threadID writes its
+	// marks (persistCompaction: the mid-turn, pre-send and manual paths), so
+	// memory can archive what the summary is about to replace. nil: none. It
+	// must return promptly; a failure in it is its own to log, never the
+	// compaction's.
+	PreCompact func(threadID string)
 	// ClaudeSub, when it returns non-nil, is the Go owner of the Claude
 	// subscription tokens: claude-subscription turns run in Go.
 	ClaudeSub func() ClaudeSubAuth

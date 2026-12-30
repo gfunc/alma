@@ -112,7 +112,7 @@ func (m *ManualCompact) Run(ctx context.Context) (int, *jsonx.Object) {
 	}
 	if res.Success && res.CompactedMessageCount > 0 {
 		w := newCompactionWrite(threadID, res, orig, comp, in.Rows)
-		clues, err := m.r.persistCompaction(ctx, jsonx.Marshal(w.body))
+		clues, err := m.r.persistCompaction(ctx, threadID, jsonx.Marshal(w.body))
 		if err != nil {
 			log.Printf("[ManualCompact] thread %s: persist: %v", threadID, err)
 			compacted(0, 0, 0, false)
