@@ -165,7 +165,17 @@ func ownersInSameNamespace(inodes map[string]bool, selfIno uint64) (owners int, 
 }
 
 func terminalPeerAllowed(r *http.Request) bool {
-	if r == nil || r.RemoteAddr == "" {
+	if r == nil {
+		return false
+	}
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(*net.UnixAddr); ok && la != nil {
+		creds, ok := r.Context().Value(unixPeerKey{}).(unixPeerCreds)
+		if !ok {
+			return false
+		}
+		return unixPeerInSameNamespace(creds.pid)
+	}
+	if r.RemoteAddr == "" {
 		return false
 	}
 	remoteHost, remotePortStr, err := net.SplitHostPort(r.RemoteAddr)
