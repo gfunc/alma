@@ -36,6 +36,12 @@ describe('installed herdr agents', () => {
         expect(found.has('omp')).toBe(false);
     });
 
+    it('detects and parses Kimi Code from PATH and the shell probe', () => {
+        const d = binDir(['kimi']);
+        expect(agentsOnPath(d).has('kimi')).toBe(true);
+        expect([...parseShellProbe('@@alma-agent:kimi\n')]).toEqual(['kimi']);
+    });
+
     it('finds OpenCode, also as the opencode.cmd npm leaves on Windows (Discord: treeMan)', () => {
         expect(agentsOnPath(binDir(['opencode'])).has('opencode')).toBe(true);
         expect(agentsOnPath(binDir(['opencode.cmd']), 'win32').has('opencode')).toBe(true);

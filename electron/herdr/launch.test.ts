@@ -148,6 +148,10 @@ describe('herdr launch', () => {
         expect(launchRequest({ id: 'x', workspace_id: 'w1', agent: 'gemini' })).toMatch(/^agent is claude/);
     });
 
+    it('accepts kimi as a launch agent', () => {
+        expect(launchRequest({ id: 'x', workspace_id: 'w1', agent: 'kimi' })).toMatchObject({ agent: 'kimi' });
+    });
+
     it('pastes for an agent that never says ready, and keeps a failed start with the phone', async () => {
         const f = fake(
             method => {

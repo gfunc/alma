@@ -58,6 +58,8 @@ func herdrAgentForAcpCommand(command string, args []string) string {
 			return "pi"
 		case "agy":
 			return "agy"
+		case "kimi", "kimi-cli":
+			return "kimi"
 		}
 	}
 	return ""
