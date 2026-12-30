@@ -49,7 +49,6 @@ func unixPeerInSameNamespace(pid int) bool {
 	if err1 == nil && err2 == nil {
 		return ino == selfIno
 	}
-	// Non-dumpable peers (sshd) deny ns/pid under yama; kernel NSpid still lists any nested PID namespaces.
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
 		return false
