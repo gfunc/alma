@@ -24,44 +24,65 @@ func (a *App) applyMemSource(st *memState, v string) {
 }
 
 func ovExportExclusionNotice() string {
-	return ovBilingual(
-		"OpenViking is the single authority for semantic memories and memory files. Alma data exports do not include OpenViking-resident memories; back up OpenViking itself or use the OpenViking export API.",
-		"OpenViking 是语义记忆和记忆文件的唯一权威来源。Alma 数据导出 ZIP 不包含 OpenViking 中的记忆；请直接备份 OpenViking 或使用 OpenViking 导出接口。")
+	return i18n.T("settings.memory.ovExportNotice", "OpenViking is the single authority for semantic memories and memory files. Alma data exports do not include OpenViking-resident memories; back up OpenViking itself or use the OpenViking export API.")
+}
+
+type ovFieldKind uint8
+
+const (
+	ovFieldText ovFieldKind = iota
+	ovFieldSecret
+	ovFieldNumber
+)
+
+type ovConfigField struct {
+	path                    string
+	labelKey, labelFallback string
+	descKey, descFallback   string
+	placeholder             string
+	kind                    ovFieldKind
+	lo, hi, scale           float64
+	unit                    string
+	unset                   bool
+}
+
+var ovConfigFieldTable = []ovConfigField{
+	{path: "memory.openviking.baseUrl", labelKey: "ovBaseUrl", labelFallback: "OpenViking URL", descKey: "ovBaseUrlDesc", descFallback: "OpenViking server URL for memory recall and capture.", placeholder: "http://127.0.0.1:1933", kind: ovFieldText},
+	{path: "memory.openviking.apiKey", labelKey: "ovAPIKey", labelFallback: "API Key", descKey: "ovAPIKeyDesc", descFallback: "OpenViking API key. Clear the field to remove the saved key.", placeholder: "API Key", kind: ovFieldSecret, unset: true},
+	{path: "memory.openviking.account", labelKey: "ovAccount", labelFallback: "Account (optional)", descKey: "ovAccountDesc", descFallback: "OpenViking account namespace. Empty uses the server default account.", placeholder: "Account", kind: ovFieldText, unset: true},
+	{path: "memory.openviking.user", labelKey: "ovUser", labelFallback: "User (optional)", descKey: "ovUserDesc", descFallback: "OpenViking user ID that owns memories. Empty uses the server default user.", placeholder: "User", kind: ovFieldText, unset: true},
+	{path: "memory.openviking.personaTimeoutMs", labelKey: "ovPersonaTimeout", labelFallback: "Persona timeout (ms)", descKey: "ovPersonaTimeoutDesc", descFallback: "Max wait for persona profile context from OpenViking.", kind: ovFieldNumber, lo: 100, hi: 30000, scale: 1},
+	{path: "memory.openviking.recallTimeoutMs", labelKey: "ovRecallTimeout", labelFallback: "Recall timeout (ms)", descKey: "ovRecallTimeoutDesc", descFallback: "Max wait for each OpenViking memory recall.", kind: ovFieldNumber, lo: 100, hi: 60000, scale: 1},
+	{path: "memory.openviking.recallTokenBudget", labelKey: "ovRecallBudget", labelFallback: "Recall token budget", descKey: "ovRecallBudgetDesc", descFallback: "Max tokens of recalled OpenViking memories added to context per turn.", kind: ovFieldNumber, lo: 64, hi: 32000, scale: 1},
+}
+
+func ovConfigFieldRow(c *ui.Context, p *theme.Palette, s *settingsWindow, st *memState, f ovConfigField) {
+	T := i18n.T
+	title := T("settings.memory."+f.labelKey, f.labelFallback)
+	desc := T("settings.memory."+f.descKey, f.descFallback)
+	switch f.kind {
+	case ovFieldNumber:
+		s.numRow(c, p, "", f.path, title, desc, f.unit, f.lo, f.hi, f.scale)
+	case ovFieldSecret:
+		sRowOf(c.Key(f.path), p, sRowSpec{title: title, desc: desc, control: func() {
+			ux23Mask(s.netSInput(c, p, f.path, f.placeholder, false, f.unset).Width(sTextW), st.ovShowKey).Label(title)
+			ux23Reveal(c.Key("reveal"), p, &st.ovShowKey, swControlH)
+		}})
+	default:
+		s.textRow(c, p, "", f.path, title, desc, f.placeholder, false, f.unset)
+	}
 }
 
 func memOVConfigFields(c *ui.Context, p *theme.Palette, s *settingsWindow, st *memState) {
-	ui.Column(c.Key("ov-config")).Gap(sgStackY).Margin(sgCardGap, 0, 0, 0).Children(func() {
-		ui.Column(c.Key("f-base")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, "OpenViking URL")
-			s.netSInput(c, p, "memory.openviking.baseUrl", "OpenViking URL", false, false)
-		})
-		ui.Column(c.Key("f-key")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, "API Key")
-			s.netSInput(c, p, "memory.openviking.apiKey", "API Key", true, true)
-		})
-		ui.Column(c.Key("f-acc")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, ovBilingual("Account (optional)", "Account（可选）"))
-			s.netSInput(c, p, "memory.openviking.account", "Account", false, true)
-		})
-		ui.Column(c.Key("f-user")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, ovBilingual("User (optional)", "User（可选）"))
-			s.netSInput(c, p, "memory.openviking.user", "User", false, true)
-		})
-		ui.Column(c.Key("f-pt")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, ovBilingual("Persona timeout (ms)", "档案读取超时 (ms)"))
-			s.netSNumber(c.Key("n-pt"), p, "memory.openviking.personaTimeoutMs", "Persona timeout (ms)", "", 100, 30000, 1)
-		})
-		ui.Column(c.Key("f-rt")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, ovBilingual("Recall timeout (ms)", "召回超时 (ms)"))
-			s.netSNumber(c.Key("n-rt"), p, "memory.openviking.recallTimeoutMs", "Recall timeout (ms)", "", 100, 60000, 1)
-		})
-		ui.Column(c.Key("f-rb")).Gap(sgTextY).Children(func() {
-			sLabel(c, p, ovBilingual("Recall token budget", "召回 Token 预算"))
-			s.netSNumber(c.Key("n-rb"), p, "memory.openviking.recallTokenBudget", "Recall token budget", "", 64, 32000, 1)
-		})
-		if st.stats != nil && st.stats.Extraction != nil && st.stats.Extraction.Error != "" {
+	for _, f := range ovConfigFieldTable {
+		ovConfigFieldRow(c, p, s, st, f)
+	}
+	if st.stats != nil && st.stats.Extraction != nil && st.stats.Extraction.Error != "" {
+		sBlock(c.Key("ov-error"), p, func() {
 			memErrorBox(c, p, st.stats.Extraction.Error)
-		}
+		})
+	}
+	sBlock(c.Key("ov-export"), p, func() {
 		sHint(c, p, ovExportExclusionNotice(), 0)
 	})
 }

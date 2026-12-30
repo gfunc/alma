@@ -96,6 +96,8 @@ type memState struct {
 	mcpServers []string
 	mcpLoading bool
 	mcpLoaded  bool
+
+	ovShowKey bool
 }
 
 // memSearchToolRe is mcpMemory.ts's pickMemorySearchTool.
