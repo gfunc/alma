@@ -83,7 +83,8 @@ type midTurnCompaction struct {
 
 	// apply (C4) lets Go apply the step's compaction (compaction_apply.go);
 	// nil: Node applies it.
-	apply *compactApply
+	apply      *compactApply
+	preCompact func(threadID string)
 
 	// nodeLess: Node holds no side of the turn (an idle-Node turn), so no
 	// /turn/compact call can be answered — Node is not running, or does not
@@ -96,6 +97,7 @@ type midTurnCompaction struct {
 func (t *turn) newCompaction(sink SSEDebugSink, statelessKeys []string) *midTurnCompaction {
 	p := t.p
 	c := newMidTurnCompaction(t.r.Bridge, p)
+	c.preCompact = t.r.PreCompact
 	c.nodeLess = t.nodeLess()
 	c.summarize = t.compactionSummarizer(sink)
 	c.remember = t.overheadRememberer()

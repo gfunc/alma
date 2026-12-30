@@ -3,12 +3,16 @@ package turns
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/yetone/alma/server-go/ai"
+	"github.com/yetone/alma/server-go/internal/compaction"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
 
 // recorder is the order a test's hooks ran in.
@@ -132,5 +136,72 @@ func TestServeCompactManualRunsPreCompactBeforePlanning(t *testing.T) {
 	}
 	if got := rec.snapshot(); strings.Join(got, "|") != "pre-compact tn" {
 		t.Fatalf("a refused call (kill switch, no thread, bad body) must not run PreCompact: %v", got)
+	}
+}
+
+func TestBridgePersistedMidTurnCompactionRunsPreCompact(t *testing.T) {
+	t.Setenv("ALMA_NODE_COMPACT_APPLY", "0")
+	t.Setenv("ALMA_NODE_COMPACT", "")
+	fb := &fakeCompactBridge{}
+	rec := &recorder{}
+	c := &midTurnCompaction{
+		bridge:   fb,
+		turnID:   "t-bridge",
+		threadID: "t-bridge",
+		nodeLess: false,
+		gate:     &compactGate{contextWindow: 100000, threshold: 80},
+		summarize: func(_ context.Context, _ compaction.Request) (string, error) {
+			return "## Summary\ngist", nil
+		},
+		apply: &compactApply{
+			threads:               &recThreads{},
+			threadID:              "t-bridge",
+			turnHistoryModelCount: 10,
+			keepRecent:            2,
+			uiMessages:            json.RawMessage(`[{"id":"m1"},{"id":"m2"},{"id":"m3"}]`),
+		},
+		preCompact: func(threadID string) { rec.add("pre-compact " + threadID) },
+	}
+	fb.answers = append(fb.answers, func(r nodebridge.TurnCompactRequest) *nodebridge.TurnCompactResponse {
+		if r.Apply == nil || r.Apply.Persist == nil {
+			t.Errorf("expected Node-persisted compaction (Apply.Persist set), got %+v", r.Apply)
+		}
+		rec.add("bridge-persist " + r.TurnID)
+		return &nodebridge.TurnCompactResponse{Kind: "compacted", State: r.State}
+	})
+	msgs := []ai.ModelMessage{
+		{Role: "user", Parts: []ai.ModelPart{{Type: "text", Text: "first objective"}}},
+		{Role: "assistant", Parts: []ai.ModelPart{{Type: "text", Text: "a1"}}},
+		{Role: "user", Parts: []ai.ModelPart{{Type: "text", Text: "next request"}}},
+		{Role: "assistant", Parts: []ai.ModelPart{{Type: "text", Text: "a2"}}},
+		{Role: "user", Parts: []ai.ModelPart{{Type: "text", Text: "latest"}}},
+	}
+	v := gateVerdict{known: true, compact: true, measured: 900, current: 950}
+	_, _, handled := c.applyInGo(context.Background(), ai.PrepareStepOptions{StepNumber: 1}, nodebridge.TurnCompactInput{}, msgs, nil, v, 0, false, nil)
+	if !handled {
+		t.Fatalf("applyInGo did not handle compaction; order=%v", rec.snapshot())
+	}
+	got := rec.snapshot()
+	want := "pre-compact t-bridge"
+	if len(got) == 0 || got[0] != want {
+		t.Fatalf("order %v, want pre-compact %s before bridge persist", got, "t-bridge")
+	}
+}
+
+func TestPersistLiveCompactionRunsPreCompactBeforeWrite(t *testing.T) {
+	rec := &recorder{}
+	r := &Runner{
+		PreCompact: func(threadID string) { rec.add("pre-compact " + threadID) },
+		PersistLiveCompaction: func(_ context.Context, w LiveCompactionWrite) bool {
+			rec.add("persist-live " + w.ThreadID)
+			return true
+		},
+	}
+	tn := &turn{r: r, p: &nodebridge.TurnPrepareResponse{ThreadID: "t-live", TurnStartedAtMs: 1000}}
+	tn.persistLiveCompaction(context.Background(), json.RawMessage(`{"summary":"sum","originalTokens":100,"compactedTokens":40}`), "b1", false)
+	got := rec.snapshot()
+	want := []string{"pre-compact t-live", "persist-live t-live"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("live persist order %v, want %v", got, want)
 	}
 }
