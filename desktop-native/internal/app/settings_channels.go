@@ -243,6 +243,10 @@ type chTabBgKey struct{}
 
 // chTabsList is the apps to set up, one segment each.
 func chTabsList(c *ui.Context, p *theme.Palette, st *chState, tabs []chTab) {
+	tabs = slices.Clone(tabs)
+	for i, t := range tabs {
+		tabs[i].label = i18n.T("settings.channels.tabs."+t.id, t.label)
+	}
 	if z6rChTabs(c, st, tabs) { // z6: the retro tab strip (z6r_chrome.go)
 		return
 	}

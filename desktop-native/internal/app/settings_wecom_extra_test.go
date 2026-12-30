@@ -50,15 +50,18 @@ func TestU5WecomSecretMaskedByDefaultAndRevealToggleAndCommaListNormalize(t *tes
 	if st.showToken["wecom"] {
 		t.Fatal("secret visibility must start false")
 	}
-	if _, ok := tt.Find("Toggle token"); !ok {
-		t.Fatal("secret show/hide eye button missing")
+	if _, ok := tt.Find("Show"); !ok {
+		t.Fatal("secret show eye button missing")
 	}
-	clickLastLabelRect(tt, "Toggle token")
+	clickLastLabelRect(tt, "Show")
 	tt.Frame()
 	if !st.showToken["wecom"] {
 		t.Error("clicking eye toggle did not reveal secret state")
 	}
-	clickLastLabelRect(tt, "Toggle token")
+	if _, ok := tt.Find("Hide"); !ok {
+		t.Fatal("secret hide eye button missing after reveal")
+	}
+	clickLastLabelRect(tt, "Hide")
 	tt.Frame()
 	if st.showToken["wecom"] {
 		t.Error("second eye click did not re-mask secret")

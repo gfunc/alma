@@ -1748,7 +1748,10 @@
             "access": "谁能和它说话",
             "model": "模型",
             "selectModel": "选择模型…",
-            "email": "邮箱"
+            "email": "邮箱",
+            "tabs": {
+                "wecom": "企业微信"
+            }
         },
         "providers": {
             "title": "提供商",
@@ -3837,6 +3840,49 @@
             "addChat": "添加会话",
             "app": "应用",
             "join": "加入"
+        },
+        "wecom": {
+            "botTitle": "企业微信机器人",
+            "enableBot": "启用企业微信机器人",
+            "enableBotDesc": "开启后通过长连接连接企业微信智能机器人，关闭时不会发起连接。",
+            "botId": "Bot ID",
+            "botIdPh": "企业微信管理后台的 Bot ID",
+            "secret": "Bot Secret",
+            "secretPh": "Bot Secret",
+            "defaultModel": "默认模型",
+            "defaultModelDesc": "可选，覆盖企业微信对话使用的模型。留空时使用聊天默认模型。",
+            "modelPh": "provider:model",
+            "ownerId": "所有者 User ID",
+            "ownerIdDesc": "拥有机器人所有者权限的企微 userid（精确匹配），默认为空。",
+            "ownerIdPh": "企微 userid（如你的 userid）",
+            "allowlistOnly": "仅允许白名单",
+            "allowlistOnlyHelp": "开启后若用户白名单为空，会拒绝所有发送者，直到添加企微 userid。所有者权限由所有者 User ID 匹配决定。",
+            "allowedUserIds": "白名单用户",
+            "allowedUserPh": "要允许的企微 userid",
+            "allowedChatIds": "白名单群聊",
+            "allowedChatPh": "要允许的群 chatid",
+            "mentionOnly": "仅响应 @ 提及",
+            "mentionOnlyHelp": "在机器人默认的群聊 @ 投递模式下，消息被 @ 时推送给机器人，缺少 @ 证据的纯引用消息会被忽略。若网关切换为全量推送群消息且缺少可靠提及标记，将无法保证过滤未 @ 的消息。",
+            "statusTitle": "连接状态",
+            "statusLabel": "当前状态",
+            "stateConnected": "已连接",
+            "stateConnecting": "连接中…",
+            "stateDisconnected": "未连接",
+            "stateDisabled": "已停用",
+            "stateUnknown": "未知",
+            "reconnect": "重连",
+            "reconnecting": "重连中…",
+            "reconnectHint": "机器人被其他实例顶替后会停止自动重连，避免互相挤下线。可点击重连手动接管。",
+            "testCardTitle": "发送测试消息",
+            "testCardDesc": "通过已连接的企业微信机器人，向指定用户或群聊发送一条测试文本。",
+            "testChatLabel": "目标 Chat ID",
+            "testChatPh": "企微 userid 或群 chatid",
+            "testTextLabel": "消息内容",
+            "testTextPh": "输入消息内容",
+            "testSendRowTitle": "测试消息",
+            "testSendBtn": "发送",
+            "testDefaultText": "来自 Alma 的测试消息",
+            "testSendOK": "测试消息已发送"
         }
     },
     "main": {

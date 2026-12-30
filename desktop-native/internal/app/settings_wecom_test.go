@@ -107,8 +107,12 @@ func TestU5WecomTabFieldsDefaultsHelpAndStatusReconnect(t *testing.T) {
 	clickLastLabelRect(tt, "Reconnect")
 	pumpSettingsFrames(t, tt, ch, 5*time.Second, func() bool {
 		n, _, _, _ := f.snapshot()
-		return n >= 1 && tt.HasText("connected")
+		st := pageState[chState](&a.sw, "channels")
+		return n >= 1 && st.wc.status != nil && st.wc.status.State == "connected"
 	})
+	if !tt.HasText("Connected") {
+		t.Errorf("localized Connected status label not rendered after reconnect; texts=%v", tt.Texts())
+	}
 	n, _, _, _ := f.snapshot()
 	if n != 1 {
 		t.Errorf("POST /api/wecom/reconnect called %d times, want 1", n)
@@ -137,8 +141,8 @@ func TestU5WecomTestSendPostsExpectedPathAndBodyAndSurfacesError(t *testing.T) {
 	tt := ui.NewTester(a.SettingsView, 1100, 3600)
 	u5OpenWecomTab(t, a, tt, ch)
 
-	if !clickLastLabelRect(tt, "Test Send") {
-		t.Fatal("Test Send button not found on WeCom tab")
+	if !clickLastLabelRect(tt, "Send") {
+		t.Fatal("Send button not found on WeCom tab")
 	}
 	pumpSettingsFrames(t, tt, ch, 5*time.Second, func() bool {
 		_, paths, _, _ := f.snapshot()
@@ -155,7 +159,9 @@ func TestU5WecomTestSendPostsExpectedPathAndBodyAndSurfacesError(t *testing.T) {
 	f.mu.Lock()
 	f.failTestSend = true
 	f.mu.Unlock()
-	clickLastLabelRect(tt, "Test Send")
+	if !clickLastLabelRect(tt, "Send") {
+		t.Fatal("Send button not found for second test send")
+	}
 	pumpSettingsFrames(t, tt, ch, 5*time.Second, func() bool {
 		return tt.HasText("WeCom bot not connected")
 	})
