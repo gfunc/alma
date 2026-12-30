@@ -1735,7 +1735,10 @@
             "access": "Who it answers",
             "model": "Model",
             "selectModel": "Select a model…",
-            "email": "Email"
+            "email": "Email",
+            "tabs": {
+                "wecom": "WeCom"
+            }
         },
         "providers": {
             "title": "Providers",
@@ -3824,6 +3827,49 @@
             "addChat": "Add a chat",
             "app": "App",
             "join": "Join"
+        },
+        "wecom": {
+            "botTitle": "WeCom AI Bot",
+            "enableBot": "Enable WeCom Bot",
+            "enableBotDesc": "Connect a WeCom AI bot over its long connection. Disabled by default and never dials while off.",
+            "botId": "Bot ID",
+            "botIdPh": "Bot ID from WeCom admin console",
+            "secret": "Bot Secret",
+            "secretPh": "Bot Secret",
+            "defaultModel": "Default Model",
+            "defaultModelDesc": "Optional model override for WeCom turns. Empty uses the chat default.",
+            "modelPh": "provider:model",
+            "ownerId": "Owner User ID",
+            "ownerIdDesc": "Exact WeCom userid that gets owner rights. Product default is empty.",
+            "ownerIdPh": "WeCom userid (e.g. your own userid)",
+            "allowlistOnly": "Allowlist Only",
+            "allowlistOnlyHelp": "With Allowlist Only enabled and an empty user allowlist, all senders are rejected until you add user IDs. Owner rights come from Owner User ID matching the sender userid.",
+            "allowedUserIds": "Allowed User IDs",
+            "allowedUserPh": "WeCom userid to allow",
+            "allowedChatIds": "Allowed Chat IDs",
+            "allowedChatPh": "WeCom group chatid to allow",
+            "mentionOnly": "Mention Only",
+            "mentionOnlyHelp": "In default group @-delivery, messages arrive when the bot is mentioned, and quote-only frames without @ evidence are ignored. Under full-group push without mention metadata, unmentioned messages cannot be filtered reliably.",
+            "statusTitle": "Connection Status",
+            "statusLabel": "Status",
+            "stateConnected": "Connected",
+            "stateConnecting": "Connecting…",
+            "stateDisconnected": "Disconnected",
+            "stateDisabled": "Disabled",
+            "stateUnknown": "Unknown",
+            "reconnect": "Reconnect",
+            "reconnecting": "Reconnecting...",
+            "reconnectHint": "A replaced bot stops auto-reconnecting so instances do not kick each other. Reconnect to take over.",
+            "testCardTitle": "Send a Test Message",
+            "testCardDesc": "Sends a proactive text to a WeCom user ID or group chat ID through the connected bot.",
+            "testChatLabel": "Target Chat ID",
+            "testChatPh": "WeCom userid or chatid",
+            "testTextLabel": "Message Text",
+            "testTextPh": "Message text",
+            "testSendRowTitle": "Test message",
+            "testSendBtn": "Send",
+            "testDefaultText": "Hello from Alma",
+            "testSendOK": "Test message sent"
         }
     },
     "main": {

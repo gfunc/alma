@@ -24,18 +24,15 @@ type chWecomState struct {
 	initTest     bool
 }
 
-func wecomMentionHelp() string {
-	if i18n.Language() == "zh" {
-		return `“仅响应 @ 提及”(mentionOnly) 依赖企业微信智能机器人长连接的默认投递模式：群内消息默认仅在被 @ 时推送给机器人。在该模式下，群内的文本/图文混排消息按 @ 提及处理；若回调显式带有机器人提及标记，包内会再次校验机器人是否被提及。仅有引用内容而无可识别文本、且无法确认 @ 证据的群消息会被保守忽略。请勿将该开关理解为‘网关全量推送群消息时仍能过滤未 @ 消息’，除非网关确实提供可靠的提及字段。`
-	}
-	return i18n.T("settings.wecom.mentionOnlyHelp", "Mention-only (mentionOnly) relies on WeCom AI Bot's standard group @-delivery over the long connection (group messages are delivered to the bot when mentioned). Text and mixed group messages in that mode are treated as mentions; explicit mention fields, when present in a callback, are also verified. Quote-only group frames without @ evidence are conservatively ignored. It is not a filter for unmentioned messages if the gateway is switched to full-group delivery without reliable mention metadata.")
-}
+const wecomFieldW = 280
 
-func wecomAllowlistHelp() string {
-	if i18n.Language() == "zh" {
-		return "开启仅白名单（allowlistOnly）且用户白名单为空时，所有发送者都会被拒绝，直到你添加企微 userid。ownerId 与 userid 精确匹配，决定发送者是否为机器人主人。"
-	}
-	return i18n.T("settings.wecom.allowlistOnlyHelp", "With Allowlist Only enabled and an empty user allowlist, all senders are rejected until you add user IDs. WeCom owner identity comes from Owner User ID matching the sender userid, never from USER.md.")
+var wecomStateLabels = map[string]struct{ key, fallback string }{
+	"connected":    {"stateConnected", "Connected"},
+	"connecting":   {"stateConnecting", "Connecting…"},
+	"reconnecting": {"stateConnecting", "Connecting…"},
+	"disconnected": {"stateDisconnected", "Disconnected"},
+	"disabled":     {"stateDisabled", "Disabled"},
+	"unknown":      {"stateUnknown", "Unknown"},
 }
 
 func (a *App) chWecomFetch(wc *chWecomState) {
@@ -115,7 +112,7 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 	}
 	if !wc.initTest && s.local != nil {
 		wc.testChat = s.str("wecom.ownerId")
-		wc.testText = "Hello from Alma"
+		wc.testText = q("testDefaultText", "Hello from Alma")
 		wc.initTest = true
 	}
 	if a.client != nil && wc.poll.due(c, 3*time.Second) {
@@ -127,50 +124,45 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 
 	on := s.on("wecom.enabled")
 	sGroup(c.Key("wc-bot"), p, q("botTitle", "WeCom AI Bot"), func() {
-		if sSwitchRow(c.Key("wc-enabled"), p, q("enableBot", "Enable WeCom Bot"), q("enableBotDesc", "Connect Go's native WeCom bot over its long connection. Disabled by default and never dials while off."), on, false) {
+		if sSwitchRow(c.Key("wc-enabled"), p, q("enableBot", "Enable WeCom Bot"), q("enableBotDesc", "Connect a WeCom AI bot over its long connection. Disabled by default and never dials while off."), on, false) {
 			chUpdate(s, "wecom", "enabled", !on)
 		}
 		sRow(c.Key("wc-botid"), p, q("botId", "Bot ID"), "", func() {
 			v := s.str("wecom.botId")
-			if chField(c.Key("id"), p, &v, "Bot ID from WeCom admin console").Label(q("botId", "Bot ID")).Changed() {
+			if chField(c.Key("id"), p, &v, q("botIdPh", "Bot ID from WeCom admin console")).Width(wecomFieldW).Label(q("botId", "Bot ID")).Changed() {
 				chUpdate(s, "wecom", "botId", v)
 			}
 		})
 		sRowOf(c.Key("wc-secret-row"), p, sRowSpec{title: q("secret", "Bot Secret"), control: func() {
 			v := s.str("wecom.secret")
 			shown := st.showToken["wecom"]
-			in := ux23Mask(chField(c.Key("tok"), p, &v, "Bot Secret"), shown).Label(q("secret", "Bot Secret"))
+			in := ux23Mask(chField(c.Key("tok"), p, &v, q("secretPh", "Bot Secret")).Width(wecomFieldW), shown).Label(q("secret", "Bot Secret"))
 			if in.Changed() {
 				chUpdate(s, "wecom", "secret", v)
 			}
-			icon := siProvEye
-			if shown {
-				icon = siProvEyeOff
-			}
-			if provIconBtn(c.Key("wc-reveal"), p, icon, 13, "Toggle token", "", true, false, swControlH, swControlH).Clicked() {
-				st.showToken["wecom"] = !shown
-			}
+			ux23Reveal(c, p, &shown, swControlH)
+			st.showToken["wecom"] = shown
 		}})
-		sRow(c.Key("wc-model"), p, q("defaultModel", "Default Model"), q("defaultModelDesc", "Optional model override for WeCom turns. Empty uses settings chat default model."), func() {
+		sRow(c.Key("wc-model"), p, q("defaultModel", "Default Model"), q("defaultModelDesc", "Optional model override for WeCom turns. Empty uses the chat default."), func() {
 			v := s.str("wecom.defaultModel")
-			if chField(c.Key("model"), p, &v, "provider:model (empty = chat default)").Label(q("defaultModel", "Default Model")).Changed() {
+			if chField(c.Key("model"), p, &v, q("modelPh", "provider:model")).Width(wecomFieldW).Label(q("defaultModel", "Default Model")).Changed() {
 				chUpdate(s, "wecom", "defaultModel", v)
 			}
 		})
 		sRow(c.Key("wc-ownerid"), p, q("ownerId", "Owner User ID"), q("ownerIdDesc", "Exact WeCom userid that gets owner rights. Product default is empty."), func() {
 			v := s.str("wecom.ownerId")
-			if chField(c.Key("owner"), p, &v, "WeCom userid (e.g. your own userid)").Label(q("ownerId", "Owner User ID")).Changed() {
+			if chField(c.Key("owner"), p, &v, q("ownerIdPh", "WeCom userid (e.g. your own userid)")).Width(wecomFieldW).Label(q("ownerId", "Owner User ID")).Changed() {
 				chUpdate(s, "wecom", "ownerId", v)
 			}
 		})
 		wl := s.on("wecom.allowlistOnly")
-		if sSwitchRow(c.Key("wc-allowlist"), p, q("allowlistOnly", "Allowlist Only"), wecomAllowlistHelp(), wl, false) {
+		if sSwitchRow(c.Key("wc-allowlist"), p, q("allowlistOnly", "Allowlist Only"), q("allowlistOnlyHelp", "With Allowlist Only enabled and an empty user allowlist, all senders are rejected until you add user IDs. Owner rights come from Owner User ID matching the sender userid."), wl, false) {
 			chUpdate(s, "wecom", "allowlistOnly", !wl)
 		}
 		a.chIDList(c, p, st, "wecom", "allowedUserIds", q("allowedUserIds", "Allowed User IDs"), "", q("allowedUserPh", "WeCom userid to allow"), nil)
 		a.chIDList(c, p, st, "wecom", "allowedChatIds", q("allowedChatIds", "Allowed Chat IDs"), "", q("allowedChatPh", "WeCom group chatid to allow"), nil)
 		mo := s.on("wecom.mentionOnly")
-		if sSwitchRow(c.Key("wc-mention"), p, q("mentionOnly", "Mention Only (mentionOnly)"), wecomMentionHelp(), mo, false) {
+		if sSwitchRow(c.Key("wc-mention"), p, q("mentionOnly", "Mention Only"), q("mentionOnlyHelp", "In default group @-delivery, messages arrive when the bot is mentioned, and quote-only frames without @ evidence are ignored. Under full-group push without mention metadata, unmentioned messages cannot be filtered reliably."), mo, false) {
 			chUpdate(s, "wecom", "mentionOnly", !mo)
 		}
 	})
@@ -180,50 +172,58 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 		if wc.status != nil && wc.status.State != "" {
 			stateStr = wc.status.State
 		}
-		sRow(c.Key("wc-state"), p, stateStr, "", func() {
-			showReconnect := wc.status != nil && wc.status.State != "connected"
-			if showReconnect {
-				label := q("reconnect", "Reconnect")
-				if wc.reconnecting {
-					label = q("reconnecting", "Reconnecting...")
+		stateLabel := stateStr
+		if entry, ok := wecomStateLabels[stateStr]; ok {
+			stateLabel = q(entry.key, entry.fallback)
+		}
+		sRowOf(c.Key("wc-state"), p, sRowSpec{
+			title: q("statusLabel", "Status"),
+			desc:  q("reconnectHint", "A replaced bot stops auto-reconnecting so instances do not kick each other. Reconnect to take over."),
+			control: func() {
+				sValue(c, p, stateLabel)
+				if wc.status != nil && wc.status.State != "connected" {
+					label := q("reconnect", "Reconnect")
+					if wc.reconnecting {
+						label = q("reconnecting", "Reconnecting...")
+					}
+					if sButton(c.Key("wc-reconnect"), p, btnOutlineSm, label, wc.reconnecting).Clicked() {
+						a.chWecomReconnect(wc)
+					}
 				}
-				if sButton(c.Key("wc-reconnect"), p, btnOutlineSm, label, wc.reconnecting).Clicked() {
-					a.chWecomReconnect(wc)
-				}
-			}
+			},
 		})
 		if wc.status != nil && wc.status.LastError != "" {
-			sHint(c, p, wc.status.LastError, 0)
+			sBlock(c.Key("wc-last-error"), p, func() { memErrorBox(c, p, wc.status.LastError) })
 		}
 		if wc.actionErr != "" {
-			sHint(c, p, wc.actionErr, 0)
+			sBlock(c.Key("wc-action-error"), p, func() { memErrorBox(c, p, wc.actionErr) })
 		}
-		sHint(c, p, q("reconnectHint", "A replaced bot stops auto-reconnecting so two instances do not kick each other. Use Reconnect to take over manually."), 0)
 	})
 
 	sGroup(c.Key("wc-testsend"), p, q("testCardTitle", "Send a Test Message"), func() {
-		sHint(c, p, q("testCardDesc", "Sends a proactive text to a raw WeCom userid or group chatid through the connected bot."), 0)
 		sRow(c.Key("wc-test-chat-row"), p, q("testChatLabel", "Target Chat ID"), "", func() {
 			v := wc.testChat
-			chField(c.Key("tc"), p, &v, "WeCom userid or chatid").Label(q("testChatLabel", "Target Chat ID"))
+			chField(c.Key("tc"), p, &v, q("testChatPh", "WeCom userid or chatid")).Width(wecomFieldW).Label(q("testChatLabel", "Target Chat ID"))
 			wc.testChat = v
 		})
 		sRow(c.Key("wc-test-text-row"), p, q("testTextLabel", "Message Text"), "", func() {
 			v := wc.testText
-			chField(c.Key("tt"), p, &v, "Message text").Label(q("testTextLabel", "Message Text"))
+			chField(c.Key("tt"), p, &v, q("testTextPh", "Message text")).Width(wecomFieldW).Label(q("testTextLabel", "Message Text"))
 			wc.testText = v
 		})
-		sRow(c.Key("wc-test-btn-row"), p, q("testSendBtn", "Test Send"), "", func() {
-			if sButton(c.Key("wc-test-send"), p, btnOutlineSm, q("testSendBtn", "Test Send"), wc.sending).Clicked() {
+		sRowOf(c.Key("wc-test-btn-row"), p, sRowSpec{title: q("testSendRowTitle", "Test message"), desc: q("testCardDesc", "Sends a proactive text to a WeCom user ID or group chat ID through the connected bot."), control: func() {
+			if sButton(c.Key("wc-test-send"), p, btnOutlineSm, q("testSendBtn", "Send"), wc.sending).Clicked() {
 				a.chWecomTestSend(wc)
 			}
-		})
+		}})
 		if wc.testMsg != "" {
 			col := p.Destructive
 			if wc.testOK {
 				col = p.Primary
 			}
-			ui.Text(c, wc.testMsg).FontSize(textXs).LineHeight(lhXs).TextColor(col)
+			sBlock(c.Key("wc-test-msg"), p, func() {
+				ui.Text(c, wc.testMsg).FontSize(textXs).LineHeight(lhXs).TextColor(col)
+			})
 		}
 	})
 }
