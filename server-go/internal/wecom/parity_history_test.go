@@ -16,8 +16,8 @@ func droppedGroupText(chatID, from, id, text string) map[string]any {
 }
 
 const (
-	historyHeader = "⚠️ RECENT GROUP CHAT HISTORY"
-	historyFooter = "---END HISTORY---"
+	wantHeader = "⚠️ RECENT GROUP CHAT HISTORY"
+	wantFooter = "---END HISTORY---"
 )
 
 // A group turn carries what the group said before it: every message the
@@ -32,7 +32,7 @@ func TestGroupHistoryFeedsTheNextTurn(t *testing.T) {
 	r.g.Push(t, groupMsg("wrG1", testOwner, "g2", "text", "@bot what about the rollback?"))
 	d := r.gen(t)
 	note, _ := d["ephemeralContext"].(string)
-	for _, want := range []string{historyHeader, "[testOwner]: did anyone see the deploy fail?", historyFooter} {
+	for _, want := range []string{wantHeader, "[" + testOwner + "]: did anyone see the deploy fail?", wantFooter} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("ephemeralContext lacks %q:\n%s", want, note)
 		}
@@ -40,7 +40,7 @@ func TestGroupHistoryFeedsTheNextTurn(t *testing.T) {
 	if strings.Contains(note, "what about the rollback?") {
 		t.Fatalf("the current message is in its own history:\n%s", note)
 	}
-	if i, j := strings.Index(note, historyHeader), strings.Index(note, historyFooter); i < 0 || j < i {
+	if i, j := strings.Index(note, wantHeader), strings.Index(note, wantFooter); i < 0 || j < i {
 		t.Fatalf("history block malformed:\n%s", note)
 	}
 	parts := d["userMessage"].(map[string]any)["parts"].([]any)
@@ -52,7 +52,7 @@ func TestGroupHistoryFeedsTheNextTurn(t *testing.T) {
 	r.g.Push(t, groupMsg("wrG1", testOwner, "g3", "text", "thanks"))
 	d = r.gen(t)
 	note, _ = d["ephemeralContext"].(string)
-	for _, want := range []string{"[testOwner]: did anyone see the deploy fail?", "[Alma]: Rollback is clean.", "[testOwner]: @bot what about the rollback?"} {
+	for _, want := range []string{"[" + testOwner + "]: did anyone see the deploy fail?", "[Alma]: Rollback is clean.", "[" + testOwner + "]: @bot what about the rollback?"} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("second turn's history lacks %q:\n%s", want, note)
 		}
@@ -77,7 +77,7 @@ func TestGroupHistoryIsPerGroupAndAllowlisted(t *testing.T) {
 
 	r.g.Push(t, dm(testOwner, "d1", "a direct message"))
 	d := r.gen(t)
-	if note, _ := d["ephemeralContext"].(string); strings.Contains(note, historyHeader) {
+	if note, _ := d["ephemeralContext"].(string); strings.Contains(note, wantHeader) {
 		t.Fatalf("a direct chat's note has a group history:\n%s", note)
 	}
 	r.complete(t, r.threadID(t, d), "a1", "dm answer")
@@ -85,7 +85,7 @@ func TestGroupHistoryIsPerGroupAndAllowlisted(t *testing.T) {
 	r.g.Push(t, groupMsg("wrOther", testOwner, "g4", "text", "and now a turn here"))
 	d = r.gen(t)
 	note, _ := d["ephemeralContext"].(string)
-	if !strings.Contains(note, "[testOwner]: in another group") {
+	if !strings.Contains(note, "["+testOwner+"]: in another group") {
 		t.Fatalf("the group's own line is missing:\n%s", note)
 	}
 	for _, gone := range []string{"in one group", "a stranger wrote", "a direct message", "dm answer"} {
@@ -106,15 +106,15 @@ func TestGroupHistoryBounds(t *testing.T) {
 	r.g.Push(t, groupMsg("wrG1", testOwner, "ask", "text", "so, anyone?"))
 	d := r.gen(t)
 	note, _ := d["ephemeralContext"].(string)
-	if strings.Count(note, "[testOwner]: line ") != 30 {
-		t.Fatalf("%d history lines, want the last 30:\n%s", strings.Count(note, "[testOwner]: line "), note)
+	if strings.Count(note, "["+testOwner+"]: line ") != 30 {
+		t.Fatalf("%d history lines, want the last 30:\n%s", strings.Count(note, "["+testOwner+"]: line "), note)
 	}
-	for _, want := range []string{"[testOwner]: line 26", "[testOwner]: line 55"} {
+	for _, want := range []string{"[" + testOwner + "]: line 26", "[" + testOwner + "]: line 55"} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("history lacks %q:\n%s", want, note)
 		}
 	}
-	if strings.Contains(note, "[testOwner]: line 25 ") || strings.Contains(note, "line 25\n") {
+	if strings.Contains(note, "["+testOwner+"]: line 25 ") || strings.Contains(note, "line 25\n") {
 		t.Fatalf("history reaches past 30 lines:\n%s", note)
 	}
 	r.complete(t, r.threadID(t, d), "a1", "Silent.")
@@ -125,7 +125,7 @@ func TestGroupHistoryBounds(t *testing.T) {
 	r.g.Push(t, groupMsg("wrG1", testOwner, "ask2", "text", "still there?"))
 	d = r.gen(t)
 	note, _ = d["ephemeralContext"].(string)
-	if !strings.Contains(note, "[testOwner]: said much later") || strings.Contains(note, "line ") {
+	if !strings.Contains(note, "["+testOwner+"]: said much later") || strings.Contains(note, "line ") {
 		t.Fatalf("two hours later the history should hold only the new line:\n%s", note)
 	}
 }

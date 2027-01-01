@@ -872,9 +872,18 @@ func (l *link) inboxLoop() {
 			if !ok || !l.seen.first(m.msgID) {
 				continue
 			}
-			if !l.admit(m) {
-				l.logf("ignored a %s message from %s in %s: not on the allowlist, or not a mention",
-					m.msgTp, m.userID, orString(m.chatID, "a direct chat"))
+			set := l.settings()
+			if !allowed(m, set) {
+				l.logf("ignored a %s message from %s in %s: not on the allowlist", m.msgTp, m.userID, orString(m.chatID, "a direct chat"))
+				continue
+			}
+			// Remembered before the mention filter: a message the gateway
+			// delivered is context for the group's next turn even unanswered.
+			if m.group() {
+				l.history.add(m.chatID, historyLine{messageID: m.msgID, userID: m.userID, text: m.text, at: l.s.cfg.Now()})
+			}
+			if !answered(m, set) {
+				l.logf("ignored a %s message from %s in %s: not a mention", m.msgTp, m.userID, orString(m.chatID, "a direct chat"))
 				continue
 			}
 			if err := l.handle(m); err != nil {
@@ -902,16 +911,20 @@ func (l *link) session() *session {
 	return c
 }
 
-func (l *link) admit(m *msg) bool {
-	set := l.settings()
-	if set.AllowlistOnly {
-		if !slices.Contains(set.AllowedUserIDs, m.userID) {
-			return false
-		}
-		if m.group() && len(set.AllowedChatIDs) > 0 && !slices.Contains(set.AllowedChatIDs, m.chatID) {
-			return false
-		}
+// allowed is the allowlist: who may write to the bot, and in which groups.
+func allowed(m *msg, set Settings) bool {
+	if !set.AllowlistOnly {
+		return true
 	}
+	if !slices.Contains(set.AllowedUserIDs, m.userID) {
+		return false
+	}
+	return !m.group() || len(set.AllowedChatIDs) == 0 || slices.Contains(set.AllowedChatIDs, m.chatID)
+}
+
+// answered is the mention filter's verdict on a message that passed the
+// allowlist: whether the bot answers it.
+func answered(m *msg, set Settings) bool {
 	if !mentionFiltered(m, set) {
 		return true
 	}
@@ -1448,7 +1461,7 @@ func (l *link) ephemeral(m *msg) string {
 	set := l.settings()
 	e := "[System: The user is chatting via WeCom (企业微信), sender userid: wecom:" + m.userID + ", chatId: " + m.chat()
 	if mentionFiltered(m, set) {
-		e += `, a group chat; each message starts with who said it, and you only see the messages that @-mention you`
+		e += `, a group chat; each message starts with who said it; you are sent only the messages that @-mention you, and whatever else the gateway delivered is in the history below`
 	} else if m.group() {
 		e += `, a group chat; each message starts with who said it, and you see every message sent in it`
 	} else {
@@ -1459,12 +1472,24 @@ func (l *link) ephemeral(m *msg) string {
 	} else {
 		e += "; the sender is not the owner"
 	}
-	return e + ". WeCom is just the communication channel; you live on the user's computer with full access to it." +
+	e += ". WeCom is just the communication channel; you live on the user's computer with full access to it." +
 		" Your text reply is sent back to this chat automatically as WeCom Markdown (headings, bold, lists, links and code work; tables do not) — do not send it yourself." +
 		" Any absolute path of an existing image or document in your reply is sent as an attachment." +
 		" To send something to this chat at another time, use `alma send text --platform wecom --chat \"" + m.chat() + "\" \"<text>\"` or `alma send file --platform wecom --chat \"" + m.chat() + "\" <path>`." +
 		" Keep replies concise — this is chat. In a group, reply exactly NO_REPLY when the message needs no answer." +
 		" ALWAYS reply in the language the user writes in.]"
+	if m.group() {
+		e += l.history.context(m.chatID, m.msgID)
+	}
+	return e
+}
+
+// rememberReply keeps the bot's own answer in the group's history, so a
+// later turn sees what it said.
+func (l *link) rememberReply(t *turn, clean string) {
+	if t.group && strings.TrimSpace(clean) != "" && !isSilentText(clean) {
+		l.history.add(t.chatID, historyLine{userID: "Alma", text: clean, at: l.s.clock.Now()})
+	}
 }
 
 func isReplyText(t string) bool { return t == "text" || t == "output_text" }
@@ -1748,6 +1773,7 @@ func (l *link) completeFrom(threadID, assistantMessageID, source string) {
 			clean, files := splitAnswer(text)
 			if strings.TrimSpace(clean) != "" && !isSilentText(clean) {
 				_ = l.deliverMarkdownDurable(t.chatID, splitText(clean))
+				l.rememberReply(t, clean)
 			}
 			for _, f := range files {
 				l.sendAttachment(t.chatID, f)
@@ -1773,6 +1799,7 @@ func (l *link) completeFrom(threadID, assistantMessageID, source string) {
 		if t.group {
 			if !textSilent {
 				l.sendTurnText(t, clean)
+				l.rememberReply(t, clean)
 			}
 		} else {
 			t.mu.Lock()
