@@ -16,6 +16,7 @@ import { getAssistantResponseText, getFinalResponseText, getRoutineCardParts } f
 import { WebSocket } from 'ws';
 import { randomUUID } from 'crypto';
 import { isQuietRunReply } from './heartbeatReply';
+import { sendWecomCronText } from '../wecom-send';
 import { conversationFileNote, writeConversationFile } from '../conversationFile';
 import { forgetIntervalPhase, observeIntervalPhase, validateNativeInterval } from './liveIntervalPhases';
 import { routineReplyTo } from '../personal/replyTarget';
@@ -24,9 +25,18 @@ import type { ChatMessageReplyTo, ReasoningEffort } from '../database-schema';
 
 export type ScheduleType = 'at' | 'every' | 'cron';
 export type ExecutionMode = 'main' | 'isolated';
-export type DeliveryPlatform = 'telegram' | 'discord' | 'weixin' | 'feishu' | 'lark';
+export type DeliveryPlatform = 'telegram' | 'discord' | 'weixin' | 'feishu' | 'lark' | 'wecom' | PluginChannel;
+/** A plugin's channel (#512): Go sends to it, as to DingTalk. */
+type PluginChannel = `plugin:${string}`;
 
-const DELIVERY_CHANNEL: Record<DeliveryPlatform, string> = { telegram: 'Telegram', discord: 'Discord', weixin: 'WeChat', feishu: 'Feishu', lark: 'Lark' };
+const DELIVERY_CHANNEL: Record<DeliveryPlatform, string> = {
+    telegram: 'Telegram',
+    discord: 'Discord',
+    weixin: 'WeChat',
+    feishu: 'Feishu',
+    lark: 'Lark',
+    wecom: 'WeCom',
+};
 
 export interface CronJobPayload {
     /** System event text injected as user message */
@@ -239,8 +249,9 @@ export function normalizeCronReasoningEffort(value: unknown): ReasoningEffort | 
 function getDeliveryPlatform(payload?: CronJobPayload): DeliveryPlatform {
     const platform = payload?.deliveryPlatform;
     if (platform === undefined || platform === 'telegram') return 'telegram';
-    if (platform === 'discord' || platform === 'weixin' || platform === 'feishu' || platform === 'lark') return platform;
-    throw new Error('deliveryPlatform must be telegram, discord, weixin, feishu or lark');
+    if (platform === 'discord' || platform === 'weixin' || platform === 'feishu' || platform === 'lark' || platform === 'wecom') return platform;
+    if (typeof platform === 'string' && platform.startsWith('plugin:')) return platform;
+    throw new Error('deliveryPlatform must be telegram, discord, weixin, feishu, lark, wecom or a plugin channel');
 }
 
 // ── Run time limit ──
@@ -361,12 +372,7 @@ function clipMiddle(text: string, max: number): string {
  * A long one keeps its start and its end, where the question or the offer is;
  * the newest reply gets the most room.
  */
-export function recentConversation(
-    messages: Array<{ message: { role?: string; parts?: unknown } }>,
-    max = 8,
-    clipAt = 400,
-    lastReplyAt = 1600
-): string {
+export function recentConversation(messages: Array<{ message: { role?: string; parts?: unknown } }>, max = 8, clipAt = 400, lastReplyAt = 1600): string {
     const said: Array<{ role: string; text: string }> = [];
     for (const m of messages.slice(-24)) {
         const role = m.message?.role;
@@ -473,13 +479,17 @@ export class CronService {
     private sendToTelegram: ((chatId: string, text: string) => Promise<void>) | null = null;
     private sendToDiscord: ((channelId: string, text: string) => Promise<void>) | null = null;
     private sendToWeixin: ((userId: string, text: string) => Promise<void>) | null = null;
+    private sendToWecom: ((target: string, text: string) => Promise<void>) | null = null;
     /** Feishu and Lark: the chat id (oc_…) a bot of that brand can post to (Discord: _hyvex_a). */
     private sendToFeishu: ((chatId: string, text: string) => Promise<void>) | null = null;
     private sendToLark: ((chatId: string, text: string) => Promise<void>) | null = null;
     /** Posts a routine's reply into a conversation; null while that conversation is busy. */
-    private postToThread: ((threadId: string, text: string, meta: RoutineReplyMeta, replyTo?: ChatMessageReplyTo, cards?: Record<string, unknown>[]) => string | null) | null = null;
+    private postToThread:
+        | ((threadId: string, text: string, meta: RoutineReplyMeta, replyTo?: ChatMessageReplyTo, cards?: Record<string, unknown>[]) => string | null)
+        | null = null;
     // Track active isolated generations: jobId -> threadId
     private activeIsolatedGenerations = new Map<string, ActiveGeneration>();
+    private startingJobs = new Set<string>();
     private consumedOneShots = new Set<string>();
     private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private pendingMainDispatches = new Map<string, { threadId: string; runId: string; reserved: boolean }>();
@@ -841,6 +851,10 @@ export class CronService {
         this.sendToWeixin = fn;
     }
 
+    setSendToWecom(fn: (target: string, text: string) => Promise<void>): void {
+        this.sendToWecom = fn;
+    }
+
     setSendToFeishu(fn: (chatId: string, text: string) => Promise<void>): void {
         this.sendToFeishu = fn;
     }
@@ -859,12 +873,17 @@ export class CronService {
                 return this.sendToFeishu;
             case 'lark':
                 return this.sendToLark;
+            case 'wecom':
+                return this.sendToWecom ?? ((target, text) => sendWecomCronText(target, text));
             default:
+                if (platform !== 'telegram') return null;
                 return this.sendToTelegram;
         }
     }
 
-    setPostToThread(fn: (threadId: string, text: string, meta: RoutineReplyMeta, replyTo?: ChatMessageReplyTo, cards?: Record<string, unknown>[]) => string | null): void {
+    setPostToThread(
+        fn: (threadId: string, text: string, meta: RoutineReplyMeta, replyTo?: ChatMessageReplyTo, cards?: Record<string, unknown>[]) => string | null
+    ): void {
         this.postToThread = fn;
     }
 
@@ -1022,7 +1041,7 @@ export class CronService {
             const platform = getDeliveryPlatform(job.payload);
             const deliver = this.deliveryFn(platform);
             if (!deliver) {
-                outcome = `[Failure Notice Not Sent] ${DELIVERY_CHANNEL[platform]} bot not configured or active`;
+                outcome = `[Failure Notice Not Sent] ${DELIVERY_CHANNEL[platform] ?? platform} bot not configured or active`;
             } else {
                 await deliver(target, `⚠️ Scheduled task "${job.name}" failed: ${reason}`);
                 outcome = '[Failure Notice Sent]';
@@ -1200,7 +1219,24 @@ export class CronService {
             for (const info of this.activeIsolatedGenerations.values()) if (info.threadId === threadId) info.lastActivityAt = Date.now();
             return;
         }
-        if (msg.type === 'generation_completed') {
+        if (msg.type === 'generation_stopped') {
+            for (const [jobId, info] of this.activeIsolatedGenerations) {
+                if (info.threadId === msg.data?.threadId) {
+                    if (info.settling) return;
+                    info.settling = true;
+                    const timer = this.retryTimers.get(jobId);
+                    if (timer) {
+                        clearTimeout(timer);
+                        this.retryTimers.delete(jobId);
+                    }
+                    this.activeIsolatedGenerations.delete(jobId);
+                    this.consumedOneShots.delete(jobId);
+                    this.recordRun(jobId, 'Cancelled', null, info.runId);
+                    this.onStateChanged?.();
+                    return;
+                }
+            }
+        } else if (msg.type === 'generation_completed') {
             // Check if this is an isolated cron job generation
             for (const [, info] of this.activeIsolatedGenerations) {
                 if (info.threadId === msg.data?.threadId) {
@@ -1349,7 +1385,7 @@ export class CronService {
                     // A deliver-to target with no way to reach it is a failed
                     // delivery, not a plain success (the run history is the only
                     // place the user can learn why nothing arrived).
-                    const channel = DELIVERY_CHANNEL[platform];
+                    const channel = DELIVERY_CHANNEL[platform] ?? platform;
                     console.error(`[CronService] ${channel} delivery is unavailable — result not delivered`);
                     this.recordRun(jobId, deliveryText, `[Delivery Failed] ${channel} bot not configured or active (Settings → ${channel})`);
                 } else if (active?.deliverThreadId) {
@@ -1611,6 +1647,10 @@ export class CronService {
         // unless that run is over its time limit or lost its end event, which
         // the watchdog would end on its next pass anyway.
         const activeGen = this.activeIsolatedGenerations.get(job.id);
+        if (this.startingJobs.has(job.id)) {
+            console.log(`[CronService] Job "${job.name}" is starting, skipping this tick`);
+            return;
+        }
         if (activeGen) {
             const now = Date.now();
             const verdict = this.evaluateRun(activeGen, now);
@@ -1628,6 +1668,7 @@ export class CronService {
             return;
         }
 
+        this.startingJobs.add(job.id);
         console.log(`[CronService] Executing job "${job.name}" (${job.executionMode})`);
 
         try {
@@ -1642,6 +1683,8 @@ export class CronService {
             const active = this.activeIsolatedGenerations.get(job.id);
             this.failRun(job.id, errorMsg, active?.runId);
             if (active && !active.settling) this.activeIsolatedGenerations.delete(job.id);
+        } finally {
+            this.startingJobs.delete(job.id);
         }
     }
 

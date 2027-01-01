@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isChannelSource, isEmptyStreamError, isSilentNotificationOnlyTurn, isSilentReply } from './silent-reply';
+import { isChannelSource, isEmptyStreamError, isSilentNotificationOnlyTurn, isSilentReply, joinReplyParts } from './silent-reply';
 
 describe('isSilentReply', () => {
     it.each([
@@ -15,16 +15,30 @@ describe('isSilentReply', () => {
         'NO_REPLY.',
         'NO_REPLY。',
         'SILENT_REPLY',
+        'NO_REPLYNO_REPLYNO_REPLY',
+        'NO_REPLY\n\n**NO_REPLY**',
     ])('recognizes %j as intentional silence', text => {
         expect(isSilentReply(text)).toBe(true);
     });
 
-    it.each(['', '   ', null, undefined, 'I returned NO_REPLY', 'NO_REPLY — actually wait', 'NO_REPLY_EXTRA', '好'])(
+    it.each(['', '   ', null, undefined, 'I returned NO_REPLY', 'NO_REPLY — actually wait', 'NO_REPLY_EXTRA', 'NO_REPLYNO_REPLY_EXTRA', 'NO_REPLYHello', '好'])(
         'does not misclassify %j as intentional silence',
         text => {
             expect(isSilentReply(text)).toBe(false);
         }
     );
+});
+
+describe('joinReplyParts', () => {
+    it.each([
+        [['NO_REPLY', 'Here it is.'], 'Here it is.'],
+        [['One.', 'NO_REPLY', 'Two.'], 'One.\nTwo.'],
+        [['NO_REPLY', '**NO_REPLY**\n'], 'NO_REPLY'],
+        [['Say NO_REPLY to stay silent.'], 'Say NO_REPLY to stay silent.'],
+        [[], ''],
+    ])('joins %j', (texts, want) => {
+        expect(joinReplyParts(texts)).toBe(want);
+    });
 });
 
 describe('isEmptyStreamError', () => {
@@ -39,7 +53,7 @@ describe('isEmptyStreamError', () => {
 
 describe('isChannelSource', () => {
     it('identifies channel bridge sources only', () => {
-        for (const src of ['feishu', 'lark', 'telegram', 'telegram-group', 'discord', 'weixin', 'dingtalk', 'raft']) {
+        for (const src of ['feishu', 'lark', 'telegram', 'telegram-group', 'discord', 'weixin', 'dingtalk', 'raft', 'wecom']) {
             expect(isChannelSource(src)).toBe(true);
         }
         for (const src of ['', 'chat', 'cron', 'heartbeat', 'background-resume', undefined, null]) {

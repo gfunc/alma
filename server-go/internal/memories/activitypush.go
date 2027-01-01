@@ -53,6 +53,9 @@ type activityCandidate struct {
 // (nodebridge.ActivityMemoryPush) and isNode says an embed error is Node's.
 func (s *Service) ActivityMemoryPush(embed ActivityEmbed, isNode func(error) bool, node func(ctx context.Context, body json.RawMessage) error) func(ctx context.Context, body json.RawMessage) error {
 	return func(ctx context.Context, body json.RawMessage) error {
+		if s.ovActive() {
+			return nil
+		}
 		// toNode names why Node takes the push (no memory content): the
 		// push wakes a parked Node, and the log is how a wake is traced.
 		toNode := func(why string) error {

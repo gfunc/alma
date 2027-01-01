@@ -1091,6 +1091,11 @@ func (h *hubSession) startAgent(pane, agent string, args []string) (string, erro
 	// (agent_not_found, timeout, invalid_state, invalid_params, etc.) must be
 	// surfaced instead of falling back to typing the raw command and pasting
 	// the task into a bare shell (Discord: jym).
+	if lastErr != nil {
+		if err := h.failIfTrustPrompt(pane); err != nil {
+			return "", err
+		}
+	}
 	if isCoreID(pane) && lastErr != nil {
 		if e, ok := lastErr.(*hubError); !ok || !strings.Contains(e.message, "unknown variant") {
 			return "", lastErr
@@ -1708,8 +1713,9 @@ func AppendAttachmentPathsOf(task string, list any) (string, bool) {
 	return appendAttachmentPaths(task, as), true
 }
 
-// WorkspaceFolder is a herdr workspace and the folder its code is in ("" for none).
-type WorkspaceFolder struct{ ID, Label, Folder string }
+// WorkspaceFolder is a herdr workspace, the folder its code is in and its
+// repo's main folder, which a worktree's folder is not ("" for none).
+type WorkspaceFolder struct{ ID, Label, Folder, Repo string }
 
 // WorkspaceFolders is the snapshot's workspaces and their folders, as
 // project.ts workspaceFolders reads them: what is not the expected shape is
@@ -1753,7 +1759,7 @@ func WorkspaceFolders(snap any) []WorkspaceFolder {
 		if label == "" {
 			label = id
 		}
-		out = append(out, WorkspaceFolder{ID: id, Label: label, Folder: folderOf(ws, panes)})
+		out = append(out, WorkspaceFolder{ID: id, Label: label, Folder: folderOf(ws, panes), Repo: trimSlash(ws.repoRoot)})
 	}
 	return out
 }

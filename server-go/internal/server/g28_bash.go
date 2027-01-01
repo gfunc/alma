@@ -33,7 +33,10 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/pluginchannels"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/secrets"
+	"github.com/yetone/alma/server-go/internal/toolmodel"
 )
 
 // bashBlockInGo: the idle driver's turns get Go's Bash block.
@@ -106,6 +109,14 @@ func (s *Server) goBashBlockFor(ctx context.Context, db *sql.DB, threadID string
 	}
 	scratch := bashScratchDir(e, home)
 	cliDir := s.bashCliDir(paths.ResourcesPath, paths.Dirname, scratch)
+	sb, err := sandbox.Resolve(func(section, key string) (any, error) { return toolmodel.Setting(db, section, key) }, os.Getenv)
+	if err != nil {
+		return nil, "sandbox: " + err.Error()
+	}
+	var box *sandbox.Config
+	if sb.Mode != sandbox.ModeOff {
+		box = &sb
+	}
 	b := &nodebridge.TurnNativeBash{
 		Shell:      posixShell(e),
 		ShellArgs:  []string{"-l", "-c"},
@@ -114,6 +125,7 @@ func (s *Server) goBashBlockFor(ctx context.Context, db *sql.DB, threadID string
 		ScratchDir: scratch,
 		Rtk:        bashRtk(ctx, db, e, home, paths.ResourcesPath, paths.Dirname),
 		ChatID:     bashChatID(ctx, db, threadID),
+		Sandbox:    box,
 	}
 	return b, ""
 }
@@ -426,12 +438,17 @@ func rtkBinaryDir(home, resources, dirname string) string {
 	return ""
 }
 
-// bashChatID is channelMappingService.getMappingByThreadId(threadId)?.chatId.
+// bashChatID is channelMappingService.getMappingByThreadId(threadId)?.chatId;
+// a chat of a plugin's channel by its whole address, which `alma send` and
+// `alma cron --deliver-to` take (#512).
 func bashChatID(ctx context.Context, db *sql.DB, threadID string) string {
-	var chat sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT external_chat_id FROM channel_mappings WHERE thread_id = ? AND is_active = 1 LIMIT 1`, threadID).Scan(&chat)
+	var platform, chat sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT platform, external_chat_id FROM channel_mappings WHERE thread_id = ? AND is_active = 1 LIMIT 1`, threadID).Scan(&platform, &chat)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ""
+	}
+	if strings.HasPrefix(platform.String, "plugin:") && chat.String != "" {
+		return pluginchannels.Address(platform.String, chat.String)
 	}
 	return chat.String
 }

@@ -7,6 +7,7 @@ package app
 import (
 	"context"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -256,9 +257,10 @@ type hdcUserScan struct {
 }
 
 var (
-	hdcLinkedMdCache hdcTwoGenCache[string, string]      = hdcTwoGenCache[string, string]{cap: 512}
-	hdcUserScanCache hdcTwoGenCache[string, hdcUserScan] = hdcTwoGenCache[string, hdcUserScan]{cap: 512}
-	hdcImgPathsCache hdcTwoGenCache[string, []string]    = hdcTwoGenCache[string, []string]{cap: 512}
+	hdcLinkedMdCache     hdcTwoGenCache[string, string]      = hdcTwoGenCache[string, string]{cap: 512}
+	hdcUserLinkedMdCache hdcTwoGenCache[string, string]      = hdcTwoGenCache[string, string]{cap: 512}
+	hdcUserScanCache     hdcTwoGenCache[string, hdcUserScan] = hdcTwoGenCache[string, hdcUserScan]{cap: 512}
+	hdcImgPathsCache     hdcTwoGenCache[string, []string]    = hdcTwoGenCache[string, []string]{cap: 512}
 )
 
 func hdcUserScanFor(raw string) hdcUserScan {
@@ -290,6 +292,112 @@ func hdcLinkedMarkdown(text string) string {
 	out := hdcLinkedMarkdownBuild(text)
 	hdcLinkedMdCache.put(text, out)
 	return out
+}
+
+// hdcUserLinkedMarkdown is hdcLinkedMarkdown for a user bubble, also linking
+// quoted and bare absolute file paths so clicking them previews in the dock.
+func hdcUserLinkedMarkdown(text string) string {
+	if !strings.ContainsAny(text, "/\\") {
+		return hdcLinkedMarkdown(text)
+	}
+	if v, ok := hdcUserLinkedMdCache.get(text); ok {
+		return v
+	}
+	out := hdcUserLinkedMarkdownBuild(text)
+	hdcUserLinkedMdCache.put(text, out)
+	return out
+}
+
+func hdcUserLinkedMarkdownBuild(text string) string {
+	var b strings.Builder
+	b.Grow(len(text) + len(text)/8 + 8)
+	rem := text
+	for {
+		var line string
+		nl := strings.IndexByte(rem, '\n')
+		if nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+		}
+		n := 0
+		for n < len(line) && (line[n] == ' ' || line[n] == '\t') {
+			n++
+		}
+		for k := 0; k < n; k++ {
+			b.WriteString(" ")
+		}
+		line = line[n:]
+		if line == "" && n == 0 {
+			b.WriteString(" ")
+		}
+		cur := 0
+		if strings.Contains(line, "http") {
+			for _, m := range hdcURLRe.FindAllStringIndex(line, -1) {
+				u := strings.TrimRight(line[m[0]:m[1]], ".,;:!?*_~")
+				for strings.HasSuffix(u, ")") && strings.Count(u, "(") < strings.Count(u, ")") {
+					u = u[:len(u)-1]
+				}
+				hdcWriteUserPlain(&b, line[cur:m[0]])
+				b.WriteByte('<')
+				b.WriteString(u)
+				b.WriteByte('>')
+				cur = m[0] + len(u)
+			}
+		}
+		hdcWriteUserPlain(&b, line[cur:])
+		if nl < 0 {
+			break
+		}
+		b.WriteString("\\\n")
+	}
+	return b.String()
+}
+
+func hdcWriteUserPlain(b *strings.Builder, seg string) {
+	if !strings.ContainsAny(seg, "/\\") {
+		hdcWriteEscapedMd(b, seg)
+		return
+	}
+	writeLink := func(p string) {
+		b.WriteByte('[')
+		hdcWriteEscapedMd(b, p)
+		b.WriteString("](<")
+		b.WriteString(hdcFileScheme)
+		b.WriteString(url.PathEscape(p))
+		b.WriteString(">)")
+	}
+	unquoted := func(s string) {
+		locs := hdcBarePathRe.FindAllStringSubmatchIndex(s, -1)
+		at := 0
+		for _, l := range locs {
+			p := strings.TrimRight(s[l[2]:l[3]], ".,:;!?")
+			if !hdcRemoteLooksLikeAbsFile(p) {
+				continue
+			}
+			hdcWriteEscapedMd(b, s[at:l[2]])
+			writeLink(p)
+			at = l[2] + len(p)
+		}
+		hdcWriteEscapedMd(b, s[at:])
+	}
+	if !strings.Contains(seg, `"`) {
+		unquoted(seg)
+		return
+	}
+	qlocs := hdcQuotedPathRe.FindAllStringSubmatchIndex(seg, -1)
+	at := 0
+	for _, l := range qlocs {
+		p := seg[l[2]:l[3]]
+		if !hdcRemoteLooksLikeAbsFile(p) {
+			continue
+		}
+		unquoted(seg[at:l[2]])
+		writeLink(p)
+		at = l[3]
+	}
+	unquoted(seg[at:])
 }
 
 func hdcLinkedMarkdownBuild(text string) string {
@@ -350,6 +458,22 @@ func hdcImageURL(b *herdr.ChatBackend, src string) string {
 	return b.URL(herdr.MediaPath(src))
 }
 
+// hdcImageURLFor resolves an image path for sel: on an hc machine pane, POSIX
+// paths live on that machine and are served through /api/herdr/machine/read.
+func hdcImageURLFor(sel *hdcSel, src string) string {
+	if sel == nil || sel.Backend == nil {
+		return src
+	}
+	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "data:") {
+		return src
+	}
+	if sel.Machine != "" && strings.HasPrefix(src, "/") {
+		q := url.Values{"machine": {sel.Machine}, "path": {src}}
+		return sel.Backend.URL("/api/herdr/machine/read?" + q.Encode())
+	}
+	return hdcImageURL(sel.Backend, src)
+}
+
 // hdcImageVersioned is url marked with the time the file at src was last
 // written, on this computer: an agent that makes a picture again under the
 // same name shows the new one, not the one it showed before (Discord: edc).
@@ -368,8 +492,9 @@ func hdcImageVersioned(url, src, home string) string {
 }
 
 type hdcVerE struct {
-	v  int64
-	at time.Time
+	v      int64
+	at     time.Time
+	asking bool
 }
 
 var (
@@ -378,28 +503,39 @@ var (
 )
 
 // hdcFileVer is the file's modification time and size folded together,
-// looked at again every two seconds; 0 when it isn't there.
+// looked at again every two seconds; 0 when it isn't there, and what it was
+// while its disk has not answered (slow_paths.go).
 var hdcFileVer = func(p string) int64 {
+	if pathForeign(p) {
+		return 0
+	}
 	hdcVerMu.Lock()
-	e, ok := hdcVerM[p]
-	hdcVerMu.Unlock()
-	if ok && time.Since(e.at) < 2*time.Second {
+	e := hdcVerM[p]
+	if e.asking || time.Since(e.at) < 2*time.Second {
+		hdcVerMu.Unlock()
 		return e.v
 	}
-	var v int64
-	if st, err := os.Stat(p); err == nil {
-		v = st.ModTime().UnixNano()/1e6 ^ st.Size()<<40
-		if v < 0 {
-			v = -v
-		}
-	}
-	hdcVerMu.Lock()
 	if len(hdcVerM) > 400 {
 		hdcVerM = map[string]hdcVerE{}
 	}
-	hdcVerM[p] = hdcVerE{v, time.Now()}
+	e.asking = true
+	hdcVerM[p] = e
 	hdcVerMu.Unlock()
-	return v
+	pathAsk(p, func() {
+		var v int64
+		if st, err := os.Stat(p); err == nil {
+			v = st.ModTime().UnixNano()/1e6 ^ st.Size()<<40
+			if v < 0 {
+				v = -v
+			}
+		}
+		hdcVerMu.Lock()
+		hdcVerM[p] = hdcVerE{v: v, at: time.Now()}
+		hdcVerMu.Unlock()
+	})
+	hdcVerMu.Lock()
+	defer hdcVerMu.Unlock()
+	return hdcVerM[p].v
 }
 
 // hdcImgMaxPx bounds a chat picture's width in pixels (a wide chat column
@@ -423,8 +559,8 @@ func (a *App) hdcImageCol(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, src st
 }
 
 func (a *App) hdcImageIn(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, src string, maxH float32, vp ui.Rect, fit bool) {
-	url := hdcImageURL(ps.sel.Backend, src)
-	if !ps.sel.Remote {
+	url := hdcImageURLFor(ps.sel, src)
+	if !ps.sel.Remote && ps.sel.Machine == "" {
 		url = hdcImageVersioned(url, src, hdcHome())
 	}
 	// Sized for where it's drawn, at 2x: up to maxH DIPs tall and as wide as
@@ -561,7 +697,7 @@ func (a *App) hdcItemView(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, it *he
 			a.hdcNotice(c, p, ps, it)
 		}
 	case herdr.KindRecap:
-		a.hdcRecap(c, p, it.Text)
+		a.hdcRecap(c, p, it.Text, it.Ask)
 	case herdr.KindTeammate:
 		a.hdcTeammate(c, p, ps, it)
 	}
@@ -623,7 +759,7 @@ func (a *App) hdcUserBubble(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, it *
 				}
 				defer a.findMD(&md.user, it.ID, "u")() // hdc_find.go
 				defer a.hdcCiteMarkMD(c, p, ps, &md.user, it.ID)()
-				markdown.View(c, hdcLinkedMarkdown(rest), &md.user)
+				markdown.View(c, hdcUserLinkedMarkdown(rest), &md.user)
 			})
 			if shown == "" && !cited {
 				bubble.Hidden(true)
@@ -688,8 +824,12 @@ func (a *App) hdcAssistant(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id, t
 	}
 	col.Children(func() {
 		shown := text
-		if ps.sel != nil && !ps.sel.Remote {
-			shown = hdcReplyLinkedIn(text, a.hdcLinkDirs(ps.sel), hdcHome()) // hdc_filelinks.go; a lead's threads' folders too (lead_filelinks.go)
+		if ps.sel != nil {
+			if ps.sel.Remote || ps.sel.Machine != "" {
+				shown = hdcRemoteReplyLinked(text)
+			} else {
+				shown = hdcReplyLinkedIn(text, a.hdcLinkDirs(ps.sel), hdcHome()) // hdc_filelinks.go; a lead's threads' folders too (lead_filelinks.go)
+			}
 		}
 		if id != "" {
 			end := a.findMD(&md.reply, id, "a") // hdc_find.go
@@ -753,7 +893,7 @@ func hdcThinkLive(ps *hdcPaneSt, it *herdr.ChatItem) (live bool, secs int) {
 	if i < 0 {
 		return false, 0
 	}
-	working := ps.sel != nil && ps.sel.Pane.AgentStatus == "working"
+	working := ps.sel != nil && ps.sel.Pane.AgentStatus == "working" && !ps.send.held
 	if i == len(items)-1 {
 		return working, 0
 	}
@@ -878,6 +1018,10 @@ func (a *App) hdcNotice(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, it *herd
 		a.hdcNoticeEvent(c, p, ps, it, ev)
 		return
 	}
+	if sum := strings.TrimSpace(it.Summary); sum != "" {
+		a.hdcCompacted(c, p, ps, it.ID, body, sum)
+		return
+	}
 	if len([]rune(body)) <= 80 && !strings.Contains(body, "\n") {
 		fg := p.MutedForeground.Alpha(.8)
 		ui.Row(c.Key("divider")).FillWidth().AlignItems(ui.Center).Gap(9.75).Padding(1.625, 0).Children(func() {
@@ -912,6 +1056,38 @@ func (a *App) hdcNotice(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, it *herd
 		if long && b.Clicked() {
 			hdcToggle(ps, id)
 		}
+	})
+}
+
+// hdcCompacted is a compaction that wrote down its summary: the marker's line,
+// with the summary, often pages of it, under it until it is asked for.
+func (a *App) hdcCompacted(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, itemID, body, summary string) {
+	id := "notice:" + itemID
+	open := ps.open[id]
+	ui.Column(c.Key("compacted")).FillWidth().Children(func() {
+		b := ui.ButtonBase(c.Key("btn")).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(9.75).Padding(1.625, 0).Label(body)
+		fg := p.MutedForeground.Alpha(.8)
+		if b.Hovered() {
+			fg = p.Foreground
+		}
+		fg = fadeColor(b, "fg", fg, hoverDuration)
+		b.Children(func() {
+			ui.Box(c).Height(1).Grow(1).Gradient(p.Border.Alpha(0), p.Border, 90)
+			ui.Row(c).Gap(4.875).AlignItems(ui.Center).MaxWidthPercent(70).Shrink(1).Children(func() {
+				ui.Text(c, body).FontSize(11.5).TextColor(fg).SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
+				hdcChevron(c, "chev", open, 9.75, fg)
+			})
+			ui.Box(c).Height(1).Grow(1).Gradient(p.Border, p.Border.Alpha(0), 90)
+		})
+		if b.Clicked() {
+			hdcToggle(ps, id)
+		}
+		hdcReveal(c, "reveal", open, func() {
+			md := a.hdcMarkdown(p)
+			ui.Column(c).FillWidth().Margin(6.5, 0, 0, 0).Radius(10).Border(1, p.Border.Alpha(.6)).Padding(8.125, 11).Selectable().Children(func() {
+				markdown.View(c, summary, &md.note)
+			})
+		})
 	})
 }
 
@@ -1202,14 +1378,19 @@ func hdcCommandOutput(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, it *herdr.
 	})
 }
 
-func (a *App) hdcRecap(c *ui.Context, p *theme.Palette, text string) {
+func (a *App) hdcRecap(c *ui.Context, p *theme.Palette, text, ask string) {
 	md := a.hdcMarkdown(p)
 	ui.Column(c.Key("recap")).FillWidth().Radius(radiusXl).Border(1, p.Border.Alpha(.6)).Background(p.Muted.Alpha(.4)).Padding(8.125, 11.375).Children(func() {
 		ui.Row(c).Gap(4.875).AlignItems(ui.Center).Margin(0, 0, 3.25, 0).Children(func() {
 			ui.Icon(c, hdciHistory).Size(11.375, 11.375).TextColor(p.MutedForeground)
 			ui.Text(c, i18n.T("herdr.chat.recap", "Recap")).FontSize(11).FontWeight(500).TextColor(p.MutedForeground)
 		})
-		ui.Column(c).Selectable().Children(func() { markdown.View(c, strings.TrimSpace(text), &md.note) })
+		ui.Column(c).Selectable().Children(func() {
+			if ask != "" {
+				ui.Text(c, i18n.T("herdr.chat.recapAsk", "Original request: {{ask}}", "ask", ask)).FontSize(12.5).LineHeight(1.55).TextColor(p.MutedForeground).TextAlign(ui.Start).FillWidth().Margin(0, 0, 4.875, 0)
+			}
+			markdown.View(c, strings.TrimSpace(text), &md.note)
+		})
 	})
 }
 
@@ -1963,7 +2144,13 @@ func (a *App) hdcStepsGroup(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, item
 // it takes them in. The stack RISEs in and out (in the flow, with what it
 // showed last); a message comes as ITEM and goes popLayout, out of the
 // flow at once, while the others slide over (layout="position").
-func (a *App) hdcQueuedStack(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, queued []herdr.QueuedMessage) {
+func (a *App) hdcQueuedStack(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, st *herdr.ChatState, queued []herdr.QueuedMessage) {
+	// A message shown as sent till now goes on from there, and one the
+	// transcript has now is there, not here as well (hdc_sendmotion.go).
+	key := func(q herdr.QueuedMessage) string { return st.ShownAs(q.ID) }
+	fromSent := func(q herdr.QueuedMessage) bool { return ps.send.wasRow(key(q)) }
+	in := ps.takenIn(st)
+	taken := func(q herdr.QueuedMessage) bool { return in[herdr.SendKey(q.Text)] > 0 }
 	var lists [][]herdr.QueuedMessage
 	if len(queued) > 0 {
 		lists = append(lists, queued)
@@ -1974,13 +2161,18 @@ func (a *App) hdcQueuedStack(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, que
 	ps.queuedSeen = true
 	for _, l := range hdcKeep(c, &ps.queuedKept, lists, func([]herdr.QueuedMessage) string { return "queued" }, hdcLeaveD) {
 		queued, leaving := l.V, l.Leaving
+		if leaving && !slices.ContainsFunc(queued, func(q herdr.QueuedMessage) bool { return !taken(q) }) {
+			continue
+		}
+		handed := len(queued) > 0 && fromSent(queued[0])
 		stack := ui.Column(c.Key("queued")).FillWidth().AlignItems(ui.End).Gap(4.875).Padding(0, 0, 0, 39)
-		hdcMoPlay(stack, hdcMoRise, leaving, false, animate)
+		hdcMoPlay(stack, hdcMoRise, leaving, false, animate && !handed)
 		fresh := ui.Local(stack, hdcQueuedStK{}, func() bool { return true })
-		inner := !*fresh // the messages there with the stack come with it
+		first := *fresh
+		inner := !first // the messages there with the stack come with it
 		*fresh = false
-		kept := hdcKeepOn(c, stack, queued, func(q herdr.QueuedMessage) string { return q.ID }, hdcLeaveD)
-		keys := make([]string, 0, len(kept))
+		kept := hdcKeepOn(c, stack, queued, key, hdcLeaveD)
+		keys := append(make([]string, 0, len(kept)+1), hdcQueuedHead)
 		for _, k := range kept {
 			if !k.Leaving {
 				keys = append(keys, k.Key)
@@ -1989,26 +2181,54 @@ func (a *App) hdcQueuedStack(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, que
 		// The view follows the end of a transcript taller than the pane:
 		// the stack stands on the bottom, so the messages before one that
 		// left come down to close ranks. A shorter one stands on its top.
-		flip := hdcFlipOn(c, stack, keys, ps.following && ps.scroll.MaxY > 0).Inset(39, 0)
+		// One that stands on its foot stays there as the chat above it moves.
+		foot := ps.following && ps.scroll.MaxY > 0
+		ps.scroll.FollowTail = foot
+		flip := hdcFlipOn(c, stack, keys, foot).Inset(39, 0)
 		stack.Children(func() {
-			ui.Row(c.Key("head")).Gap(3.25).AlignItems(ui.Center).Children(func() {
+			head := ui.Row(c.Key("head")).Gap(3.25).AlignItems(ui.Center)
+			// The message the agent took in goes up over the head, which is
+			// out of its way meanwhile.
+			passed := ps.send.passed(kept, taken)
+			if v := hdcHandover(head, first && handed) * hdcQueuedHeadIn(head, passed); v < 1 {
+				head.Opacity(v)
+			}
+			flip.Item(head, hdcQueuedHead, false, 4.875)
+			head.Children(func() {
 				ui.Icon(c, hdciClock).Size(9.75, 9.75).TextColor(p.MutedForeground)
 				ui.Text(c, hdcPlural("herdr.chat.queued", "Queued", "{{count}} queued", len(queued))).FontSize(11.5).FontWeight(500).TextColor(p.MutedForeground)
 				if !leaving {
 					a.hdcQueuedSendNow(c, p, ps, queued)
+					a.hdcQueuedEdit(c, p, ps, queued)
 				}
 			})
+			row := float32(0) // how far below the first bubble the next one stood
 			for _, k := range kept {
-				b := ui.Column(c.Key("q:"+k.Key)).MaxWidthPercent(100).Radius(13).Border(1, p.Border.Alpha(.7)).Background(p.Background.Alpha(.8)).
+				if k.Leaving && taken(k.V) {
+					continue
+				}
+				b := ui.Column(c.Key("q:"+k.Key)).MaxWidthPercent(100).Radius(13).
 					Padding(6.5, 9.75).TransformOrigin(1, .5)
-				hdcMoPlay(b, hdcMoItem, k.Leaving, flip.Held(k.Key), inner)
+				sent := fromSent(k.V)
+				// From the bubble it was sent in to the one it waits in.
+				v := hdcHandover(b, sent)
+				if v < 1 && sent && handed {
+					b.Translate(0, (row-hdcQueuedLift)*(1-v))
+				}
+				row += ps.send.rows[k.Key].h + 18 - hdcQueuedChip
+				b.Border(1, p.Muted.Mix(p.Border.Alpha(.7), v)).Background(p.Muted.Mix(p.Background.Alpha(.8), v))
+				mo := hdcMoItem
+				if len(keys) > 2 {
+					mo.Delay = hdcQueuedRoom
+				}
+				hdcMoPlay(b, mo, k.Leaving, flip.Held(k.Key), inner && !sent)
 				if k.Leaving {
 					hdcPopOut(b, stack, true)
 				} else {
 					flip.Item(b, k.Key, false, 4.875)
 				}
 				b.Children(func() {
-					ui.Text(c, hdcDisplayQueued(k.V.Text)).FontSize(13).TextColor(p.MutedForeground).MaxLines(3).Ellipsis("…")
+					ui.Text(c, hdcDisplayQueued(k.V.Text)).FontSize(13).TextColor(p.Foreground.Mix(p.MutedForeground, v)).MaxLines(3).Ellipsis("…")
 				})
 			}
 		})
@@ -2016,15 +2236,19 @@ func (a *App) hdcQueuedStack(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, que
 	}
 }
 
-// hdcQueuedSendNow is the queued stack's Send now: Claude Code's send-now
-// key, so what waits goes in at the agent's next step rather than after its
-// turn (Discord: xy). Once pressed it rests while the same messages wait —
+// hdcQueuedSendNow is the queued stack's Send now: the agent's own send-now
+// key (herdr.SendNowKeys), so what waits goes in at its next step rather than
+// after its turn (Discord: xy, xiaoyumuxi). Once pressed it rests while the same messages wait —
 // a second press would only send the key again — and for at most
 // hdcQueuedSendRest; the stack goes when the transcript says they were
 // taken in.
 func (a *App) hdcQueuedSendNow(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, queued []herdr.QueuedMessage) {
 	sel := ps.sel
-	if sel == nil || sel.Pane.Agent != "claude" {
+	if sel == nil {
+		return
+	}
+	keys := herdr.SendNowKeys(sel.Pane.Agent, queued)
+	if keys == nil {
 		return
 	}
 	var ids strings.Builder
@@ -2032,22 +2256,11 @@ func (a *App) hdcQueuedSendNow(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, q
 		ids.WriteString(q.ID)
 		ids.WriteByte(0)
 	}
-	resting := !ps.queuedSendAt.IsZero() && ps.queuedSendIDs == ids.String() && time.Since(ps.queuedSendAt) < hdcQueuedSendRest
-	ui.Text(c, "·").FontSize(11.5).TextColor(p.MutedForeground.Alpha(.6))
-	b := ui.ButtonBase(c.Key("send-now")).AlignItems(ui.Center)
-	fg := p.MutedForeground
-	if b.Hovered() && !resting {
-		fg = p.Foreground
-	}
-	fg = fadeColor(b, fgKey{}, fg, hoverDuration)
-	if resting {
-		b.Opacity(.5)
+	resting := ps.queuedTaking || !ps.queuedSendAt.IsZero() && ps.queuedSendIDs == ids.String() && time.Since(ps.queuedSendAt) < hdcQueuedSendRest
+	if resting && !ps.queuedTaking {
 		c.After(hdcQueuedSendRest - time.Since(ps.queuedSendAt))
 	}
-	b.Children(func() {
-		ui.Text(c, i18n.T("herdr.chat.sendQueuedNow", "Send now")).FontSize(11.5).FontWeight(500).TextColor(fg)
-	})
-	if !b.Clicked() || resting {
+	if !hdcQueuedAct(c, p, "send-now", i18n.T("herdr.chat.sendQueuedNow", "Send now"), resting) {
 		return
 	}
 	ps.queuedSendAt, ps.queuedSendIDs = time.Now(), ids.String()
@@ -2055,7 +2268,7 @@ func (a *App) hdcQueuedSendNow(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, q
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctxOrBg(), 10*time.Second)
 		defer cancel()
-		if err := sel.Backend.SendKeys(ctx, sel.Pane.ID, herdr.SendQueuedNowKeys...); err != nil {
+		if err := sel.Backend.SendKeys(ctx, sel.Pane.ID, keys...); err != nil {
 			a.update(func() {
 				ps.queuedSendAt = time.Time{}
 				headline, _ := uxSplitError(err.Error())
@@ -2066,5 +2279,5 @@ func (a *App) hdcQueuedSendNow(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, q
 }
 
 // hdcQueuedSendRest is the longest Send now rests after a press while the
-// same messages still wait, so a key Claude Code missed can be sent again.
+// same messages still wait, so a key the agent missed can be sent again.
 const hdcQueuedSendRest = 10 * time.Second

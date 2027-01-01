@@ -198,6 +198,13 @@ func (s *Service) cancelRebuild(w http.ResponseWriter, r *http.Request, _ []byte
 type memRow struct{ id, content string }
 
 func (s *Service) rebuild(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+	if s.ovActive() {
+		o := jsonx.NewObject()
+		o.Set("success", false)
+		o.Set("error", "Embedding rebuild is not supported when memory.source is openviking")
+		httpx.JSON(w, r, 400, o)
+		return nil
+	}
 	rb := s.Rebuild
 	if !rb.owned() || s.DB == nil || s.DB() == nil {
 		return httpx.ErrDefer
@@ -311,7 +318,6 @@ func (rb *Rebuild) run(ctx context.Context, db *sql.DB, p *embeddings.Provider, 
 	if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS memory_embeddings`); err != nil {
 		return err.Error(), false
 	}
-	invalidateEmbedCache()
 	if _, err := db.ExecContext(ctx, `
                 CREATE VIRTUAL TABLE memory_embeddings USING vec0(
                     memory_id TEXT PRIMARY KEY,

@@ -31,7 +31,9 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"github.com/yetone/alma/server-go/internal/fsanswer"
 	"github.com/yetone/alma/server-go/internal/fswatch"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/mcpclient"
@@ -317,7 +319,9 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 			msg, _ = jsonx.Parse([]byte(raw.String))
 		}
 		s.titles.ScheduleSendTitle(ctx, in.ThreadID, msg)
-		s.titles.ReviveOnSend(ctx, in.ThreadID)
+		// A send with a source is a routine's own prompt, a channel's or an
+		// automation's, not the person's in the app.
+		s.titles.ReviveOnSend(ctx, in.ThreadID, !e.Sourced())
 	}
 
 	// prepareTurn's first write: the thread is generating (and on the
@@ -328,11 +332,20 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 	// to startup's reset, as a Node that dies in prepare does.
 	// A stop that came first (threads/idleprep.go) skips it: the build
 	// ends here and the driver starts nothing.
-	mark := func() { s.idleGenerating(ctx, db, in.ThreadID, e.Model) }
+	mark := func() { s.idleGenerating(ctx, db, in.ThreadID, e.Model, e.Facts.StandIn) }
 	if in.Guard == nil {
 		mark()
 	} else if !in.Guard(mark) {
 		return "", nil, nil, "stopped during prepare"
+	}
+
+	// A folder of a locked Mac whose reads never return (#585): prepareTurn
+	// ends the turn with the reason, where the snapshot, the prompt and the
+	// tools would each wait for ever.
+	if !provision {
+		if dir := idleFolder(ctx, db, in.ThreadID); dir != "" && !fsanswer.Answers(dir, folderWait) {
+			return "", nil, nil, "the workspace does not answer"
+		}
 	}
 
 	// prepareTurn's workspace step: the first message of a thread whose
@@ -349,7 +362,7 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 		}
 	}
 
-	p, drop, why := s.idleRequest(ctx, db, in.ThreadID, e)
+	p, drop, why := s.idleRequest(ctx, db, in.ThreadID, e, in.RowID)
 	if why != "" {
 		return "", nil, drop, why
 	}
@@ -377,7 +390,7 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 // prepareTurnRequest: the analyses, the prompt, the tools and the composed
 // turn_run for the entered send e. It runs once per attempt: the send's
 // first, and each retry the Node-less shell starts (idleRetry, G25).
-func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e turnprep.EnteredSend) (p *nodebridge.TurnPrepareResponse, drop func(), why string) {
+func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e turnprep.EnteredSend, rowIDs ...string) (p *nodebridge.TurnPrepareResponse, drop func(), why string) {
 	id := fmt.Sprintf("%s:gi%d", threadID, idleSeq.Add(1))
 	drop = func() {
 		s.prepReqs.Take(id)
@@ -387,7 +400,11 @@ func (s *Server) idleRequest(ctx context.Context, db *sql.DB, threadID string, e
 	s.noteEntered(id, e)
 
 	// turn_analyses (Node's runPreTurnAnalyses frame), its progress broadcast.
-	a, why := s.analysesInputs(ctx, db, threadID, e, jsonx.NewObject())
+	frame := jsonx.NewObject()
+	if len(rowIDs) > 0 && strings.TrimSpace(rowIDs[0]) != "" {
+		frame.Set("userMessageRowId", rowIDs[0])
+	}
+	a, why := s.analysesInputs(ctx, db, threadID, e, frame)
 	if why != "" {
 		return fail("analyses: " + why)
 	}
@@ -559,6 +576,24 @@ func (s *Server) idleSnapshot(ctx context.Context, path, rowID string) {
 			log.Printf("[Snapshot] user message %s: snapshotId: %v", rowID, err)
 		}
 	})
+}
+
+// folderWait is how long a turn waits here for its workspace to answer. Then
+// Node takes it, waits another 12 s (somebody at the Mac may press Allow) and
+// ends the turn with the reason (electron/folder-answers.ts).
+const folderWait = 3 * time.Second
+
+// idleFolder is the local folder a thread's turn works in, "" for none or a
+// remote one.
+func idleFolder(ctx context.Context, db *sql.DB, threadID string) string {
+	var path, host sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT w."path", w."remote_host_id" FROM "chat_threads" t JOIN "workspaces" w
+		ON w."id" = CASE WHEN t."enable_artifacts" <> 0 AND COALESCE(t."artifact_workspace_id", '') <> '' THEN t."artifact_workspace_id" ELSE t."workspace_id" END
+		WHERE t."id" = ?`, threadID).Scan(&path, &host)
+	if err != nil || host.String != "" {
+		return ""
+	}
+	return path.String
 }
 
 // idleWorkspaceWhy is why prepareTurn's workspace step needs Node for the

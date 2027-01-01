@@ -40,7 +40,16 @@ final class ListRowsBuiltTests: XCTestCase {
         window.rootViewController = UIHostingController(rootView: ThreadsView().environment(app))
         window.makeKeyAndVisible()
         window.layoutIfNeeded()
-        defer { window.isHidden = true }
+        // Her face's page goes with this list, not a minute later under
+        // the next test.
+        MascotPage.patience = .milliseconds(100)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            let end = Date().addingTimeInterval(5)
+            while MascotPage.row != nil, Date() < end { settle(0.1) }
+            MascotPage.patience = .seconds(60)
+        }
         try body(app, agents, window)
     }
 
@@ -84,6 +93,34 @@ final class ListRowsBuiltTests: XCTestCase {
         }
     }
 
+    private func tallest(in view: UIView) -> UICollectionView? {
+        let here = view as? UICollectionView
+        return ([here].compactMap { $0 } + view.subviews.compactMap { tallest(in: $0) }).max { $0.contentSize.height < $1.contentSize.height }
+    }
+
+    /// The pill that stands in for Needs You comes and goes as a finger takes
+    /// the list over its end: the pill's own affair, not one for every row
+    /// (postmortem 689).
+    func testPassingNeedsYouBuildsOnlyTheRowsComingIn() throws {
+        try withPhone(threads: chats(20, groups: false), tabs: 480) { app, _, window in
+            settle(1)
+            app.requestedThreadId = AgentRoute.home
+            settle(1.5); window.layoutIfNeeded()
+            let list = try XCTUnwrap(tallest(in: window))
+            XCTAssertGreaterThan(list.contentSize.height, 2000, "the agents list isn't on screen")
+            @MainActor func go(_ y: CGFloat) -> Int {
+                let from = BodyStats.agentRows
+                list.setContentOffset(CGPoint(x: 0, y: y - list.adjustedContentInset.top), animated: false)
+                settle(0.5)
+                return BodyStats.agentRows - from
+            }
+            _ = go(500); _ = go(0)
+            let passes = (0..<3).flatMap { _ in [go(500), go(0)] }
+            print("LISTROWS over the tray: \(passes)")
+            XCTAssertLessThan(passes.max() ?? 0, 8, "passing Needs You made the rows again")
+        }
+    }
+
     // MARK: - Lines
 
     private func tab(_ id: String) -> HerdrTab { HerdrSnapshot(DuoSideSwitchCostTests.bigSnapshot(tabs: 12)).tab(id)! }
@@ -112,11 +149,31 @@ final class ListRowsBuiltTests: XCTestCase {
         let kids = KidVisibility(total: 2, shown: [pane("p5"), pane("p6")], folded: 0, hidden: 0, parentFolded: false)
         // a, its two agents, b, c.
         let lines = AgentLine.of(tab("t1"), id: "a", kids: kids) + AgentLine.of(tab("t2"), id: "b", kids: .empty) + AgentLine.of(tab("t3"), id: "c", kids: .empty)
-        func move(_ from: Int, _ to: Int) -> [Int] { let m = AgentLine.chatMove(lines, from: [from], to: to); return Array(m.from) + [m.to] }
+        func move(_ from: Int, _ to: Int) -> [Int] { let m = AgentLine.chatMove(lines, from: [from], to: to, in: ["t1", "t2", "t3"].map(tab)); return Array(m.from) + [m.to] }
         XCTAssertEqual(move(4, 0), [2, 0], "c to the top")
         XCTAssertEqual(move(4, 2), [2, 1], "c let go among a's agents lands after a")
         XCTAssertEqual(move(0, 5), [0, 3], "a to the end")
         XCTAssertEqual(move(3, 5), [1, 3], "b to the end")
-        XCTAssertTrue(AgentLine.chatMove(lines, from: [1], to: 5).from.isEmpty, "an agent's row doesn't move")
+        XCTAssertTrue(AgentLine.chatMove(lines, from: [1], to: 5, in: ["t1", "t2", "t3"].map(tab)).from.isEmpty, "an agent's row doesn't move")
+    }
+
+    /// The chats of an Alma chat stand together under its row, folded away or
+    /// not; a drag still says where among herdr's own order (Discord: jym).
+    func testADragPastAnAlmaLeadsRowKeepsHerdrsOrder() {
+        // herdr's order: t1 (the lead's), t2, t3 (the lead's), t4. Shown:
+        // the lead's row, t1, t3, t2, t4.
+        let tabs = ["t1", "t2", "t3", "t4"].map(tab)
+        let lead = AgentAlmaLead(id: "T", title: "Ship it", panes: [])
+        func head(open: Bool) -> AgentLine { AgentLine(id: "lead", tab: tabs[0], kids: .empty, kind: .lead(lead, 2, .init(open: open)), depth: nil) }
+        func chat(_ i: Int) -> [AgentLine] { AgentLine.of(tabs[i], id: "c\(i)", kids: .empty) }
+        let open = [head(open: true)] + chat(0) + chat(2) + chat(1) + chat(3)
+        func move(_ lines: [AgentLine], _ from: Int, _ to: Int) -> [Int] { let m = AgentLine.chatMove(lines, from: [from], to: to, in: tabs); return Array(m.from) + [m.to] }
+        XCTAssertEqual(move(open, 4, 0), [3, 0], "t4 above the lead's row: to the top")
+        XCTAssertEqual(move(open, 4, 3), [3, 1], "t4 let go above t2")
+        XCTAssertEqual(move(open, 3, 5), [1, 4], "t2 to the end")
+        let folded = [head(open: false)] + chat(1) + chat(3)
+        XCTAssertEqual(move(folded, 2, 0), [3, 0], "above the folded lead: before its first chat")
+        XCTAssertEqual(move(folded, 2, 1), [3, 1], "t4 above t2")
+        XCTAssertTrue(AgentLine.chatMove(folded, from: [0], to: 3, in: tabs).from.isEmpty, "the lead's row doesn't move")
     }
 }

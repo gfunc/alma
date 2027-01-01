@@ -129,10 +129,12 @@ func TestHealthAndSettingsDuringStartupSteps(t *testing.T) {
 
 	// A GET /api/settings arriving during this window must wait briefly and
 	// succeed with 200 as soon as markStartupDone enables early serving.
+	settingsReq := httptest.NewRequest(http.MethodGet, "http://192.0.2.1:23001/api/settings", nil)
+	settingsReq.RemoteAddr = "192.0.2.1:1234"
 	settingsDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		rw := httptest.NewRecorder()
-		s.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/settings", nil))
+		s.ServeHTTP(rw, settingsReq)
 		settingsDone <- rw
 	}()
 	time.Sleep(40 * time.Millisecond)

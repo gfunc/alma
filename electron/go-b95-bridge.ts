@@ -15,6 +15,7 @@
 //                               the sends Go made, in order
 //   {op:'connected', brand}  → restartFeishuBot (a connect flow finished)
 //   {op:'stop', brand}       → stop and drop the brand's bridge (disconnect)
+//   {op:'wecom-transcribe', path, skipCloud?} → {text} for Go's WeCom voice hook (cloud then downloaded local whisper)
 //
 // POST /__alma_go/weixin
 //   {op:'prepare'}           → the bridge (lazily, as /api/weixin/qrcode did)
@@ -71,7 +72,7 @@ function bridgeState(d: B95Deps, brand: FeishuBrandName) {
     return { bot: true, profileArgs: bot.getProfileArgs() };
 }
 
-function done(d: B95Deps, b: Record<string, any>) {
+function done(d: B95Deps, b: Record<string, unknown>) {
     const bot = d.feishuBridge(brandOf(b.brand))?.getBotForGo();
     if (!bot) return {};
     for (const r of Array.isArray(b.records) ? b.records : []) {
@@ -88,7 +89,7 @@ function done(d: B95Deps, b: Record<string, any>) {
 export function registerB95GoBridge(app: express.Express, authorized: (req: express.Request) => boolean, deps: B95Deps): void {
     app.post('/__alma_go/feishu', async (req, res) => {
         if (!authorized(req)) return res.status(403).end();
-        const b = (req.body ?? {}) as Record<string, any>;
+        const b = (req.body ?? {}) as Record<string, unknown>;
         try {
             switch (b.op) {
                 case 'env':
@@ -103,6 +104,37 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
                 case 'stop':
                     await deps.stopFeishu(brandOf(b.brand));
                     return res.json({});
+                case 'wecom-transcribe': {
+                    const ac = new AbortController();
+                    const onClose = () => {
+                        if (!res.writableEnded) ac.abort();
+                    };
+                    res.on('close', onClose);
+                    const audioPath = str(b.path);
+                    if (!audioPath) {
+                        res.off('close', onClose);
+                        return res.json({ text: '' });
+                    }
+                    try {
+                        const { runWecomTranscribe } = await import('./wecom-transcribe');
+                        const { transcribeFeishuAudioCloud, transcribeFeishuAudioLocal } = await import('./channels/feishu-bot');
+                        const { databaseService } = await import('./database-sqlite');
+                        const text = await runWecomTranscribe(audioPath, {
+                            skipCloud: b.skipCloud === true,
+                            signal: ac.signal,
+                            cloud: p => transcribeFeishuAudioCloud(p),
+                            local: (p, model, language) => transcribeFeishuAudioLocal(p, model, language, ac.signal),
+                            whisper: () => {
+                                const row = databaseService.getSettings();
+                                const parsed = row ? (JSON.parse(row.settingsData) as { whisper?: { model?: string; language?: string } }) : {};
+                                return { model: parsed.whisper?.model || 'base', language: parsed.whisper?.language || 'auto' };
+                            },
+                        });
+                        return res.json({ text });
+                    } finally {
+                        res.off('close', onClose);
+                    }
+                }
             }
             res.status(400).json({ error: 'unknown op' });
         } catch (e) {
@@ -112,7 +144,7 @@ export function registerB95GoBridge(app: express.Express, authorized: (req: expr
 
     app.post('/__alma_go/weixin', async (req, res) => {
         if (!authorized(req)) return res.status(403).end();
-        const b = (req.body ?? {}) as Record<string, any>;
+        const b = (req.body ?? {}) as Record<string, unknown>;
         try {
             switch (b.op) {
                 case 'prepare': {

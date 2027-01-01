@@ -475,6 +475,9 @@ func presendOriginalTokens(orig float64, rows []any) float64 {
 			f, _ := usage.Val(k).(float64)
 			return f
 		}
+		if ct := num("contextTokens"); ct > 0 {
+			return math.Max(orig, ct)
+		}
 		return math.Max(orig, computeTotalContextTokens(num("inputTokens"), num("outputTokens"), num("cachedInputTokens")))
 	}
 	return orig
@@ -574,7 +577,7 @@ func (t *turn) presendPersist(ctx context.Context, threadID string, res *UICompa
 	call.Set("compactedMessageCount", res.CompactedMessageCount)
 	call.Set("originalTokens", orig)
 	call.Set("compactedTokens", w.comp)
-	clues, err := t.r.persistCompaction(ctx, jsonx.Marshal(w.body))
+	clues, err := t.r.persistCompaction(ctx, threadID, jsonx.Marshal(w.body))
 	if t.nodeLess() {
 		// Node holds no side of the turn to take the call: the post-commit
 		// indexing and the broadcasts are Go's (the idle driver's turns).
@@ -610,10 +613,13 @@ func (t *turn) presendPersist(ctx context.Context, threadID string, res *UICompa
 	return nil
 }
 
-// persistCompaction is PersistCompaction, or Node's when unset.
-func (r *Runner) persistCompaction(ctx context.Context, body []byte) ([]string, error) {
+// persistCompaction writes via PersistCompaction when set, running PreCompact first.
+func (r *Runner) persistCompaction(ctx context.Context, threadID string, body []byte) ([]string, error) {
 	if r.PersistCompaction == nil {
 		return nil, errPresendNode
+	}
+	if r.PreCompact != nil {
+		r.PreCompact(threadID)
 	}
 	return r.PersistCompaction(ctx, r.DB(), body)
 }
@@ -625,11 +631,11 @@ func (t *turn) presendGenerating(ctx context.Context, model string) error {
 	if t.isAborted() {
 		return nil // the stop wrote the thread idle (see presend)
 	}
-	// A backup model (fallback.go) answers this turn only: the thread keeps
-	// the model it was given, and its next turn tries that one first.
-	backup := t.backupModel() != ""
+	// A backup model (fallback.go) or a stand-in answers this turn only: the
+	// thread keeps the model it was given, and its next turn tries that first.
+	once := t.backupModel() != "" || t.p.GoEntered != nil && t.p.GoEntered.StandIn
 	set, args := "model = ?, ", []any{model, jsISO(time.Now()), threadID}
-	if backup {
+	if once {
 		set, args = "", args[1:]
 	}
 	if _, err := t.r.DB().ExecContext(ctx, `UPDATE chat_threads SET is_generating = 1, `+set+`updated_at = ? WHERE id = ?`, args...); err != nil {
@@ -639,7 +645,7 @@ func (t *turn) presendGenerating(ctx context.Context, model string) error {
 	ev.Set("id", threadID)
 	ev.Set("isGenerating", true)
 	ev.Set("model", model)
-	if backup {
+	if once {
 		ev.Set("ephemeralModel", true)
 	}
 	if err := t.r.Threads.Broadcast(ctx, "thread_generating", broadcastData(ev), nil); err != nil {

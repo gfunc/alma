@@ -70,6 +70,10 @@ func (r *Runner) ServeCompactManual(w http.ResponseWriter, req *http.Request) {
 		refuse()
 		return
 	}
+	// Node persists manual compaction itself, so PreCompact runs before summary generation.
+	if r.PreCompact != nil {
+		r.PreCompact(body.ThreadID)
+	}
 	tag := "[ManualCompact]"
 	if body.Purpose == "token-limit" {
 		tag = "[TokenLimit:Compact]"

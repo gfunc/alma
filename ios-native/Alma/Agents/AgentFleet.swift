@@ -140,14 +140,25 @@ struct AgentFleet {
 
     let members: [Member]
 
+    /// What each computer showed, by its id, for a list that must not move
+    /// just now (ListHold); nil: as it is.
+    var held: [String: HerdrSnapshot]?
+
     init(_ members: [Member]) { self.members = members }
+
+    private func shown(_ m: Member) -> HerdrSnapshot { held?[m.id] ?? m.model.snapshot }
+
+    /// Each computer's agents as they are now, to be `held` later.
+    var snapshots: [String: HerdrSnapshot] {
+        Dictionary(members.map { ($0.id, $0.model.snapshot) }, uniquingKeysWith: { a, _ in a })
+    }
 
     /// Every listed computer's workspaces, tabs and panes, in the members'
     /// order. Merged on each read: a page reads it once per update.
     /// Single local computer fast path avoids allocating arrays or checking mirrors.
     var snapshot: HerdrSnapshot {
-        if members.count == 1, members[0].scope == nil { return members[0].model.snapshot }
-        return .merged(members.map { ($0.scope, $0.model.snapshot) }).without(mirrored)
+        if members.count == 1, members[0].scope == nil { return shown(members[0]) }
+        return .merged(members.map { ($0.scope, shown($0)) }).without(mirrored)
     }
 
     /// Panes another listed computer serves as its own, by the ids the list
@@ -162,14 +173,14 @@ struct AgentFleet {
         guard many else { return [] }
         var own: [String: String] = [:]
         for m in members where m.model.connected && m.model.live && m.model.herdrOnline {
-            for p in m.model.snapshot.panes {
+            for p in shown(m).panes {
                 if let k = p.meshKey, k.own { own[k.key] = m.id }
             }
         }
         guard !own.isEmpty else { return [] }
         var out = Set<String>()
         for m in members {
-            for p in m.model.snapshot.panes {
+            for p in shown(m).panes {
                 guard let k = p.meshKey, !k.own, let owner = own[k.key], owner != m.id else { continue }
                 out.insert(HerdrScope.scoped(p.id, m.scope))
             }
@@ -224,7 +235,7 @@ struct AgentFleet {
     var needsYou: [HerdrPane] {
         // Stable: each computer's own order within an urgency.
         let hidden = mirrored
-        let all = members.flatMap { m in m.model.needsYou.map { $0.scoped(m.scope) } }.filter { !hidden.contains($0.id) }
+        let all = members.flatMap { m in m.model.needsYou(in: shown(m)).map { $0.scoped(m.scope) } }.filter { !hidden.contains($0.id) }
         return all.enumerated().sorted { ($0.element.urgency, $0.offset) < ($1.element.urgency, $1.offset) }.map(\.element)
     }
 
@@ -275,6 +286,91 @@ struct AgentFleet {
     /// Whether the computer of this tab keeps synced Later.
     func keepsLater(_ tabID: String) -> Bool { member(for: tabID)?.model.later != nil }
 
+    /// The chats marked Done, and when; nil when no computer listed keeps
+    /// them (older Alma everywhere).
+    var doneTabs: [String: Date]? {
+        let keeping = members.filter { $0.model.doneTabs != nil }
+        guard !keeping.isEmpty else { return nil }
+        var out: [String: Date] = [:]
+        for m in keeping {
+            for (tabID, date) in m.model.doneTabs ?? [:] { out[HerdrScope.scoped(tabID, m.scope)] = date }
+        }
+        return out
+    }
+
+    /// Whether the computer of this tab keeps the chats marked Done.
+    func keepsDone(_ tabID: String) -> Bool { member(for: tabID)?.model.doneTabs != nil }
+
+    /// Scoped smart categories merged across every listed computer that supports them.
+    var smartCategories: SmartCategoriesState? {
+        let keeping = members.filter { $0.model.smartCategories != nil }
+        guard !keeping.isEmpty else { return nil }
+        if keeping.count == 1, keeping[0].scope == nil {
+            return keeping[0].model.smartCategories
+        }
+        var out = SmartCategoriesState()
+        for m in keeping {
+            guard let sc = m.model.smartCategories else { continue }
+            if sc.running { out.running = true }
+            if out.errorCode.isEmpty && !sc.errorCode.isEmpty {
+                out.errorCode = sc.errorCode
+                out.error = sc.error
+            }
+            if sc.updatedAt > out.updatedAt { out.updatedAt = sc.updatedAt }
+            for cat in sc.orderedCategories {
+                let scopedID = HerdrScope.scoped(cat.id, m.scope)
+                out.categories.append(SmartCategory(id: scopedID, name: cat.name, icon: cat.icon, description: cat.description, order: out.categories.count))
+            }
+            for (tid, asg) in sc.assignments {
+                out.assignments[HerdrScope.scoped(tid, m.scope)] = SmartAssignment(
+                    categoryId: HerdrScope.scoped(asg.categoryId, m.scope),
+                    fingerprint: asg.fingerprint,
+                    assignedAt: asg.assignedAt,
+                    locked: asg.locked
+                )
+            }
+        }
+        return out
+    }
+
+    func smartCategories(for tabID: String) -> [SmartCategory] {
+        guard let m = member(for: tabID), let sc = m.model.smartCategories else { return [] }
+        return sc.orderedCategories.map { cat in
+            SmartCategory(id: HerdrScope.scoped(cat.id, m.scope), name: cat.name, icon: cat.icon, description: cat.description, order: cat.order)
+        }
+    }
+
+    func smartCategoryID(for tabID: String) -> String? {
+        guard let m = member(for: tabID),
+              let cid = m.model.smartCategories?.assignments[HerdrScope.local(tabID)]?.categoryId,
+              !cid.isEmpty else { return nil }
+        return HerdrScope.scoped(cid, m.scope)
+    }
+
+    func loadSmartCategories() async {
+        for m in members { await m.model.loadSmartCategories() }
+    }
+
+    func classifySmartCategories(mode: String = "recluster", language: String = "") async {
+        for m in members { await m.model.classifySmartCategories(mode: mode, language: language) }
+    }
+
+    func assignSmartCategory(tabID: String, categoryID: String) async {
+        guard let m = member(for: tabID) else { return }
+        let localCat = categoryID.isEmpty ? "" : HerdrScope.local(categoryID)
+        await m.model.assignSmartCategory(tabID: HerdrScope.local(tabID), categoryID: localCat)
+    }
+
+    func renameSmartCategory(id: String, name: String) async {
+        guard let m = member(for: id) else { return }
+        await m.model.renameSmartCategory(id: HerdrScope.local(id), name: name)
+    }
+
+    func removeSmartCategory(id: String) async {
+        guard let m = member(for: id) else { return }
+        await m.model.removeSmartCategory(id: HerdrScope.local(id))
+    }
+
     /// With the computer on screen alone, worked out from the snapshot the
     /// list shows (PM-382); several computers' come from their own.
     func swarmUnder(in snapshot: HerdrSnapshot) -> [String: String] {
@@ -288,6 +384,16 @@ struct AgentFleet {
             for (k, v) in m.model.swarmUnder { out[HerdrScope.scoped(k, m.scope)] = HerdrScope.scoped(v, m.scope) }
         }
         return out
+    }
+
+    /// The Alma chats with agents in this list. Only the computer this app
+    /// has open can show one (its chats have no scope).
+    var almaLeads: [AgentAlmaLead] {
+        members.flatMap { m in
+            m.scope == nil ? m.model.almaLeads : m.model.almaLeads.map {
+                AgentAlmaLead(id: HerdrScope.scoped($0.id, m.scope), title: $0.title, panes: $0.panes.map { HerdrScope.scoped($0, m.scope) }, here: false)
+            }
+        }
     }
 
     var startable: [AgentKind] {
@@ -422,6 +528,10 @@ struct AgentFleet {
         try await member(for: tabID)?.model.setLater(HerdrScope.local(tabID), until: until)
     }
 
+    func setDone(_ tabID: String, _ done: Bool, at: Date? = nil) async throws {
+        try await member(for: tabID)?.model.setDone(HerdrScope.local(tabID), done, at: at)
+    }
+
     /// Whether the computer of this id is answering with its own snapshot:
     /// what the phone keeps about its tabs can be tidied.
     func isLive(_ id: String) -> Bool {
@@ -497,6 +607,11 @@ struct AgentFleet {
     /// Slash commands for a lazy new chat tab before its pane exists.
     func commands(_ agent: AgentKind, forWorkspace workspaceID: String, cwd: String? = nil) async -> [AgentCommand] {
         await member(for: workspaceID)?.model.commands(agent: agent.rawValue, cwd: cwd) ?? []
+    }
+
+    /// The saved prompts of the workspace's computer.
+    func prompts(forWorkspace workspaceID: String) async -> [PromptInfo]? {
+        await member(for: workspaceID)?.model.prompts()
     }
 
     /// "@" subagents / "$" skills for a lazy new chat tab before its pane exists.

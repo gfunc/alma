@@ -56,6 +56,16 @@ var d6PersonaItems = []d6PersonaItem{
 // server reads an empty file as none, so nothing changes until the user
 // writes in it.
 func (a *App) d6OpenPersona(it d6PersonaItem) {
+	if d6OVSourceOn(a) {
+		if it.dir {
+			a.openD6OVPersonaModal("memory/" + time.Now().Format("2006-01-02") + ".md")
+			return
+		}
+		if it.name == "USER.md" || it.name == "MEMORY.md" {
+			a.openD6OVPersonaModal(it.name)
+			return
+		}
+	}
 	root := d6PersonaDir()
 	if root == "" {
 		return
@@ -85,49 +95,36 @@ func (a *App) d6OpenPersona(it d6PersonaItem) {
 	}
 }
 
-// d6PersonaCard is the Persona & memory card: one row per file, each
-// with Open, then whether SOUL.md grows by itself. A remote server's files
-// are not here to open; its growing is still its own setting.
+// d6PersonaCard is the files Alma's persona is made of, one row each, then
+// whether SOUL.md grows by itself. A remote server's files are not here to
+// open; its growing is still its own setting.
 func (a *App) d6PersonaCard(c *ui.Context, p *theme.Palette, st *d6State, mounted bool) {
 	a.d6GrowthFetch(st, mounted)
-	files := len(d6PersonaItems)
-	if a.rcRemote() {
-		files = 0
+	files := d6PersonaItems
+	if a.rcRemote() && !d6OVSourceOn(a) {
+		files = nil
 	}
-	n := files
-	if st.growth != nil {
-		n++
-	}
-	if n == 0 {
+	a.d6OVPersonaModal(c, p)
+	if len(files) == 0 && st.growth == nil {
 		return
 	}
 	T := i18n.T
-	sCard(c.Key("d6-persona"), p, func() {
-		d6H3(c, p, T("settings.personal.persona", "Persona & memory"))
-		d6Divided(c, p, n, func(i int, first bool) {
-			if i == files {
-				a.d6GrowthRow(c, p, st, first)
-				return
+	sGroup(c.Key("d6-persona"), p, T("settings.personal.persona", "Persona & memory"), func() {
+		for _, it := range files {
+			name := it.name
+			if it.dir {
+				name += "/"
 			}
-			it := d6PersonaItems[i]
-			row := ui.Row(c.Key("d6-persona-"+it.key)).AlignItems(ui.Center).Gap(sgRowGapX).Padding(sgFieldY, 0)
-			if !first {
-				row.BorderWidth(1, 0, 0, 0).BorderColor(p.Border)
-			}
-			row.Children(func() {
-				ui.Row(c).Grow(1).Basis(0).MinWidth(0).AlignItems(ui.Center).Gap(sgInlineX).Children(func() {
-					d6Sm(c, p, T("settings.personal."+it.key, it.en)).Shrink(0)
-					name := it.name
-					if it.dir {
-						name += "/"
-					}
-					d6Xs(c, p, name).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0)
-				})
-				if d6SmButton(c.Key("open"), p, btnOutline, T("settings.personal.openMain", "Open"), false).Shrink(0).Clicked() {
+			sRow(c.Key("d6-persona-"+it.key), p, T("settings.personal."+it.key, it.en), "", func() {
+				ui.Text(c, name).Font(theme.FontMono).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1)
+				if sButton(c.Key("open"), p, btnOutlineSm, T("settings.personal.openMain", "Open"), false).Clicked() {
 					a.d6OpenPersona(it)
 				}
 			})
-		})
+		}
+		if st.growth != nil {
+			a.d6GrowthRow(c, p, st)
+		}
 	})
 }
 
@@ -177,7 +174,7 @@ func (a *App) persMakeMain(id string) {
 func (a *App) persMakeMainOffer(t *api.Thread) bool {
 	s := &a.sb.pers
 	return a.client != nil && t != nil && t.ID != "" && t.ID != s.id && (s.id != "" || s.none) &&
-		!a.selectMode && !sbIsCron(t) && !ux38Archived(t)
+		!a.selectMode && !sbIsRun(t) && !ux38Archived(t)
 }
 
 // persMainSet takes a new main thread into the card and the lists.
@@ -299,7 +296,7 @@ func (a *App) persMainUnused(id string) bool {
 	return t != nil && !t.IsFavorited && t.Title == api.NewThreadTitle
 }
 
-// d6PastList is the Past conversations rows under the main one: the
+// d6PastList is the conversations that were main before, folded: the
 // title, when it stopped being main, Open and Make main.
 func (a *App) d6PastList(c *ui.Context, p *theme.Palette) {
 	past := a.sb.pers.past
@@ -307,32 +304,22 @@ func (a *App) d6PastList(c *ui.Context, p *theme.Palette) {
 		return
 	}
 	T := i18n.T
-	ui.Column(c.Key("d6-past")).Gap(sgTextY).Children(func() {
-		d6Xs(c, p, T("settings.personal.past", "Past chats"))
-		d6Divided(c, p, len(past), func(i int, first bool) {
-			pt := past[i]
-			row := ui.Row(c.Key("d6-past-"+pt.ThreadID)).AlignItems(ui.Center).Gap(sgInlineX).Padding(sgFieldY, 0)
-			if !first {
-				row.BorderWidth(1, 0, 0, 0).BorderColor(p.Border)
+	sFold(c, p, "personal-past", T("settings.personal.past", "Past chats"), nil, false, func() {
+		for _, pt := range past {
+			title := pt.Title
+			if title == "" {
+				title = api.NewThreadTitle
 			}
-			row.Children(func() {
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					title := pt.Title
-					if title == "" {
-						title = api.NewThreadTitle
-					}
-					d6Sm(c, p, title).MaxLines(1).Ellipsis("…")
-					d6Xs(c, p, d6When(pt.Until))
-				})
-				if d6SmButton(c.Key("open"), p, btnOutline, T("settings.personal.openMain", "Open"), false).Shrink(0).Clicked() {
-					a.d6OpenThread(pt.ThreadID)
-				}
+			sItemRow(c, p, "d6-past-"+pt.ThreadID, sItem{name: title, sub: d6When(pt.Until), tail: func() {
 				busy := a.sb.pers.busy
-				if d6SmButton(c.Key("make"), p, btnOutline, T("settings.personal.makeMain", "Make main"), busy).Shrink(0).Clicked() && !busy {
+				if sButton(c.Key("make"), p, btnGhost, T("settings.personal.makeMain", "Make main"), busy).Clicked() && !busy {
 					a.persMakeMain(pt.ThreadID)
 				}
-			})
-		})
+				if sButton(c.Key("open"), p, btnOutlineSm, T("settings.personal.openMain", "Open"), false).Clicked() {
+					a.d6OpenThread(pt.ThreadID)
+				}
+			}})
+		}
 	})
 }
 
@@ -359,7 +346,7 @@ func (a *App) persMenuItems(c *ui.Context, p *theme.Palette, t *api.Thread, item
 	// What her row among the bots offers; it isn't drawn under her card
 	// (sbBotsListed).
 	if bot := a.botDefault(); bot != nil {
-		if item("pedit", luPencil, p.Foreground, i18n.T("settings.bots.editBotMenu", "Edit Bot…"), p.Foreground) {
+		if item("pedit", luPencil, p.Foreground, i18n.T("settings.bots.editBotMenu", "Edit bot…"), p.Foreground) {
 			a.botsOpenEditor(bot.ID)
 			close()
 		}
@@ -392,4 +379,154 @@ func (a *App) persPastSub(c *ui.Context, p *theme.Palette, fs func(ui.Element) u
 			close()
 		}
 	}
+}
+
+type d6PersonaOVEditor struct {
+	dlg        g4Dlg
+	fileName   string
+	draft      string
+	loading    bool
+	saving     bool
+	errMsg     string
+	seq        int
+	loaded     bool
+	loadFailed bool
+	version    int64
+}
+
+func d6OVSourceOn(a *App) bool {
+	if a.sw.str("memory.source") == "openviking" {
+		return true
+	}
+	if m, ok := a.settingsTree["memory"].(map[string]any); ok {
+		if src, ok := m["source"].(string); ok {
+			return src == "openviking"
+		}
+	}
+	return false
+}
+
+func d6OVEditorState(a *App) *d6PersonaOVEditor {
+	st := pageState[d6PersonaOVEditor](&a.sw, "d6-ov-persona-editor")
+	st.dlg.w = 640
+	st.dlg.maxH = 0.85
+	return st
+}
+
+func (a *App) openD6OVPersonaModal(file string) {
+	client := a.client
+	if client == nil {
+		a.showError("Server is not connected")
+		return
+	}
+	st := d6OVEditorState(a)
+	st.dlg.open = true
+	st.fileName = file
+	st.draft = ""
+	st.version = 0
+	st.loaded = false
+	st.loadFailed = false
+	st.loading = true
+	st.saving = false
+	st.errMsg = ""
+	st.seq++
+	seq := st.seq
+	go func() {
+		var res api.MemoryArchiveFile
+		var err error
+		if file == "USER.md" {
+			res, err = client.OVUserFileGet(a.ctx)
+		} else {
+			res, err = client.OVArchiveFileGet(a.ctx, file)
+		}
+		a.update(func() {
+			cur := d6OVEditorState(a)
+			if cur.seq != seq || !cur.dlg.open {
+				return
+			}
+			cur.loading = false
+			if err != nil {
+				cur.loadFailed = true
+				cur.loaded = false
+				cur.errMsg = memErr(err)
+				return
+			}
+			cur.draft = res.Content
+			cur.version = res.Version
+			cur.loaded = true
+			cur.loadFailed = false
+		})
+	}()
+}
+
+func (a *App) d6SaveOVPersonaModal() {
+	st := d6OVEditorState(a)
+	client := a.client
+	if client == nil || st.saving || st.loading || !st.loaded || st.loadFailed {
+		return
+	}
+	file, content, seq, expVer := st.fileName, st.draft, st.seq, st.version
+	st.saving = true
+	st.errMsg = ""
+	go func() {
+		var saved api.MemoryArchiveFile
+		var err error
+		if file == "USER.md" {
+			saved, err = client.OVUserFilePut(a.ctx, content, &expVer)
+		} else {
+			saved, err = client.OVArchiveFilePut(a.ctx, file, content, &expVer)
+		}
+		a.update(func() {
+			cur := d6OVEditorState(a)
+			if cur.seq != seq {
+				return
+			}
+			cur.saving = false
+			if err != nil {
+				cur.errMsg = memErr(err)
+				return
+			}
+			cur.draft = saved.Content
+			cur.version = saved.Version
+			cur.dlg.open = false
+		})
+	}()
+}
+
+func (a *App) d6OVPersonaModal(c *ui.Context, p *theme.Palette) {
+	T := i18n.T
+	st := d6OVEditorState(a)
+	a.g4Modal(c, p, "d6-ov-persona-editor", &st.dlg, false, func(panel ui.Element) {
+		title := "Edit " + st.fileName
+		if i18n.Language() == "zh" {
+			title = "编辑 " + st.fileName
+		}
+		g4DlgHeader(c, p, title, ovBilingual(
+			"Reads and saves through the server OpenViking API; the local mirror updates after OpenViking confirms.",
+			"通过服务端 OpenViking 接口读写；OpenViking 确认后才更新本地镜像。"))
+		ui.Column(c.Key("ov-modal-body")).Gap(sgStackY).Padding(0, 16, 0, 16).Children(func() {
+			if st.errMsg != "" {
+				memErrorBox(c, p, st.errMsg)
+			}
+			if st.loading {
+				ui.Text(c, T("common.loading", "Loading...")).FontSize(textSm).TextColor(p.MutedForeground)
+			} else {
+				ui.Box(c).FillWidth().Radius(radiusMd).Border(1, p.Border).Background(p.Background).Padding(6, 8).Children(func() {
+					ui.TextAreaBase(c.Key("ov-persona-area"), &st.draft).Lines(8, 20).MinHeight(220).FillWidth().
+						FontSize(textSm).TextColor(p.Foreground).Label("OV persona editor").AutoFocus()
+				})
+			}
+			ui.Row(c.Key("ov-modal-footer")).Justify(ui.End).Gap(sgIconX).Margin(sgStackY, 0, 0, 0).Children(func() {
+				if memButton(c.Key("ov-cancel"), p, memBtnOutline, memBtnSize{h: 36}, nil, 0, false, T("common.cancel", "Cancel"), st.saving).Clicked() && !st.saving {
+					st.dlg.open = false
+				}
+				if memButton(c.Key("ov-save"), p, memBtnPrimary, memBtnSize{h: 36}, nil, 0, false, T("common.save", "Save"), st.saving || st.loading || !st.loaded || st.loadFailed).Clicked() {
+					a.d6SaveOVPersonaModal()
+				}
+			})
+			if st.saving && !st.dlg.open {
+				st.dlg.open = true
+			}
+		})
+	})
 }

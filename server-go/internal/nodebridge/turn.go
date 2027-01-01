@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/turntools"
 )
 
@@ -321,6 +322,11 @@ type TurnNativeBash struct {
 	// turn: the env ones go into its shells under Env, and every one is
 	// masked out of their output. Set by the Go server only, never sent.
 	Secrets []TurnSecret `json:"-"`
+	// Sandbox is the sandbox the Go server resolved for the turn's local
+	// commands (server/g28_bash.go), or nil when there is none. Never sent:
+	// a block decoded from the wire has none, and the command resolves its
+	// own then (turns/native_bash.go).
+	Sandbox *sandbox.Config `json:"-"`
 }
 
 // TurnSecret is one stored secret's value (secretsService's cache entry).
@@ -781,6 +787,9 @@ type TurnOutcome struct {
 	LastStreamAtMs           *float64        `json:"lastStreamAtMs,omitempty"`
 	AlmaNotificationOverview *string         `json:"almaNotificationOverview,omitempty"`
 	TotalUsage               json.RawMessage `json:"totalUsage,omitempty"`
+	// ACPContextTokens is the agent's latest usage_update.used for this turn
+	// (avoids double-counting cumulative outputTokens in context size checks).
+	ACPContextTokens         int             `json:"acpContextTokens,omitempty"`
 	AllSteps                 json.RawMessage `json:"allSteps,omitempty"`
 	CacheWriteInputTokens    *float64        `json:"cacheWriteInputTokens,omitempty"`
 	// LoadedTools (StickyTools): the tools the turn ended with active, its
@@ -1175,6 +1184,9 @@ type TurnEnteredFacts struct {
 	Model                                     string
 	Source, CronRunID, CronAttemptID          any
 	HasSource, HasCronRunID, HasCronAttemptID bool
+	// StandIn is data.standInModel: Model answers this turn because the
+	// chat's own could not; the chat is not moved to it.
+	StandIn bool
 }
 
 // TurnAfterTurn is the finish's afterTurn: the steps due and the message

@@ -5,6 +5,8 @@ package providers
 import (
 	"context"
 	"database/sql"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
@@ -39,6 +41,8 @@ func BenchmarkRealDBProviders(b *testing.B) {
 	s.Register(reg)
 	get := func() int {
 		req := httptest.NewRequest("GET", "/api/providers", nil)
+		req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 23001}))
+		req.RemoteAddr = "192.0.2.1:1234"
 		w := httptest.NewRecorder()
 		if err := reg.Lookup(req).Handler(w, req, nil, false); err != nil {
 			b.Fatal(err)

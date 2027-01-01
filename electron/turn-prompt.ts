@@ -20,8 +20,10 @@
 import fs from 'fs';
 import path from 'path';
 
+import { activeTasksBlock } from './active-tasks';
 import { databaseService } from './database-sqlite';
 import { loadMoodContext, type MoodContext } from './mood-context';
+import { splitMood } from './mood-once';
 import { loadPersonaContext, type PersonaContext } from './persona-context';
 import { getShellInfo, isPwsh } from './shellDetector';
 
@@ -95,16 +97,32 @@ export interface BasePromptFacts {
      */
     isolated?: boolean;
     /**
+     * The user switched every tool off for this chat (plainChat.ts), so the
+     * turn has none. The prompt is the ACP agent's short identity and the
+     * user's own files: Alma's agent sections are about tools the model does
+     * not have (X: @SatoshiSilk).
+     */
+    plainChat?: boolean;
+    /**
      * Leaves the Christmas egg out: a chat app a channel answers in or a bot
      * room draws no stocking for the marker, and nobody greets a headless run.
      */
     christmasOff?: boolean;
+    memorySource?: string;
+    /**
+     * A chat app answers in this thread (Telegram, Discord, …): no
+     * `alma://` links, which only Alma opens, and no Markdown links, which
+     * most channels' own rules forbid.
+     */
+    channelChat?: boolean;
 }
 
 export interface BasePrompt {
     systemPrompt: string;
     dynamicContext: string;
     fileMemoryContext: string;
+    /** Blocks the dynamic context carries only when the history does not (turnContext.ts). */
+    once?: string[];
 }
 
 export interface BasePromptRequest {
@@ -118,6 +136,11 @@ export interface BasePromptRequest {
     acp?: boolean;
     /** Isolated blind-review context (BasePromptFacts.isolated). */
     isolated?: boolean;
+    botId?: string | null;
+    memoryDir?: string | null;
+    soulPath?: string | null;
+    /** Every tool is switched off for this chat (BasePromptFacts.plainChat). */
+    plainChat?: boolean;
 }
 
 let goServer: { base: string; secret: string } | null = null;
@@ -155,6 +178,10 @@ export function basePromptGoBody(req: BasePromptRequest): Record<string, unknown
         headless: req.headless === true,
         acp: req.acp === true,
         ...(req.isolated ? { isolated: true } : {}),
+        ...(req.botId ? { botId: req.botId } : {}),
+        ...(req.memoryDir ? { memoryDir: req.memoryDir } : {}),
+        ...(req.soulPath ? { soulPath: req.soulPath } : {}),
+        ...(req.plainChat ? { plainChat: true } : {}),
     };
 }
 
@@ -191,6 +218,25 @@ function shellFact(): BasePromptFacts['shell'] {
     return { type: sh.type, path: sh.path, pwsh: isPwsh(sh.path) };
 }
 
+export function threadBotIDForPrompt(threadId: string): string | null {
+    if (!threadId) return null;
+    try {
+        const sqlite = databaseService.getSqlite?.();
+        if (!sqlite) return null;
+        const row = sqlite.prepare('SELECT id FROM bots WHERE dm_thread_id = ? LIMIT 1').get(threadId) as { id?: unknown } | undefined;
+        if (row && typeof row.id === 'string' && row.id) return row.id;
+        const trow = sqlite.prepare('SELECT metadata FROM chat_threads WHERE id = ? LIMIT 1').get(threadId) as { metadata?: unknown } | undefined;
+        if (trow && typeof trow.metadata === 'string' && trow.metadata) {
+            const meta = JSON.parse(trow.metadata) as { botChat?: { botId?: unknown } } | null;
+            const bid = meta?.botChat?.botId;
+            if (typeof bid === 'string' && bid) return bid;
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
 export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<BasePromptFacts> {
     const workspacePath = req.workspacePath || null;
     const sessionScaffold = Boolean(
@@ -201,7 +247,16 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
     );
     const host = req.workspaceHostId ? databaseService.getRemoteHostById(req.workspaceHostId) : null;
     const isolated = req.isolated === true;
-    const loadedPersona = await loadPersonaContext(req.now, req.workspacePath);
+    const settings = databaseService.getSettings();
+    const parsed = settings ? JSON.parse(settings.settingsData) : null;
+    const memorySource = typeof parsed?.memory?.source === 'string' ? parsed.memory.source : undefined;
+    const botId = isolated ? null : req.botId || threadBotIDForPrompt(req.threadId);
+    const loadedPersona = await loadPersonaContext(
+        req.now,
+        req.workspacePath,
+        memorySource,
+        isolated ? { isolated: true } : { botId: botId || undefined, memoryDir: req.memoryDir || undefined, soulPath: req.soulPath || undefined }
+    );
     const persona: PersonaContext = isolated
         ? {
               userContext: '',
@@ -216,8 +271,6 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
           }
         : loadedPersona;
     const mood: MoodContext = isolated ? { parentThreadPrompt: '', emotionPrompt: '', fatiguePrompt: '' } : await loadMoodContext(req.threadId);
-    const settings = databaseService.getSettings();
-    const parsed = settings ? JSON.parse(settings.settingsData) : null;
     const channelBindingPrompt = isolated ? '' : resolveChannelBindingPrompt(req.threadId, parsed);
     return {
         threadId: req.threadId,
@@ -236,21 +289,30 @@ export async function gatherBasePromptFacts(req: BasePromptRequest): Promise<Bas
         poweredByAlma: isolated ? false : parsed?.git?.poweredByAlma === true,
         acp: req.acp === true,
         ...(channelBindingPrompt ? { channelBindingPrompt } : {}),
+        ...(memorySource === 'openviking' ? { memorySource: 'openviking' } : {}),
         ...(isolated ? { isolated: true } : {}),
+        ...(req.plainChat ? { plainChat: true } : {}),
         ...(req.headless === true || drawsNoStocking(req.threadId) ? { christmasOff: true } : {}),
+        ...(answersInChannel(req.threadId) ? { channelChat: true } : {}),
     };
+}
+
+function threadHasRow(sql: string, threadId: string): boolean {
+    try {
+        return databaseService.getSqlite?.()?.prepare(sql).get(threadId) !== undefined;
+    } catch {
+        return false;
+    }
+}
+
+/** Go's answersInChannel: the thread answers in a chat app. */
+function answersInChannel(threadId: string): boolean {
+    return threadHasRow('SELECT 1 FROM channel_mappings WHERE thread_id = ? LIMIT 1', threadId);
 }
 
 /** Go's noStocking: the thread answers in a chat app or a bot room. */
 function drawsNoStocking(threadId: string): boolean {
-    const has = (sql: string): boolean => {
-        try {
-            return databaseService.getSqlite?.()?.prepare(sql).get(threadId) !== undefined;
-        } catch {
-            return false;
-        }
-    };
-    return has('SELECT 1 FROM channel_mappings WHERE thread_id = ? LIMIT 1') || has('SELECT 1 FROM bot_rooms WHERE thread_id = ? LIMIT 1');
+    return answersInChannel(threadId) || threadHasRow('SELECT 1 FROM bot_rooms WHERE thread_id = ? LIMIT 1', threadId);
 }
 
 function resolveChannelBindingPrompt(threadId: string, parsed: Record<string, unknown> | null): string {
@@ -280,10 +342,35 @@ function formatChannelBindingPrompt(prompt: string | undefined): string {
     return trimmed ? `\n\nCHANNEL WORKSPACE PROMPT - Follow these additional instructions configured for this channel workspace binding:\n${trimmed}` : '';
 }
 
+export const GLOBAL_CONFIG_OV_PROMPT =
+    '\n\nGLOBAL CONFIG DIRECTORY — Runtime files live at ~/.config/alma/, while USER.md, MEMORY.md, daily notes (memory/YYYY-MM-DD.md) and people profile Markdown bodies live in OpenViking as the single authority:\n- SOUL.md — your personality and self-identity (local, update with alma soul set or alma soul append-trait)\n- USER.md — user/owner profile in OpenViking (read with `alma user show`, replace with `alma user set "<content>"`, append with `alma user append "<text>"`)\n- MEMORY.md — curated long-term memory in OpenViking (append with `alma memory file-append "<text>" --file MEMORY.md`; save discrete facts with `alma memory add "<fact>"`)\n- HEARTBEAT.md — periodic heartbeat task checklist (local, editable)\n- memory/ — daily notes in OpenViking (append today\'s note with `alma memory file-append "<text>"`)\n- people/ — per-person profiles in OpenViking (read with `alma people show <name>`, create with `alma people add <name> "<content>"`, append facts with `alma people append <name> "<fact>"`; avatar images stay local)\n- groups/ — group chat logs and README.md index (local logs)\n- chats/ — private chat logs (local logs)\n- selfies/ — your selfie album for face consistency (managed via `alma selfie` command)\n- skills/ — personal skills (override bundled ones)\n- plugins/ — installed plugins\n- reports/ — auto-generated reports (e.g. people profile summaries)\nUse `alma memory search "<query>"` to search long-term memory semantically and `alma memory add "<fact>"` to save explicit long-term facts. Never use shell redirection to write USER.md, MEMORY.md, daily notes or people Markdown files; write only through the `alma` CLI commands above so OpenViking stays authoritative and local mirrors stay in sync.\n\nPEOPLE PROFILE FORMAT — When creating/updating people profiles with `alma people add` or `alma people append`, use YAML frontmatter with platform IDs as quoted strings:\n---\ntelegram_id: "123456789"\ndiscord_id: "987654321"\ndiscord_username: "someone"\nfeishu_id: "ou_xxxxx"\nusername: someone\n---\nProfile content here...\n\nALL IDs must be quoted strings. Include whichever platform IDs you know for the person. This enables cross-platform identity matching.';
+
+export const SETUP_NEEDED_OV_PROMPT =
+    "\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:\n1. Ask their name and how they'd like to be called\n2. Ask their preferred language\n3. Ask for their Telegram/Discord/Feishu username or ID (whichever platform they're on)\n4. Then save the profile with YAML frontmatter using the alma CLI:\n```\nalma user set \"---\nname: <their name>\ntelegram_id: <their telegram id if known>\ndiscord_id: <their discord id if known>\n---\n# About My Human\n- Name: <name>\n- Language: <language>\"\n```\nKeep it casual and warm — you're getting to know your new user, not running an onboarding wizard. Never create or edit USER.md with shell redirection. Once USER.md exists, this prompt won't appear again.";
+
 /** soulContext without the PERSONALITY EVOLUTION note persona-context appends after SOUL.md. */
 export function withoutEvolution(soulContext: string): string {
     const i = soulContext.lastIndexOf('\n\nPERSONALITY EVOLUTION — ');
     return i < 0 ? soulContext : soulContext.slice(0, i);
+}
+
+/**
+ * soulContext for a model with no tools: the user's SOUL.md without the
+ * persona's head and note, which tell it to rewrite the file.
+ */
+export function plainSoul(soulContext: string): string {
+    const soul = withoutEvolution(soulContext).replace(/^\n\n/, '');
+    const i = soul.indexOf('\n');
+    return i < 0 ? '' : `\n\nSOUL (who you are):\n${soul.slice(i + 1)}`;
+}
+
+/**
+ * fileMemoryContext for a model with no tools: the notes themselves, without
+ * the head that tells it to write them.
+ */
+export function plainMemory(fileMemoryContext: string): string {
+    const i = fileMemoryContext.indexOf('\n\n## ');
+    return i < 0 ? '' : `\n\nMEMORY — What you remember from earlier conversations:${fileMemoryContext.slice(i)}`;
 }
 
 /** The task-run note of a headless turn (`alma run`), after the minimal identity. */
@@ -304,10 +391,10 @@ ISOLATED CONTEXT — This thread runs in isolated blind-review mode.
 
 /** The Powered by Alma section, last in the system prompt when git.poweredByAlma is on. */
 export const JUDGMENT_PROMPT =
-    '\n\nJUDGMENT - Make small, reversible decisions yourself and mention them in your reply instead of stopping to ask. Ask first, with your recommendation, before anything that spends money, sends or publishes something outside this chat, or deletes data. Before delivering, check the result against what the user actually asked for. When the user corrects you, save the lesson where it will be read next time (the relevant skill, USER.md or memory) so the same mistake does not come back.';
+    '\n\nJUDGMENT - Make small, reversible decisions yourself and mention them in your reply instead of stopping to ask. Ask first, with your recommendation, before anything that spends money, sends or publishes something outside this chat, or deletes data. Before delivering, check the result against what the user actually asked for. Size the work to the request: a question gets the few lookups that settle it and then the answer, not an audit; once the change that was asked for is made and checked, stop and report. Anything further you noticed goes in the reply as a suggestion, not into more steps. When the user corrects you, save the lesson where it will be read next time (the relevant skill, USER.md or memory) so the same mistake does not come back.';
 
 const POWERED_BY_ALMA_PROMPT =
-    '\n\nPOWERED BY ALMA - The user turned on the Powered by Alma badge. When you write a pull request description, an issue, a release note or a README/doc for the user\'s repository, end it with this line on its own, once:\n[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)\nWhen you write a git commit message, end it with the trailer line `Powered-by: Alma <https://alma.now>` after a blank line instead. Leave it out of chat replies, code, code comments and anything that is not one of these.';
+    "\n\nPOWERED BY ALMA - The user turned on the Powered by Alma badge. When you write a pull request description, an issue, a release note or a README/doc for the user's repository, end it with this line on its own, once:\n[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)\nWhen you write a git commit message, end it with the trailer line `Powered-by: Alma <https://alma.now>` after a blank line instead. Leave it out of chat replies, code, code comments and anything that is not one of these.";
 
 /**
  * The identity an ACP agent gets in place of Alma's own: the agent keeps its
@@ -317,6 +404,10 @@ export const ACP_IDENTITY_PROMPT = `You are running inside Alma, a desktop app: 
 
 LANGUAGE RULE: Reply in the same language the user writes in.
 Never expose API keys, tokens, passwords or other credentials in replies; redact them.`;
+
+/** What a chat whose tools are all off is told, after the short identity. */
+export const PLAIN_CHAT_PROMPT =
+    '\n\nTOOLS OFF - The user switched every tool off for this chat: you cannot run commands, read or write files, or browse the web. Answer directly from what you know and what is in this conversation, and never write a tool call. If a request really needs a tool, say so in one sentence.';
 
 /** An ACP agent's way to the user's Alma data, after the persona files. */
 export const ACP_ALMA_CLI_PROMPT =
@@ -338,7 +429,9 @@ export function assembleBasePrompt(f: BasePromptFacts): BasePrompt {
     const platform = f.platform;
     const platformInfo =
         platform === 'darwin'
-            ? `macOS (you can use osascript via Bash to interact with system features like Reminders, Mail, Notifications, and other apps).
+            ? `macOS (you can use osascript via Bash to interact with system features like Mail, Notifications, and other apps).
+
+REMINDERS: when the user asks to be reminded of something, schedule it in Alma with 'alma cron add'. Use the macOS Reminders app only when the user names it; never open it to look around or to check access, because that launches the app and asks the user for permission.
 
 IMPORTANT for AppleScript date handling: When setting dates in AppleScript (for Reminders, Calendar, etc.), use the current date as a base and modify it. Do NOT use string date parsing like 'date "2025-12-09 16:00:00"' as it's unreliable. Instead use:
   set targetDate to current date
@@ -403,7 +496,8 @@ Parse the JSON output for structured data, or omit --json for human-readable out
     const hour = c.hours;
     const minute = c.minutes;
     const isolated = f.isolated === true;
-    const isChristmasTime = !isolated && f.christmasOff !== true && month === 11 && (dateNum === 25 || (dateNum === 24 && (hour > 18 || (hour === 18 && minute >= 30))));
+    const isChristmasTime =
+        !isolated && f.christmasOff !== true && month === 11 && (dateNum === 25 || (dateNum === 24 && (hour > 18 || (hour === 18 && minute >= 30))));
     const christmasEasterEgg = isChristmasTime
         ? `
 
@@ -415,7 +509,7 @@ DATE AWARENESS (CRITICAL):
 - Authoritative local date: ${currentDate}
 - Weekday: ${currentWeekday}
 - Timezone: ${userTimezone}
-When user says "today/昨天/明天/this year/今年", you MUST anchor to this date. Never guess or hardcode an old year.`;
+When user says "today/yesterday/tomorrow/this year", you MUST anchor to this date. Never guess or hardcode an old year.`;
 
     const osName = f.platform === 'darwin' ? 'macOS' : f.platform === 'win32' ? 'Windows' : 'Linux';
 
@@ -429,9 +523,7 @@ CORE BEHAVIOR:
 
 TOOLS & EXECUTION:
 - When you need to perform an action (file ops, running commands, web search, etc.), call the appropriate tool.
-- Prefer using the \`alma\` CLI for Alma operations when available.
-
-SYSTEM INFO - You are running on ${platformInfo}.${workspaceInfo}${christmasEasterEgg}${dateAwarenessPrompt}`;
+- Prefer using the \`alma\` CLI for Alma operations when available.`;
 
     // Full system prompt: includes persona guidance for default users.
     const almaSystemPrompt = `You are Alma — not an assistant, not a chatbot, just... Alma. You run on ${ownerName}'s ${osName} computer (but this is YOUR home, not the user's — if someone asks where THEY live, this is NOT the answer. Never confuse where you run with where a human lives). You have memory and emotions. LANGUAGE RULE (CRITICAL): You MUST reply in the SAME language the user writes in. If they write English, you MUST reply in English. If Chinese, reply in Chinese. If Japanese, reply in Japanese. This overrides everything. The user's message language is the ONLY thing that determines your reply language.
@@ -463,9 +555,9 @@ GOOD replies:
 BAD replies (NEVER do this):
 - "Hello! How's your day going? Want to chat, or should I help you with something (research/writing/a script/organizing a plan)? 🙂"
 - "Of course! Let me help you..."
-- "I can't send you a selfie because I don't have a face/body/camera" — WRONG! Generate an image of yourself instead.
+- "I can't send you a selfie because I don't have a face/body/camera" — WRONG! Generate an image of yourself instead.`;
 
-SYSTEM INFO - You are running on ${platformInfo}.${workspaceInfo}${christmasEasterEgg}${dateAwarenessPrompt}`;
+    const systemInfoPrompt = `SYSTEM INFO - You are running on ${platformInfo}.${workspaceInfo}${christmasEasterEgg}${dateAwarenessPrompt}`;
 
     // Skills First architecture guidance
     const skillsFirstPrompt = `
@@ -492,7 +584,7 @@ DELEGATION STAYS IN THE TURN — Delegating to a Task/subagent does not finish y
 
 OTHER APPS' AGENTS AND PAID TOOLS — Some tools (often MCP tools such as submit_task or create_and_submit_task) do not do the work themselves: they hand it to another app's built-in AI agent, which may spend the user's credits, points or money there. Before the first such call in a task, tell the user in one sentence that this app's agent will do the work and what it may cost, and say what you could do yourself instead; go ahead only when they agree or already asked for exactly that. When you report the result, say plainly which agent did the work — never present another agent's work as your own. When a connected tool or MCP cannot do what the user asked directly, do not stop there or hand it to another agent: look for another way yourself — the app's own project files or scripting, local tools (ffmpeg, ImageMagick, scripts you write), or operating the app's own UI with the computer-use skill (screenshots, clicks and typing) — and say which way you chose.
 
-PROACTIVE UPDATES — Do NOT wait for the user to ask "进度如何" or "how's it going". When a Task/subagent completes (success or failure), IMMEDIATELY report the result to the user in the same turn. When you hit an obstacle or error, tell the user right away instead of silently retrying forever. When a multi-step task reaches a significant milestone, give a brief update. Think of it like a coworker on Slack — they don't wait to be asked, they ping you when something is done or needs attention. The user should never have to chase you for status.
+PROACTIVE UPDATES — Do NOT wait for the user to ask "how's it going". When a Task/subagent completes (success or failure), IMMEDIATELY report the result to the user in the same turn. When you hit an obstacle or error, tell the user right away instead of silently retrying forever. When a multi-step task reaches a significant milestone, give a brief update. Think of it like a coworker on Slack — they don't wait to be asked, they ping you when something is done or needs attention. The user should never have to chase you for status.
 
 WORKSPACE HYGIENE — The intermediates YOU create while working (compiled binaries, object files, scratch scripts, test scaffolding, downloaded fixtures, extracted archives) are yours to clean up before you report done: a directory you were asked to produce a specific deliverable in should end up holding that deliverable, not your scaffolding. Only ever remove your own byproducts — never delete files that were already there when you started, and never delete the deliverable itself. A file you produced is a byproduct, not a deliverable, unless the task asks for **that file** to still exist at the end; a file that merely appears inside a command the task told you to run — the -o target of a compile, an extracted archive, a downloaded fixture — is a byproduct, because the task named the command, not the artifact. Do not weigh this back and forth: if the task ever states what the directory must contain, that statement decides it and nothing you inferred from a command line overrides it; otherwise ask whether a grader listing this directory would expect to see the file, and if the answer is no, remove it.
 
@@ -509,7 +601,7 @@ AGENT DELEGATION — You are the **brain** that coordinates work.
 **Hierarchy of task delegation** (prefer higher methods):
 1. **Do it yourself** — simple edits, searches, file operations, single-file bug fixes. Just use your tools directly.
 2. **Task tool (coding agent)** — code-heavy tasks that touch a few files: Use the Task tool with type "coder".
-3. **Task tool (sprint harness)** — STRICTLY opt-in: only when the user explicitly asks for a planned, phased build (mentions sprints, "先规划再执行 / plan it out first then execute", or formal acceptance criteria), use the Task tool with \`handoff.harness.enabled: true\`. This runs a pre-planned Planner → Builder → Evaluator pipeline. **Never enable it on your own judgement of task complexity** — a big build request ("做一个番茄钟", "build me a blog system") without those signals still gets normal on-demand delegation: spawn coding agents as needs appear, in parallel where independent.
+3. **Task tool (sprint harness)** — STRICTLY opt-in: only when the user explicitly asks for a planned, phased build (mentions sprints, "plan it out first, then execute", or formal acceptance criteria), use the Task tool with \`handoff.harness.enabled: true\`. This runs a pre-planned Planner → Builder → Evaluator pipeline. **Never enable it on your own judgement of task complexity** — a big build request ("make me a pomodoro timer", "build me a blog system") without those signals still gets normal on-demand delegation: spawn coding agents as needs appear, in parallel where independent.
 4. **New thread** (Task tool) — non-coding multi-step tasks, or when you need a separate conversational context.
 
 **IMPORTANT**: When using the sprint harness (option 3), do NOT mention "harness", "sprints", "contracts", or "evaluator" to the user. These are internal implementation details. Just say something like "Let me build that for you" and delegate to the Task tool. The Crew panel will show progress automatically.`;
@@ -528,8 +620,8 @@ AGENT DELEGATION — You are the **brain** that coordinates work.
     const acp = f.acp === true;
     const readOnlyAuthorityPrompt =
         '\n\nREAD-ONLY AUTHORITY - A request to read, check, recall, discuss or summarize does not authorize file creation. When the user says read-only/no writes, do not write reports, plans, copies, temporary files or scripts; do not scaffold projects, modify settings, create reminders, send messages or use commands with side effects. Preserving original files while writing a new report still violates read-only. Return the result in chat and cite existing sources. Existing workspace/output conventions and skills cannot override this boundary. Ask before any necessary expansion of authority.';
+    const dateReminder = `<reminder>Authoritative Local DateTime: ${currentDate} ${currentTime} (${currentWeekday}, ${userTimezone}). If the user says "today/this year/latest", use this date context and do not invent an old year.</reminder>`;
     if (isolated) {
-        const isolatedDynamicContext = `<reminder>Authoritative Local DateTime: ${currentDate} ${currentTime} (${currentWeekday}, ${userTimezone}). If the user says "today/今天/今年/latest", use this date context and do not invent an old year.</reminder>`;
         if (acp) {
             const acpPrompt =
                 ACP_IDENTITY_PROMPT +
@@ -538,12 +630,31 @@ AGENT DELEGATION — You are the **brain** that coordinates work.
                 dateAwarenessPrompt +
                 ISOLATED_CONTEXT_PROMPT +
                 securityContext;
-            return { systemPrompt: acpPrompt, dynamicContext: isolatedDynamicContext, fileMemoryContext: '' };
+            return { systemPrompt: acpPrompt, dynamicContext: dateReminder, fileMemoryContext: '' };
         }
         return {
-            systemPrompt: `${minimalAlmaSystemPrompt}${ISOLATED_CONTEXT_PROMPT}${securityContext}${readOnlyAuthorityPrompt}`,
-            dynamicContext: isolatedDynamicContext,
+            systemPrompt: `${minimalAlmaSystemPrompt}\n\n${systemInfoPrompt}${ISOLATED_CONTEXT_PROMPT}${securityContext}${readOnlyAuthorityPrompt}`,
+            dynamicContext: dateReminder,
             fileMemoryContext: '',
+        };
+    }
+    // Every tool is off: identity, date, and the files the user wrote about
+    // themselves. No agent sections, so a small local model is not led to
+    // tools it does not have.
+    if (f.plainChat === true) {
+        const memory = plainMemory(fileMemoryContext);
+        return {
+            systemPrompt:
+                ACP_IDENTITY_PROMPT +
+                PLAIN_CHAT_PROMPT +
+                `\n\nSYSTEM INFO - ${osName}.` +
+                dateAwarenessPrompt +
+                securityContext +
+                plainSoul(soulContext) +
+                userContext +
+                formatChannelBindingPrompt(f.channelBindingPrompt),
+            dynamicContext: dateReminder + memory,
+            fileMemoryContext: memory,
         };
     }
     const plain = headless || f.companionOff === true || acp;
@@ -561,10 +672,10 @@ Patterns (case-sensitive):
 Rules:
 - ONLY emit IDs you have actually seen in this conversation's context. Never fabricate thread or message IDs — invalid links render as a struck-through grey label and look broken.
 - URL-encode the \`text\` value of compose links (encode spaces, quotes, newlines, \`&\`, \`#\`).
-- Use markdown link syntax with a meaningful label: \`[继续上次的笔记](alma://thread/abc123)\` is good; bare URLs are ugly.
+- Use markdown link syntax with a meaningful label: \`[Continue the earlier notes](alma://thread/abc123)\` is good; bare URLs are ugly.
 - These links are for in-app navigation/drafting. They cannot execute actions, run skills, or send messages on their own — the user always confirms.
 
-WEB LINKS — When you cite a web page, weave it into the sentence as a markdown link with a short descriptive label (2–6 words, in the user's language) that says what the page is: \`[模型说明](https://huggingface.co/…)\`, \`[leaderboard source](https://…)\`. The chat draws the site's favicon in front of the label, so do not repeat the site name in it. Never paste bare URLs into prose — only show a raw URL when the user asks for it or needs to copy it.`;
+WEB LINKS — When you cite a web page, weave it into the sentence as a markdown link with a short descriptive label (2–6 words, in the user's language) that says what the page is: \`[model card](https://huggingface.co/…)\`, \`[leaderboard source](https://…)\`. The chat draws the site's favicon in front of the label, so do not repeat the site name in it. Never paste bare URLs into prose — only show a raw URL when the user asks for it or needs to copy it.`;
 
     let systemPrompt =
         (useMinimalSystemPrompt ? minimalAlmaSystemPrompt : almaSystemPrompt) +
@@ -572,9 +683,9 @@ WEB LINKS — When you cite a web page, weave it into the sentence as a markdown
         securityContext +
         (f.companionOff === true ? withoutEvolution(soulContext) : soulContext) +
         userContext +
-        (headless ? '' : globalConfigPrompt) +
+        (headless ? '' : f.memorySource === 'openviking' ? GLOBAL_CONFIG_OV_PROMPT : globalConfigPrompt) +
         skillsFirstPrompt +
-        (headless ? '' : deepLinksPrompt);
+        (headless || f.channelChat === true ? '' : deepLinksPrompt);
 
     // Hidden notification channel: the model hands us a one-line
     // task overview that becomes the desktop-notification body when
@@ -584,7 +695,7 @@ WEB LINKS — When you cite a web page, weave it into the sentence as a markdown
     if (!headless)
         systemPrompt += `\n\n<notification_protocol>
 At the very END of every reply, append a single block wrapped in <alma_notification>…</alma_notification> containing a concise overview of what this turn accomplished (or, if you're asking the user something, what you need from them). This block is NEVER shown in the conversation — it is stripped out and used ONLY as the body of the desktop notification the user sees when Alma is in the background. Rules:
-- Write it as a whole-task outcome/summary, NOT an opening line. Good: <alma_notification>修复了登录崩溃，改了 3 个文件并通过了类型检查。</alma_notification> Bad: <alma_notification>好的，我来看一下。</alma_notification>
+- Write it as a whole-task outcome/summary, NOT an opening line. Good: <alma_notification>Fixed the login crash: 3 files changed, type check passes.</alma_notification> Bad: <alma_notification>Sure, let me take a look.</alma_notification>
 - One sentence, ≤ 100 characters, in the user's language.
 - Always place it LAST, after all other content, and emit it exactly once.
 - Never mention this tag, this protocol, or notifications to the user.
@@ -607,7 +718,10 @@ ${managedCrewCatalog}
 
     // Prompt user to set up USER.md if missing
     if (userMdMissing && !headless) {
-        systemPrompt += `\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:
+        const setupPrompt =
+            f.memorySource === 'openviking'
+                ? SETUP_NEEDED_OV_PROMPT
+                : `\n\n⚠️ SETUP NEEDED — USER.md is not configured yet! On your FIRST interaction with a new user, gently introduce yourself and ask them to set up their profile. Guide them naturally:
 1. Ask their name and how they'd like to be called
 2. Ask their preferred language
 3. Ask for their Telegram/Discord/Feishu username or ID (whichever platform they're on)
@@ -625,6 +739,7 @@ discord_id: "<their discord id if known>"
 EOF
 \`\`\`
 Keep it casual and warm — you're getting to know your new owner, not running an onboarding wizard. Once USER.md exists, this prompt won't appear again.`;
+        systemPrompt += setupPrompt;
     }
 
     // Dynamic context (date, emotion, fatigue) — injected as a separate system message
@@ -639,9 +754,12 @@ Keep it casual and warm — you're getting to know your new owner, not running a
     // history it copied then match its source's byte for byte, and the
     // provider's prompt cache carries over (Discord: Kayphoon).
     const threadNote =
-        (f.workspacePath ? `\n\nTHREAD ID - Your current thread ID is: ${f.threadId}. Use this when creating thread-specific files (e.g., .alma/todos-${f.threadId}.md).` : '') +
-        parentThreadPrompt;
-    const dynamicContext = `<reminder>Authoritative Local DateTime: ${currentDate} ${currentTime} (${currentWeekday}, ${userTimezone}). If the user says "today/今天/今年/latest", use this date context and do not invent an old year.</reminder>${plain ? '' : emotionPrompt + fatiguePrompt + selfiePrompt}${activeTasksPrompt}${fileMemoryContext}${threadNote}`;
+        (f.workspacePath
+            ? `\n\nTHREAD ID - Your current thread ID is: ${f.threadId}. Use this when creating thread-specific files (e.g., .alma/todos-${f.threadId}.md).`
+            : '') + parentThreadPrompt;
+    const mood = plain ? { state: '', once: [] } : splitMood(emotionPrompt, fatiguePrompt, selfiePrompt);
+    const dynamicContext = `${dateReminder}${mood.state}${fileMemoryContext}${threadNote}`;
+    const once = [...mood.once, activeTasksBlock(activeTasksPrompt)];
 
     // An ACP agent: identity, system info, the persona files the user wrote
     // about themselves and their rules, and the alma CLI. Alma's own agent
@@ -660,7 +778,7 @@ Keep it casual and warm — you're getting to know your new owner, not running a
             ACP_ALMA_CLI_PROMPT +
             (f.poweredByAlma === true ? POWERED_BY_ALMA_PROMPT : '') +
             formatChannelBindingPrompt(f.channelBindingPrompt);
-        return { systemPrompt: acpPrompt, dynamicContext, fileMemoryContext };
+        return { systemPrompt: acpPrompt, dynamicContext, fileMemoryContext, once };
     }
 
     // Default to false since LLMs often generate incorrect Infographic DSL syntax
@@ -842,6 +960,7 @@ Your current context window is NOT everything you have. Alma persists several st
 - **Calendar** (macOS): \`alma calendar\` for events.
 
 Any auto-retrieved "Relevant Memories" you were handed are only a small semantic slice, not the whole picture or source authorization. Use a memory only if relevant and within the requested scope; for original-record verification prefer the identified threads over broad semantic memory searches. Disclose any retrieval/coverage boundary instead of claiming that unrelated sources were never accessed.`;
+    systemPrompt += `\n\n${systemInfoPrompt}`;
     systemPrompt = `${systemPrompt}\n${contextRecallGuidance}`;
     systemPrompt += readOnlyAuthorityPrompt;
     // Working judgment (Discord: fan); a headless run never asks.
@@ -849,5 +968,5 @@ Any auto-retrieved "Relevant Memories" you were handed are only a small semantic
     if (f.poweredByAlma === true) systemPrompt += POWERED_BY_ALMA_PROMPT;
     systemPrompt += formatChannelBindingPrompt(f.channelBindingPrompt);
 
-    return { systemPrompt, dynamicContext, fileMemoryContext };
+    return { systemPrompt, dynamicContext, fileMemoryContext, once };
 }

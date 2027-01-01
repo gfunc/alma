@@ -15,24 +15,16 @@ import (
 )
 
 // streamableError is StreamableHTTPError: "Streamable HTTP error: <msg>".
+// A non-2xx HTTP body never unwraps to *McpError so callers/bridge cannot
+// surface raw error.message/data; only validated protocol date versions are kept.
 type streamableError struct {
-	msg string
-	// rpc is the JSON-RPC error the refusal's body carried, if any.
-	rpc *McpError
+	msg       string
+	supported []string
 }
 
 func (e *streamableError) Error() string { return "Streamable HTTP error: " + e.msg }
 
-// Unwrap lets errors.As find the server's JSON-RPC error: a server that
-// refuses initialize with an HTTP error status still says why in its body,
-// e.g. "Unsupported protocol version" with data.supported (Discord:
-// LagunAPaTa — the retry never read it and walked down to 2024-10-07).
-func (e *streamableError) Unwrap() error {
-	if e.rpc == nil {
-		return nil
-	}
-	return e.rpc
-}
+func (e *streamableError) ProtocolVersions() []string { return e.supported }
 
 // errUnauthorized is the SDK's UnauthorizedError().
 var errUnauthorized = errors.New("Unauthorized")
@@ -109,7 +101,7 @@ func (t *streamableTransport) send(ctx context.Context, msg *jsonx.Object) error
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		defer resp.Body.Close()
-		if resp.StatusCode == 401 && t.oauth != nil {
+		if resp.StatusCode == 401 && t.oauth != nil && t.name != "openviking" {
 			t.mu.Lock()
 			done := t.completedAuth
 			t.mu.Unlock()
@@ -132,8 +124,12 @@ func (t *streamableTransport) send(ctx context.Context, msg *jsonx.Object) error
 			t.mu.Unlock()
 			return t.send(ctx, msg)
 		}
-		body := readText(resp)
-		return &streamableError{msg: "Error POSTing to endpoint: " + body, rpc: rpcErrorIn(body)}
+		if resp.StatusCode == 401 && t.name == "openviking" {
+			return errors.New("openviking MCP authentication failed (HTTP 401): check memory.openviking.apiKey")
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		body := strings.ToValidUTF8(string(b), "�")
+		return &streamableError{msg: non2xxPostError("Error POSTing to endpoint", resp.StatusCode, body, t.headers0(), t.name), supported: protocolVersionsIn(body)}
 	}
 	t.mu.Lock()
 	t.completedAuth = false
@@ -211,7 +207,7 @@ func (t *streamableTransport) startOrAuthSSE(lastEventID string, attempt int) er
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		resp.Body.Close()
-		if resp.StatusCode == 401 && t.oauth != nil {
+		if resp.StatusCode == 401 && t.oauth != nil && t.name != "openviking" {
 			result, err := t.oauth.Auth(t.ctx, t.name, t.url, t.remote.headers, "", "")
 			if err != nil {
 				return err
@@ -220,6 +216,9 @@ func (t *streamableTransport) startOrAuthSSE(lastEventID string, attempt int) er
 				return errUnauthorized
 			}
 			return t.startOrAuthSSE(lastEventID, attempt)
+		}
+		if resp.StatusCode == 401 && t.name == "openviking" {
+			return errors.New("openviking MCP authentication failed (HTTP 401): check memory.openviking.apiKey")
 		}
 		if resp.StatusCode == 405 {
 			return nil

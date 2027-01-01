@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/persona"
 )
 
 const (
@@ -119,7 +120,8 @@ func Channel(source string) (ChannelParts, error) {
 // ServeChannel is the bridge.
 func ServeChannel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Source string `json:"source"`
+		Source       string `json:"source"`
+		MemorySource string `json:"memorySource"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err == nil {
@@ -130,7 +132,13 @@ func ServeChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	p, err := Channel(req.Source)
+	ms := req.MemorySource
+	if ms == "" {
+		if db := persona.OpenAppDB(os.Getenv("ALMA_DATA_DIR")); db != nil {
+			ms = persona.MemorySourceFromDB(db)
+		}
+	}
+	p, err := ChannelFor(req.Source, ms)
 	if err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]string{"fallback": err.Error()})
 		return

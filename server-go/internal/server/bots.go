@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,17 +25,21 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/msgtree"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
 	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 	"github.com/yetone/alma/server-go/internal/toolgen"
+	"github.com/yetone/alma/server-go/internal/trash"
 	"github.com/yetone/alma/server-go/internal/turnprep"
+	"github.com/yetone/alma/server-go/internal/turnprompt"
 	"github.com/yetone/alma/server-go/internal/xmas"
 )
 
 type activeTurnBot struct {
 	BotID        string
 	RoomThreadID string
+	Model        string // "provider:model" the turn runs on ("": not known yet)
 }
 
 type turnBotMap struct {
@@ -42,7 +47,7 @@ type turnBotMap struct {
 	m  map[string]activeTurnBot
 }
 
-func (t *turnBotMap) set(threadID, botID, roomThreadID string) {
+func (t *turnBotMap) set(threadID, botID, roomThreadID, model string) {
 	if threadID == "" {
 		return
 	}
@@ -55,7 +60,7 @@ func (t *turnBotMap) set(threadID, botID, roomThreadID string) {
 	if t.m == nil {
 		t.m = map[string]activeTurnBot{}
 	}
-	t.m[threadID] = activeTurnBot{BotID: botID, RoomThreadID: roomThreadID}
+	t.m[threadID] = activeTurnBot{BotID: botID, RoomThreadID: roomThreadID, Model: model}
 }
 
 func (t *turnBotMap) get(threadID string) (activeTurnBot, bool) {
@@ -74,10 +79,17 @@ func (t *turnBotMap) clear(threadID string) {
 func (s *Server) initBots(ths *threadshttp.Service, gen *toolgen.Service) {
 	s.botThreads = ths
 	reg := bots.NewRegistry(s.DB, userConfigDir(""))
+	reg.Trash = trash.Item
 	orch := bots.NewOrchestrator(reg)
 	host := &serverBotHost{s: s, ths: ths, gen: gen}
 	orch.Attach(host)
 	s.Bots = orch
+
+	// Bots created from a template are instantiated in Settings → General →
+	// Language, so "+ 设计师" on a Chinese UI makes a 设计师 bot, not "Designer".
+	if s.Personal != nil && s.Personal.Node != nil {
+		reg.SetUILanguage(s.Personal.Node.UILanguage)
+	}
 
 	if s.Personal != nil {
 		onFinished := func(ctx context.Context, run *jsonx.Object) {
@@ -293,7 +305,7 @@ func (s *Server) reviveBotDM(ctx context.Context, id string) {
 	}
 	var st sql.NullString
 	if db.QueryRowContext(ctx, `SELECT json_extract("metadata", '$.gtdStatus') FROM "chat_threads" WHERE "id" = ? AND json_valid("metadata")`, id).Scan(&st) == nil && st.String == "archived" {
-		s.botThreads.ReviveOnSend(ctx, id)
+		s.botThreads.ReviveOnSend(ctx, id, false)
 	}
 }
 
@@ -481,12 +493,11 @@ func (s *Server) listBotGroupTargets(ctx context.Context) []bots.GroupTargetView
 		}
 		rows.Close()
 	}
-	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin).
 	if rows, err := db.QueryContext(ctx, `
 		SELECT platform, external_chat_id, COALESCE(t.title, external_chat_id), COALESCE(thread_id, '')
 		FROM channel_mappings m
 		LEFT JOIN chat_threads t ON t.id = m.thread_id
-		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin')
+		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin', 'wecom')
 		ORDER BY m.updated_at DESC LIMIT 200`); err == nil {
 		seen := map[string]bool{}
 		for rows.Next() {
@@ -618,6 +629,9 @@ func (s *Server) botAuthorForThread(ctx context.Context, threadID string) *jsonx
 		o.Set("avatar", *a.Avatar)
 	}
 	o.Set("color", a.Color)
+	if cur, ok := s.turnBots.get(threadID); ok && cur.BotID == bot.ID {
+		stampBotRan(ctx, s.DB(), o, cur.Model)
+	}
 	return o
 }
 
@@ -663,12 +677,16 @@ func (s *Server) botPromptOverrides(ctx context.Context, threadID string, e turn
 	}
 	bot, roomID := s.resolveTurnBot(ctx, threadID, e.BotID, e.RoomThreadID)
 	if bot != nil {
-		s.turnBots.set(threadID, bot.ID, roomID)
+		model := e.Model
+		if e.Retry != nil && e.Retry.Model != "" {
+			model = e.Retry.Model // a backup model's attempt
+		}
+		s.turnBots.set(threadID, bot.ID, roomID, model)
 	}
 	if bot != nil && !bot.IsDefault {
 		out.SoulPath = bot.SoulPath
 		out.MemoryDir = s.Bots.Registry.MemoryDir(bot)
-		out.IdentityPrompt = botIdentityPrompt(bot, out.MemoryDir)
+		out.IdentityPrompt = turnprompt.BotIdentityPromptForSource(botIdentityPrompt(bot, out.MemoryDir), out.MemoryDir, persona.MemorySourceFromDB(s.DB()) == "openviking")
 	}
 	src := e.Source()
 	if roomID != "" || src == "bot-room" || src == "team-bot" {
@@ -695,7 +713,7 @@ func (s *Server) threadBotPrompt(ctx context.Context, threadID string) (string, 
 		return "", "", ""
 	}
 	mem := s.Bots.Registry.MemoryDir(bot)
-	return bot.SoulPath, mem, botIdentityPrompt(bot, mem)
+	return bot.SoulPath, mem, turnprompt.BotIdentityPromptForSource(botIdentityPrompt(bot, mem), mem, persona.MemorySourceFromDB(s.DB()) == "openviking")
 }
 
 // botIdentityPrompt tells a bot who it is and where its own memory and
@@ -875,10 +893,11 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 		return false
 	}
 	userText := idleMessageText(msg)
+	rowID, _ := out.Val("id").(string)
 	go func() {
 		bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer bgCancel()
-		if err := s.Bots.OnUserMessage(bgCtx, f.Data.ThreadID, userText); err != nil {
+		if err := s.Bots.OnUserMessage(bgCtx, f.Data.ThreadID, rowID, userText); err != nil {
 			log.Printf("[Bots] room %s: OnUserMessage: %v", f.Data.ThreadID, err)
 		}
 	}()
@@ -960,18 +979,7 @@ func (h *serverBotHost) DeleteThread(ctx context.Context, threadID string) error
 	if db == nil {
 		return errors.New("Database not initialized")
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM "chat_messages" WHERE "thread_id" = ?`, threadID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM "chat_threads" WHERE "id" = ?`, threadID); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := threadshttp.DeleteThreadForGood(ctx, db, threadID); err != nil {
 		return err
 	}
 	if h.s.Threads != nil {
@@ -1007,6 +1015,16 @@ func (h *serverBotHost) StopGeneration(threadID string) {
 	}
 }
 
+func botLaneUserMessage(opts bots.StartBotTurnOpts) *jsonx.Object {
+	part := jsonx.NewObject()
+	part.Set("type", "text")
+	part.Set("text", opts.UserText)
+	um := jsonx.NewObject()
+	um.Set("role", "user")
+	um.Set("parts", append([]any{part}, opts.FileParts...))
+	return um
+}
+
 func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurnOpts) error {
 	if h.s.Threads == nil {
 		return fmt.Errorf("threads service unavailable")
@@ -1033,20 +1051,13 @@ func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurn
 	}
 	// Remember active bot for this thread before launching the turn so
 	// idleGenerating, InsertTurnAssistant, and Bash env all resolve it immediately.
-	h.s.turnBots.set(opts.ThreadID, opts.BotID, opts.RoomThreadID)
+	h.s.turnBots.set(opts.ThreadID, opts.BotID, opts.RoomThreadID, model)
 
 	data := jsonx.NewObject()
 	data.Set("threadId", opts.ThreadID)
 	data.Set("model", model)
 	if opts.UserText != "" {
-		// A room lane is shown the room's new messages as its user message.
-		part := jsonx.NewObject()
-		part.Set("type", "text")
-		part.Set("text", opts.UserText)
-		um := jsonx.NewObject()
-		um.Set("role", "user")
-		um.Set("parts", []any{part})
-		data.Set("userMessage", um)
+		data.Set("userMessage", botLaneUserMessage(opts))
 	} else {
 		data.Set("userMessage", nil)
 	}
@@ -1100,6 +1111,7 @@ func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text stri
 			ba.Set("avatar", *botAuthor.Avatar)
 		}
 		ba.Set("color", botAuthor.Color)
+		stampBotRan(ctx, db, ba, botAuthor.Model)
 		md.Set("botAuthor", ba)
 	}
 	if len(personalMeta) > 0 {
@@ -1253,6 +1265,7 @@ func (h *serverBotHost) RoomLog(ctx context.Context, threadID string, limit int)
 	}
 	defer rows.Close()
 	var out []bots.RoomLine
+	authors := map[string]bots.RoomLine{} // by message id, the left-out ones too
 	for rows.Next() {
 		var seq int64
 		var id string
@@ -1265,49 +1278,110 @@ func (h *serverBotHost) RoomLog(ctx context.Context, threadID string, limit int)
 		if err != nil || mo == nil {
 			continue
 		}
+		md := roomRowMeta(mdRaw)
+		line := roomAuthor(mo, md)
+		authors[id] = line
 		text := extractTextParts(mo)
-		if text == "" || personal.IsQuietRunReply(text) {
-			continue
-		}
-		var md *jsonx.Object
-		if mdRaw.Valid && mdRaw.String != "" {
-			if v, err := jsonx.Parse([]byte(mdRaw.String)); err == nil {
-				md, _ = jsonx.AsObject(v)
+		var files []any
+		parts, _ := mo.Val("parts").([]any)
+		for _, p := range parts {
+			part, ok := jsonx.AsObject(p)
+			if !ok || part.Val("type") != "file" {
+				continue
+			}
+			if url, _ := part.Val("url").(string); url != "" {
+				files = append(files, part)
 			}
 		}
-		if md == nil {
-			md = jsonx.NewObject()
+		if text == "" && len(files) > 0 {
+			text = "[attachment]"
 		}
-		if jsonx.Truthy(md.Val("personalDuplicateOf")) {
+		if line.Kind == "" || text == "" || personal.IsQuietRunReply(text) || jsonx.Truthy(md.Val("personalDuplicateOf")) {
 			continue
 		}
-		line := bots.RoomLine{ID: id, Kind: "human", Text: text, Seq: seq}
+		line.ID, line.Text, line.FileParts, line.Seq = id, text, files, seq
 		if createdRaw.Valid {
 			if t, err := time.Parse(time.RFC3339Nano, createdRaw.String); err == nil {
 				line.At = t
 			}
 		}
-		if role, _ := mo.Val("role").(string); role == "assistant" {
-			line.Kind = "bot"
-			if src, _ := md.Val("source").(string); src == "room-system" {
-				line.Kind = "system"
-			} else if ba, ok := jsonx.AsObject(md.Val("botAuthor")); ok && ba != nil {
-				line.BotID, _ = ba.Val("botId").(string)
-				line.Name, _ = ba.Val("name").(string)
-				line.Slug, _ = ba.Val("slug").(string)
-			}
-			if line.Kind == "bot" && line.BotID == "" {
-				line.BotID, line.Name, line.Slug = bots.DefaultBotID, "Alma", "alma"
-			}
-		} else if role != "user" {
-			continue
+		for _, q := range threadshttp.QuotesOf(md) {
+			line.Quotes = append(line.Quotes, bots.RoomQuote{ID: q.MessageID, Text: q.Text, Note: q.Note, Kind: map[string]string{"user": "human"}[q.Role]})
 		}
 		out = append(out, line)
 	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	rows.Close() // the authors' lookup may need this connection
+	slices.Reverse(out)
+	h.roomQuoteAuthors(ctx, db, threadID, out, authors)
 	return out
+}
+
+// roomQuoteAuthors names who wrote each quoted message: from the messages
+// just read (known), else from the room's older ones.
+func (h *serverBotHost) roomQuoteAuthors(ctx context.Context, db *sql.DB, threadID string, lines []bots.RoomLine, known map[string]bots.RoomLine) {
+	for i := range lines {
+		for j := range lines[i].Quotes {
+			q := &lines[i].Quotes[j]
+			if q.Kind != "" { // the owner's own message
+				continue
+			}
+			by, ok := known[q.ID]
+			if !ok {
+				by, ok = known[threadID+"--"+q.ID]
+			}
+			if !ok {
+				var msgRaw, mdRaw sql.NullString
+				if db.QueryRowContext(ctx, `
+					SELECT "message", "metadata" FROM "chat_messages"
+					WHERE "id" IN (?, ?) AND "thread_id" = ?`, q.ID, threadID+"--"+q.ID, threadID).Scan(&msgRaw, &mdRaw) == nil {
+					if v, err := jsonx.Parse([]byte(msgRaw.String)); err == nil {
+						if mo, ok := jsonx.AsObject(v); ok {
+							by = roomAuthor(mo, roomRowMeta(mdRaw))
+						}
+					}
+				}
+				known[q.ID] = by // a message that is gone is looked for once
+			}
+			q.Kind, q.BotID, q.Name, q.Slug = by.Kind, by.BotID, by.Name, by.Slug
+		}
+	}
+}
+
+// roomRowMeta is a message row's metadata column, never nil.
+func roomRowMeta(raw sql.NullString) *jsonx.Object {
+	if raw.Valid && raw.String != "" {
+		if v, err := jsonx.Parse([]byte(raw.String)); err == nil {
+			if md, ok := jsonx.AsObject(v); ok {
+				return md
+			}
+		}
+	}
+	return jsonx.NewObject()
+}
+
+// roomAuthor is who wrote a room's message: the Kind, BotID, Name and Slug
+// of its RoomLine, Kind "" for a role a room does not show.
+func roomAuthor(msg, md *jsonx.Object) bots.RoomLine {
+	switch msg.Val("role") {
+	case "user":
+		return bots.RoomLine{Kind: "human"}
+	case "assistant":
+	default:
+		return bots.RoomLine{}
+	}
+	if md.Val("source") == "room-system" {
+		return bots.RoomLine{Kind: "system"}
+	}
+	line := bots.RoomLine{Kind: "bot"}
+	if ba, ok := jsonx.AsObject(md.Val("botAuthor")); ok {
+		line.BotID, _ = ba.Val("botId").(string)
+		line.Name, _ = ba.Val("name").(string)
+		line.Slug, _ = ba.Val("slug").(string)
+	}
+	if line.BotID == "" {
+		line.BotID, line.Name, line.Slug = bots.DefaultBotID, "Alma", "alma"
+	}
+	return line
 }
 
 // RoomLanes is each member's hidden lane thread in a room.

@@ -354,12 +354,28 @@ func IsShellTerminal(t *jsonx.Object) bool {
 	}
 	fg := objOf(t.Val("foreground"))
 	name, _ := strAt(fg, "name")
-	if name == "" {
-		if argv := strsOf(val(fg, "argv")); len(argv) > 0 {
-			name = argv[0]
+	argv := strsOf(val(fg, "argv"))
+	if name == "" && len(argv) > 0 {
+		name = argv[0]
+	}
+	if shells[programName(name)] {
+		return true
+	}
+	return programName(name) == "bwrap" && bwrapInnerShell(argv)
+}
+
+func bwrapInnerShell(fgArgv []string) bool {
+	sep := -1
+	for i := len(fgArgv) - 1; i >= 0; i-- {
+		if fgArgv[i] == "--" {
+			sep = i
+			break
 		}
 	}
-	return shells[programName(name)]
+	if sep < 0 || sep+1 >= len(fgArgv) {
+		return false
+	}
+	return shells[programName(fgArgv[sep+1])]
 }
 
 var (

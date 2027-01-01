@@ -18,6 +18,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
 // Group is the route group's kill-switch name.
@@ -28,11 +29,11 @@ const WSPrefix = "/ws/bun/"
 
 // Register adds the routes, in Express's order.
 func Register(r *router.Registry, s *Sandbox) {
-	r.Handle(http.MethodGet, "/api/bun/status", Group, false, s.status)
-	r.Handle(http.MethodPost, "/api/bun/install", Group, true, install)
-	r.Handle(http.MethodPost, "/api/bun/execute", Group, true, s.executeRoute)
-	r.Handle(http.MethodGet, "/api/bun/executions/:id", Group, false, s.getExecution)
-	r.Handle(http.MethodDelete, "/api/bun/executions/:id", Group, false, s.cancelRoute)
+	r.Handle(http.MethodGet, "/api/bun/status", Group, false, sandbox.RequireLocalPeer(s.status))
+	r.Handle(http.MethodPost, "/api/bun/install", Group, true, sandbox.RequireLocalPeer(install))
+	r.Handle(http.MethodPost, "/api/bun/execute", Group, true, sandbox.RequireLocalPeer(s.executeRoute))
+	r.Handle(http.MethodGet, "/api/bun/executions/:id", Group, false, sandbox.RequireLocalPeer(s.getExecution))
+	r.Handle(http.MethodDelete, "/api/bun/executions/:id", Group, false, sandbox.RequireLocalPeer(s.cancelRoute))
 }
 
 func install(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {

@@ -57,6 +57,17 @@ func hdsRememberAccount(agent herdr.AgentKind, id string) {
 	artPrefSet(hdsLaunchPrefKey(agent), pref)
 }
 
+// Restore before model discovery, which runs before the chip is drawn.
+func (cr *hdsCreating) restoreAccount() {
+	if !cr.accountRestored {
+		cr.accountRestored = true
+		var pref hdsLaunchPref
+		if artPrefGet(hdsLaunchPrefKey(cr.agent), &pref) {
+			cr.account = pref.Account
+		}
+	}
+}
+
 // hdsAccountChip picks the login a new chat starts on; nothing while the
 // agent has only the default one.
 func (a *App) hdsAccountChip(c *ui.Context, p *theme.Palette, cr *hdsCreating) {
@@ -65,13 +76,7 @@ func (a *App) hdsAccountChip(c *ui.Context, p *theme.Palette, cr *hdsCreating) {
 		cr.accountPop.open = false
 		return
 	}
-	if !cr.accountRestored {
-		cr.accountRestored = true
-		var pref hdsLaunchPref
-		if artPrefGet(hdsLaunchPrefKey(cr.agent), &pref) {
-			cr.account = pref.Account
-		}
-	}
+	cr.restoreAccount()
 	T := i18n.T
 	id, name := cr.accountID(), T("herdr.launch.defaultAccount", "Default account")
 	for _, x := range list {
@@ -107,6 +112,9 @@ func (a *App) hdsAccountChip(c *ui.Context, p *theme.Palette, cr *hdsCreating) {
 			}
 			pick := func(to string) {
 				pop.open = false
+				if cr.agent == "codex" && cr.account != to {
+					cr.launch = nil
+				}
 				cr.account = to
 				hdsRememberAccount(cr.agent, to)
 			}
@@ -318,7 +326,7 @@ func (a *App) hdsAccountDialog(c *ui.Context, p *theme.Palette) {
 	label := func(t string) { g4Text(c, t, textXs, 13, 500, p.Foreground) }
 	msgDialog(c, p, "hds-account", &s.pres, s.open, cancel, 400, func() {
 		g4DlgHeader(c, p, title, "")
-		ui.Column(c).Gap(11.375).Padding(6.5, 19.5).Children(func() {
+		ui.Column(c).Gap(11.375).Padding(sgStep6, sgStep16).Children(func() {
 			if s.edit == "" {
 				ui.Row(c.Key("agents")).Gap(4.875).Children(func() {
 					for _, k := range hdsAccountKinds {

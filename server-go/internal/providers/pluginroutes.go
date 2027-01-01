@@ -7,6 +7,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 )
 
 // The plugin-provider account routes (authenticatePluginProvider,
@@ -28,11 +29,11 @@ func (s *Service) registerPluginRoutes(r *router.Registry) {
 	if !PluginRoutesEnabled() {
 		return
 	}
-	r.Handle(http.MethodPost, "/api/providers/:id/authenticate", Group, true, notPlugin)
-	r.Handle(http.MethodPost, "/api/providers/:id/logout", Group, true, notPlugin)
-	r.Handle(http.MethodGet, "/api/providers/:id/accounts", Group, true, notPlugin)
-	r.Handle(http.MethodDelete, "/api/providers/:id/accounts/:accountId", Group, true, notPlugin)
-	r.Handle(http.MethodPost, "/api/providers/:id/refresh-quotas", Group, true, notPlugin)
+	r.Handle(http.MethodPost, "/api/providers/:id/authenticate", Group, true, sandbox.RequireLocalPeer(notPlugin))
+	r.Handle(http.MethodPost, "/api/providers/:id/logout", Group, true, sandbox.RequireLocalPeer(notPlugin))
+	r.Handle(http.MethodGet, "/api/providers/:id/accounts", Group, true, sandbox.RequireLocalPeer(notPlugin))
+	r.Handle(http.MethodDelete, "/api/providers/:id/accounts/:accountId", Group, true, sandbox.RequireLocalPeer(notPlugin))
+	r.Handle(http.MethodPost, "/api/providers/:id/refresh-quotas", Group, true, sandbox.RequireLocalPeer(notPlugin))
 }
 
 // notPlugin answers the routes' isPluginProvider check for an id that is

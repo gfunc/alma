@@ -1,6 +1,6 @@
 import { tool, zodSchema } from 'ai';
 import { z } from 'zod';
-import { startBackgroundCommand, runForegroundCommand, type StreamCallback } from './shellManager';
+import { prepareBashCommand, runForegroundCommand, startBackgroundCommand, type StreamCallback } from './shellManager';
 import { clipOutputForModel } from './outputBudget';
 import { getWorkspaceRoot, getWorkspaceHostId, coercedBoolean } from './utils';
 import { bashCallEnv } from './bashCallEnv';
@@ -274,7 +274,7 @@ export const bashTool = tagNativeTool(
             'overruns — so pass `timeout_ms` when you want to keep a command in the foreground for that duration. ' +
             'With no `timeout_ms` it gets a 120s deadline but is moved to a background shell if it is still running after 60s, and you then ' +
             'wait using BashOutput (default blocking read, bounded to 30s), not rapid polling or TaskOutput. Background shells (run_in_background) have NO default timeout — pass `timeout_ms` only to bound them. ' +
-            'To create or change a file, use Write or Edit, not a python/sed/perl/echo/heredoc command: only their changes reach the thread\'s diff, file history and review.',
+            "To create or change a file, use Write or Edit, not a python/sed/perl/echo/heredoc command: only their changes reach the thread's diff, file history and review.",
         inputSchema: zodSchema(bashInputSchema),
         outputSchema: zodSchema(bashOutputSchema),
         execute: async ({ command, description, timeout_ms, run_in_background = false }, options) => {
@@ -312,14 +312,23 @@ export const bashTool = tagNativeTool(
                 if (leadDenial) throw new ToolPermissionDeniedError(leadDenial);
             }
 
-            await bashApprovalGate(command, cwd, toolCallId, abortSignal);
+            const prepared = prepareBashCommand();
+            if (!prepared.sandboxed) await bashApprovalGate(command, cwd, toolCallId, abortSignal);
 
             // Only top-level (non-subagent) shells resume their thread on completion; a
             // subagent's background shell is transient and surfaced via TaskOutput instead.
             const resumeThreadId = isSubagentExecution ? undefined : context?.threadId;
 
             if (run_in_background) {
-                const snapshot = await startBackgroundCommand(command, description, explicitTimeout, resumeThreadId, bashCallEnv());
+                const callEnv = bashCallEnv();
+                const snapshot = await startBackgroundCommand(
+                    command,
+                    description,
+                    explicitTimeout,
+                    resumeThreadId,
+                    callEnv,
+                    prepared.planFor(command, callEnv)
+                );
                 return {
                     bash_id: snapshot.id,
                     command: snapshot.command,
@@ -380,13 +389,16 @@ export const bashTool = tagNativeTool(
                     // Not when the user sent the turn in the app (it names no source):
                     // the thread may be a channel's all the same, and what the turn
                     // sends belongs in the conversation (Discord: fan).
-                    if (context.source) try {
-                        const { channelMappingService } = await import('../channels/channel-mapping');
-                        const mapping = channelMappingService.getMappingByThreadId(context.threadId);
-                        if (mapping?.chatId) envExtra.ALMA_CHAT_ID = mapping.chatId;
-                    } catch {
-                        /* ignore mapping lookup errors */
-                    }
+                    if (context.source)
+                        try {
+                            const { channelMappingService } = await import('../channels/channel-mapping');
+                            const mapping = channelMappingService.getMappingByThreadId(context.threadId);
+                            // A plugin's chat by its whole address, as `alma send` takes it (#512).
+                            if (mapping?.chatId)
+                                envExtra.ALMA_CHAT_ID = mapping.platform.startsWith('plugin:') ? `${mapping.platform}/${mapping.chatId}` : mapping.chatId;
+                        } catch {
+                            /* ignore mapping lookup errors */
+                        }
                 }
                 const effectiveCommand = await applyRtkAsync(command);
                 // Tell RTK to use Alma's own tracking database so stats stay separate
@@ -396,6 +408,7 @@ export const bashTool = tagNativeTool(
                 console.log(`[Bash] Starting foreground command: toolCallId=${toolCallId}, hasOnStream=${!!onStream}, timeout=${foregroundTimeout}`);
                 const result = await runForegroundCommand(effectiveCommand, foregroundTimeout, onStream, {
                     env: envExtra,
+                    plan: prepared.planFor(effectiveCommand, envExtra),
                     // Only rescue commands nobody bounded; an explicit timeout is a
                     // deadline the caller chose and gets honoured in the foreground.
                     autoPromoteMs: explicitTimeout === undefined ? AUTO_PROMOTE_MS : undefined,

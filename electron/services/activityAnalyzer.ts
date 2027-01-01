@@ -13,7 +13,8 @@ import { getEffectiveToolModel } from '../tool-model';
 import { parseModelString } from '../model-utils';
 import { getAIModelByProviderId } from '../ai-model';
 import { localEmbeddingService } from '../local-embedding-service';
-import { memoryService, type EmbeddingProvider } from '../memory-service';
+import { memoryService, openVikingMemorySourceEnabled, type EmbeddingProvider } from '../memory-service';
+import { databaseService } from '../database-sqlite';
 import type { ActivityStore, ActivitySessionRow, ExtractedEntities, EntityRef, EntityPerson } from './activityStore';
 
 export interface AnalyzerConfig {
@@ -482,6 +483,11 @@ export async function pushActivityMemory(
     candidates: MemoryCandidate[],
     llmModel: LanguageModel
 ): Promise<void> {
+    try {
+        if (openVikingMemorySourceEnabled(databaseService.getSettings()?.settingsData)) return;
+    } catch {
+        return;
+    }
     if (!memoryService.isReady()) return;
     if (!candidates.length) return;
 

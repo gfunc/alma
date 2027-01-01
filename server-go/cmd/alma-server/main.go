@@ -38,8 +38,10 @@ import (
 	"github.com/yetone/alma/server-go/internal/debugsrv"
 	"github.com/yetone/alma/server-go/internal/gctune"
 	"github.com/yetone/alma/server-go/internal/nodechild"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/secrets"
 	"github.com/yetone/alma/server-go/internal/server"
+	"github.com/yetone/alma/server-go/internal/sshlogin"
 	"github.com/yetone/alma/server-go/internal/store"
 )
 
@@ -238,6 +240,35 @@ func listenDaemon(port int, retryFor time.Duration) (net.Listener, error) {
 	return nil, fmt.Errorf("daemon port %d is in use: %w", port, last)
 }
 
+func listenLocalUnixSocket(dataDir string) (net.Listener, string, error) {
+	if dataDir == "" {
+		return nil, "", errors.New("empty data dir for unix socket")
+	}
+	sockPath := filepath.Join(dataDir, "alma.sock")
+	if len(sockPath) >= 100 {
+		return nil, "", fmt.Errorf("unix socket path too long (%d bytes): %s", len(sockPath), sockPath)
+	}
+	if st, err := os.Lstat(sockPath); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return nil, "", fmt.Errorf("refusing to remove non-socket file %s", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return nil, "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, "", err
+	}
+	l, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = l.Close()
+		return nil, "", err
+	}
+	return l, sockPath, nil
+}
+
 func setEnv(env []string, key, value string) []string {
 	out := env[:0:0]
 	for _, kv := range env {
@@ -320,6 +351,9 @@ func resolvedExecPath() string {
 }
 
 func main() {
+	if sshlogin.Askpass() { // started by ssh, for a password
+		return
+	}
 	argv := os.Args[1:]
 	o := parseArgs(argv)
 	if !o.err && o.command == "build-version" {
@@ -341,7 +375,7 @@ func main() {
 		port int
 		err  error
 	)
-	if o.daemon {
+	if o.daemon || isTruthyEnv(os.Getenv("ALMA_STRICT_PORT")) {
 		l, err = listenDaemon(o.port, 3*time.Second)
 		port = o.port
 	} else {
@@ -409,10 +443,18 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second}
-	serveErr := make(chan error, 1)
+	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second, ConnContext: sandbox.ConnContext}
+	serveErr := make(chan error, 2)
 	srv.Booting() // G285: a request before Run waits for its lazyBoot
 	go func() { serveErr <- hs.Serve(l) }()
+	var ul net.Listener
+	if uln, upath, uerr := listenLocalUnixSocket(dataDir); uerr != nil {
+		log.Printf("[alma-server] unix socket disabled: %v", uerr)
+	} else {
+		ul = uln
+		log.Printf("[alma-server] Unix socket on %s (forward with: ssh -N -L %d:%s <user>@<host>)", upath, port, upath)
+		go func() { serveErr <- hs.Serve(ul) }()
+	}
 	runDone := make(chan struct{})
 	var runErr error
 	go func() {
@@ -444,6 +486,9 @@ func main() {
 	sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if hs.Shutdown(sctx) != nil {
 		_ = hs.Close()
+	}
+	if ul != nil {
+		_ = ul.Close()
 	}
 	cancel()
 	<-runDone

@@ -18,8 +18,6 @@ import {
     type FeishuBlocked,
     feishuMappingUserId,
     feishuNewTopicMappingUserId,
-    transcribeFeishuAudioCloud,
-    transcribeFeishuAudioLocal,
     type FeishuSendOutcome,
     type FeishuSettings,
 } from './feishu-bot';
@@ -37,10 +35,11 @@ import {
     toBridgeMessageDelta,
 } from './bridgeEvents';
 import { stripSentPrefix } from './sent-text';
+import { transcribeVoiceFile } from './voice-file';
 import { isEmptyStreamError, isSilentReply } from './silent-reply';
 import { databaseService } from '../database-sqlite';
+import { nodeOwnerMirrorAllowed } from '../ov-owner-gate';
 import { goFeishuBrain } from './go-brain-wire';
-
 
 /** The FeishuBot methods the Go brain calls (goBridgeCall 'bot'). */
 const GO_BRAIN_BOT_METHODS = new Set(['sendMessage', 'sendMessageWithOutcome', 'addReaction', 'removeReaction', 'sendPhoto', 'sendFile']);
@@ -123,6 +122,14 @@ export class FeishuBridge {
         const info = { name: '', feishuId: '' };
         try {
             const userPath = path.join(os.homedir(), '.config', 'alma', 'USER.md');
+            if (
+                !nodeOwnerMirrorAllowed({
+                    mirrorPath: userPath,
+                    settingsJson: databaseService.getSettings()?.settingsData,
+                    dataDir: process.env.ALMA_DATA_DIR || '',
+                })
+            )
+                return info;
             if (fs.existsSync(userPath)) {
                 const content = fs.readFileSync(userPath, 'utf-8');
                 const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
@@ -318,17 +325,9 @@ export class FeishuBridge {
                     str(a.assistantMessageId)
                 );
                 return null;
-            case 'transcribe-local': {
-                // G21a: the Go FeishuBot's local whisper step (whisper.cpp lives here),
-                // after the cloud speech provider when one is picked (skipCloud: Go
-                // already asked it).
-                const cloud = a.skipCloud === true ? null : await transcribeFeishuAudioCloud(str(a.path) ?? '');
-                if (cloud) return { text: cloud };
-                const settingsRow = databaseService.getSettings();
-                const settings = settingsRow ? (JSON.parse(settingsRow.settingsData) as { whisper?: { model?: string; language?: string } }) : {};
-                const text = await transcribeFeishuAudioLocal(str(a.path) ?? '', settings?.whisper?.model || 'base', settings?.whisper?.language || 'auto');
-                return { text: text ?? '' };
-            }
+            case 'transcribe-local':
+                // G21a: the Go FeishuBot's local whisper step.
+                return { text: await transcribeVoiceFile(str(a.path) ?? '', a.skipCloud === true) };
         }
         throw new Error(`unknown call ${call}`);
     }
@@ -873,7 +872,8 @@ SELFIE RULES: wear normal everyday clothes (T-shirt, hoodie, sweater, blouse). K
                     break;
                 }
                 case 'continue': {
-                    await this.bot?.sendMessage(channelId, runContinueCommand('zh', this.platform, channelId, userId, args, !!isGroup));
+                    const who = { owner: this.getOwnerInfo().feishuId, key: 'feishu_id', listed: this.settings.allowlistOnly === true };
+                    await this.bot?.sendMessage(channelId, runContinueCommand('zh', this.platform, channelId, userId, args, !!isGroup, who));
                     break;
                 }
                 case 'new': {

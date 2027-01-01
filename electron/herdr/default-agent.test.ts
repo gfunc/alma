@@ -7,6 +7,7 @@ const rows: Record<string, CoderAgentProvider> = {
     codexPath: { type: 'acp', name: 'Codex', acpCommand: 'C:\\Users\\me\\AppData\\Roaming\\npm\\codex-acp.cmd' },
     claude: { type: 'acp', name: 'Claude Code (ACP)', acpCommand: 'claude-code-acp' },
     pi: { type: 'acp', name: 'pi', acpCommand: '/usr/local/bin/pi-acp' },
+    kimi: { type: 'acp', name: 'Kimi Code (ACP)', acpCommand: 'kimi', acpArgs: ['acp'] },
     gemini: { type: 'acp', name: 'Gemini CLI', acpCommand: 'gemini', acpArgs: ['--experimental-acp'] },
     openai: { type: 'openai', name: 'OpenAI' },
 };
@@ -28,6 +29,13 @@ describe('defaultHerdrAgent', () => {
     it('follows Claude Code and pi over ACP', () => {
         expect(defaultHerdrAgent('claude', lookup)).toBe('claude');
         expect(defaultHerdrAgent('pi', lookup)).toBe('pi');
+    });
+
+    it('follows Kimi Code over ACP', () => {
+        expect(defaultHerdrAgent('kimi', lookup)).toBe('kimi');
+        expect(herdrAgentForAcpCommand('kimi', ['acp'])).toBe('kimi');
+        expect(herdrAgentForAcpCommand('kimi-cli')).toBe('kimi');
+        expect(herdrAgentForAcpCommand('/usr/local/bin/kimi', ['acp'])).toBe('kimi');
     });
 
     it('is Claude Code for an agent herdr has no name for, a non-ACP or missing provider, or a failing lookup', () => {

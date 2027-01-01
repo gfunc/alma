@@ -126,7 +126,13 @@ data class WorktreeSetting(val on: Boolean = false, val base: String = "") {
 data class HerdrTab(val id: String, val workspaceID: String, val number: Int, val label: String, val agentStatus: AgentStatus) {
     /** Whether someone named the tab: herdr labels an unnamed one with its
      *  number ("3"), which says nothing about the conversation. */
-    val isNamed: Boolean get() = label.isNotBlank() && !GENERIC_LABEL.matches(label.trim())
+    val isNamed: Boolean get() {
+        // Every list asks this of every chat: most labels are told from "3"
+        // and "tab 3" by their first letter, without the pattern.
+        val c = label.firstOrNull() ?: return false
+        if (c in 'a'..'z' && c != 't' || c in 'A'..'Z' && c != 'T' || c in '\u4e00'..'\u9fff') return true
+        return label.isNotBlank() && !GENERIC_LABEL.matches(label.trim())
+    }
     val displayName: String get() = if (isNamed) label.trim() else "Tab $number"
 
     companion object {
@@ -856,6 +862,10 @@ data class HerdrToolCall(
     /** A background job's start, so its card can say how long it ran. */
     val startedAt: java.time.Instant? = null,
 ) {
+    /** The files it gave the user with `alma send`. Read once: the chat asks
+     *  each time it draws. */
+    val sent: List<HerdrSent.Sent> by lazy(LazyThreadSafetyMode.PUBLICATION) { HerdrSent.read(this) }
+
     fun string(key: String): String? = input[key]?.string
 
     companion object {
@@ -895,6 +905,8 @@ data class HerdrChatItem(
     /** `notice`: "input" for a slash command the person ran, "output" for
      *  what it printed. */
     val command: String? = null,
+    /** `recap`, when Alma made it: what the user first asked of the session. */
+    val ask: String? = null,
 ) {
     /** `Recap`: Claude Code's summary of where an idle session stands.
      *  `Teammate`: a message an agent-teams teammate sent to this (lead) session. */
@@ -957,14 +969,23 @@ data class HerdrChatTurn(val id: String, val text: String) {
     }
 }
 
-/** A message waiting in Claude Code's queue until the agent takes it. */
+/** A message waiting in the agent's queue until it takes it. */
 @Immutable
-data class HerdrQueuedMessage(val id: String, val text: String) {
+data class HerdrQueuedMessage(
+    val id: String,
+    val text: String,
+    /** The keys that have the agent take what waits at its next step, read off
+     *  its screen (agy's alt+m); Claude Code's are [AgentQueued.claudeKeys]. */
+    val sendKeys: List<String> = emptyList(),
+    /** The agent gives it back to be changed (AgentQueueEdit.kt). An older
+     *  computer never says so. */
+    val editable: Boolean = false,
+) {
     companion object {
         fun from(j: JsonValue): HerdrQueuedMessage? {
             val id = j["id"]?.string ?: return null
             val text = j["text"]?.string ?: return null
-            return HerdrQueuedMessage(id, text)
+            return HerdrQueuedMessage(id, text, j["send_keys"]?.array.orEmpty().mapNotNull { it.string }, j["editable"]?.bool ?: false)
         }
 
         fun list(j: JsonValue?): List<HerdrQueuedMessage> = (j?.array ?: emptyList()).mapNotNull { from(it) }

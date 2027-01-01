@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/yetone/alma/server-go/internal/archiver"
 	"github.com/yetone/alma/server-go/internal/compaction"
 	"github.com/yetone/alma/server-go/internal/computeruse"
@@ -18,7 +19,9 @@ import (
 	"github.com/yetone/alma/server-go/internal/originguard"
 	"github.com/yetone/alma/server-go/internal/speechtext"
 	"github.com/yetone/alma/server-go/internal/tts"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -47,6 +50,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/browserrelay"
 	"github.com/yetone/alma/server-go/internal/bun"
 	"github.com/yetone/alma/server-go/internal/capturehost"
+	"github.com/yetone/alma/server-go/internal/cards"
 	"github.com/yetone/alma/server-go/internal/channels"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/chatsend"
@@ -86,6 +90,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/herdrsock"
 	"github.com/yetone/alma/server-go/internal/hooks"
 	"github.com/yetone/alma/server-go/internal/httpx"
+	"github.com/yetone/alma/server-go/internal/iabchrome"
 	"github.com/yetone/alma/server-go/internal/iabhost"
 	"github.com/yetone/alma/server-go/internal/iabstate"
 	"github.com/yetone/alma/server-go/internal/idempotent"
@@ -101,6 +106,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/mcpoauth"
 	"github.com/yetone/alma/server-go/internal/mcpservers"
 	"github.com/yetone/alma/server-go/internal/memories"
+	"github.com/yetone/alma/server-go/internal/memscope"
 	"github.com/yetone/alma/server-go/internal/mobilepush"
 	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/modelcaps"
@@ -110,12 +116,15 @@ import (
 	"github.com/yetone/alma/server-go/internal/nettunnel"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/nodechild"
+	"github.com/yetone/alma/server-go/internal/ovmigrate"
+	"github.com/yetone/alma/server-go/internal/ownports"
 	"github.com/yetone/alma/server-go/internal/people"
 	"github.com/yetone/alma/server-go/internal/persona"
 	"github.com/yetone/alma/server-go/internal/personal"
 	"github.com/yetone/alma/server-go/internal/pip"
 	"github.com/yetone/alma/server-go/internal/plan"
 	"github.com/yetone/alma/server-go/internal/planmode"
+	"github.com/yetone/alma/server-go/internal/pluginchannels"
 	"github.com/yetone/alma/server-go/internal/plugins"
 	"github.com/yetone/alma/server-go/internal/pluginspath"
 	"github.com/yetone/alma/server-go/internal/poppy"
@@ -133,6 +142,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/remotehosts"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/rtkstats"
+	"github.com/yetone/alma/server-go/internal/sandbox"
 	"github.com/yetone/alma/server-go/internal/schema"
 	"github.com/yetone/alma/server-go/internal/screenlive"
 	"github.com/yetone/alma/server-go/internal/secrets"
@@ -142,6 +152,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/skills"
 	"github.com/yetone/alma/server-go/internal/skillspath"
 	"github.com/yetone/alma/server-go/internal/smallws"
+	"github.com/yetone/alma/server-go/internal/smartclassify"
 	"github.com/yetone/alma/server-go/internal/soulgrow"
 	"github.com/yetone/alma/server-go/internal/startup"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -184,6 +195,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/vitals"
 	"github.com/yetone/alma/server-go/internal/voicesend"
 	"github.com/yetone/alma/server-go/internal/webhooks"
+	"github.com/yetone/alma/server-go/internal/wecom"
 	"github.com/yetone/alma/server-go/internal/weixin"
 	"github.com/yetone/alma/server-go/internal/weixinbridge"
 	"github.com/yetone/alma/server-go/internal/whisper"
@@ -227,6 +239,7 @@ type Server struct {
 	Plugins   *plugins.Service // B94
 	Health    *health.Service
 	soulGrow  *soulgrow.Service
+	smartAlma *smartclassify.Service
 	SettingsW *wshub.Channel
 	SmallWS   *smallws.Hubs // G9: /ws/memory, /ws/skills, /ws/mcp-resources, /ws/debug-sse (nil: Node's)
 	Threads   *threads.Service
@@ -247,6 +260,7 @@ type Server struct {
 	ACP           *acphost.Host                   // nil while Node owns the ACP agents (B102)
 	Relay         *mobilerelay.Runtime            // nil while Node owns the mobile relay connection
 	RelaySync     *mobilerelay.Syncer             // G37: the relay settings applied in Go; nil while Node computes them
+	RelayRenew    *mobilerelay.Renewer            // keeps the Alma account's relay sign-in alive (relay.go)
 	Push          *mobilepush.Sender              // G37b: the phone pushes Go sends (push.go); nil while they are Node's
 	RelayOAuth    *mobilerelay.OAuth              // the relay sign-in flow (B80); nil while Node owns it
 	TeamHost      *teamhost.Runtime               // nil while Node owns the team listener and relay
@@ -257,7 +271,9 @@ type Server struct {
 	FeishuBrain   *feishubridge.Service           // the Feishu / Lark bot's FeishuBridge, unless ALMA_NODE_FEISHU=1
 	WeixinBrain   *weixinbridge.Service           // the WeChat bot's WeixinBridge, unless ALMA_NODE_WEIXIN=1
 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
+	PluginChats   *pluginchannels.Service         // chats that plugins carry in (#382)
 	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
+	Wecom         *wecom.Service                  // WeCom AI Bot long connection: Go's alone, off unless settings.wecom.enabled
 	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
@@ -293,10 +309,12 @@ type Server struct {
 	Questions     *userquestion.Dispatcher        // the AskUserQuestion cards; nil while Node holds them
 	Approvals     *toolapproval.Dispatcher        // the tool approval cards and grants; nil while Node holds them
 	Iab           *iabhost.Hub                    // the native app's in-app browser host (B66); nil while Node owns it
+	browser       *iabchrome.Browser              // the server's own browser (server_browser.go); nil: none
 	TeamWS        *teamws.Hub                     // /ws/team while Node is idle (G23)
 	termWS        *terminal.WS
 	herdrRem      *herdrremote.Service // /api/herdr-remote/ (its HTTP route is in the registry; the socket is matched below)
 	herdrSvc      *herdr.Service       // /api/herdr/ file routes, and /ws/herdr while Node is idle (G57)
+	Cards         *cards.Service       // shareable artifact cards (/api/cards/*)
 	herdrRT       *herdr.Runtime       // G136: herdr on Go (ALMA_GO_HERDR=1)
 	su            selfUpdateState      // G182: the self-updater in Go
 	swarms        *swarm.Service       // G158: swarms on Go (with herdr)
@@ -399,6 +417,26 @@ type Server struct {
 	bootResets []startup.Reset // G51: those threads, for Go's recovery pass
 	recov      recoveryState   // G51
 	appReady   appReadyState   // G52
+
+	wecomApplyOnce      sync.Once
+	wecomApplyMu        sync.Mutex
+	wecomApplyTask      *coalescedLoop
+	wecomApplyCount     atomic.Int32
+	mcpReconcileOnce    sync.Once
+	mcpReconcileMu      sync.Mutex
+	mcpReconcileTask    *coalescedLoop
+	mcpReconcileCount   atomic.Int32
+	lifeCtx             context.Context
+	lifeCancel          context.CancelFunc
+	firstSwitchSpawned  atomic.Int32
+	ovMCPFPMu           sync.Mutex
+	ovMCPFP             string
+	ovMCPFPSet          bool
+	wecomTranscribeAddr func() string
+	wecomTranscribeNeed func(ctx context.Context) error
+	dingtalkWrittenFn   func(*jsonx.Object, *jsonx.Object)
+	feishuWrittenFn     func(*jsonx.Object, *jsonx.Object)
+	applyWecomSettings  func(context.Context) error
 }
 
 // NewSecret returns a random per-launch bridge secret.
@@ -412,6 +450,8 @@ func NewSecret() string {
 // adds ALMA_GO_BRIDGE_SECRET.
 func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, Secret: NewSecret()}
+	s.lifeCtx, s.lifeCancel = context.WithCancel(context.Background())
+	ownports.Add(cfg.PublicPort)
 	cfg.Child.Env = append(cfg.Child.Env, "ALMA_GO_BRIDGE_SECRET="+s.Secret)
 	s.Registry = router.New(cfg.Routes)
 	cfg.Child.Env = mcpChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
@@ -435,6 +475,8 @@ func New(cfg Config) *Server {
 	if s.Registry.Enabled(pip.Group) {                                                                               // G164: the PiP stack is Go's
 		cfg.Child.Env = append(cfg.Child.Env, pipGoKey+"=1")
 	}
+
+	cfg.Child.Env = serverBrowserChildEnv(cfg.Child.Env, serverBrowserOn(s.Registry, cfg.Child.Env))
 
 	// G24: the activity recorder is Go's on a lazy native launch.
 	s.recGo.on = recorderInGo(s.Registry, cfg.Child.Env)
@@ -639,7 +681,13 @@ func New(cfg Config) *Server {
 	if !nodebridge.SyncHubsOwned() { // G8 kill switch: Node's frames come through the upstream
 		s.SettingsW.Upstream = func() string { return "ws://" + s.Child.Addr() + "/ws/settings" }
 	}
-	s.Settings = &settings.Service{DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW, OnWrite: s.Health.Invalidate}
+	s.Settings = &settings.Service{
+		DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW,
+		OnWrite: func() {
+			s.Health.Invalidate()
+			s.requestWecomApply()
+		},
+	}
 	s.SettingsW.OnClientMessage = s.Settings.OnClientMessage
 	s.SettingsW.OnUpstreamMessage = func(msg []byte) bool {
 		s.onNodeSettingsSync(msg)
@@ -650,11 +698,11 @@ func New(cfg Config) *Server {
 	r := s.Registry
 	r.Handle(http.MethodGet, "/api/health", health.Group, false, s.Health.Get)
 	debugsrv.Register(r, func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) }) // PM-510
-	r.Handle(http.MethodGet, "/api/settings", settings.Group, false, s.Settings.Get)
-	r.Handle(http.MethodPut, "/api/settings", settings.Group, true, s.Settings.Put)
-	r.Handle(http.MethodPost, "/api/settings/reset", settings.Group, false, s.Settings.Reset)
+	r.Handle(http.MethodGet, "/api/settings", settings.Group, false, sandbox.RequireLocalPeer(s.Settings.Get))
+	r.Handle(http.MethodPut, "/api/settings", settings.Group, true, sandbox.RequireLocalPeer(s.Settings.Put))
+	r.Handle(http.MethodPost, "/api/settings/reset", settings.Group, false, sandbox.RequireLocalPeer(s.Settings.Reset))
 	r.Handle(http.MethodPost, "/api/remote-launch", settings.RemoteLaunchGroup, true, s.Settings.RemoteLaunch)
-	r.HandleWS("/ws/settings", settings.Group, s.SettingsW)
+	r.HandleWS("/ws/settings", settings.Group, sandbox.RequireLocalPeerHTTP(s.SettingsW))
 	s.SmallWS = smallws.Register(r, smallws.Config{Addr: s.Child.Addr, WaitReady: s.waitReady, Admit: s.admitWS, Idle: s.nodeIdle})
 
 	s.Threads = threads.New(func() string { return "ws://" + s.Child.Addr() + "/ws/threads" }, s.Secret, s.waitReady, s.admitWS,
@@ -688,8 +736,8 @@ func New(cfg Config) *Server {
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
 	}
-	s.Threads.HiddenThread = s.lanes.Has       // after OnBroadcast: the orchestrator above hears a lane, no client does
-	s.Threads.LiveRooms = func() []string {    // a room's members think in their lanes: it has no turn of its own
+	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
+	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
 		if s.Bots == nil {
 			return nil
 		}
@@ -834,6 +882,8 @@ func New(cfg Config) *Server {
 			}
 			return s.Iab
 		}
+		// Where the Browser* tools go: that host, else the server's own browser.
+		tr.Browser = s.turnBrowser
 		// The Bun sandbox, once its routes made it (below), for the native run_script.
 		tr.Bun = func() turns.BunHost {
 			if s.Bun == nil {
@@ -875,7 +925,8 @@ func New(cfg Config) *Server {
 		// B102: ACP turns run their agents in Go when the acp group is on.
 		if r.Enabled(acphost.Group) {
 			s.ACP = acphost.New(acphost.Deps{Hooks: acpHooks{s}, Threads: s.Threads, DB: s.DB,
-				APIPort: strconv.Itoa(cfg.PublicPort), Stderr: os.Stderr, Questions: s.Questions, Approvals: s.Approvals, Secrets: s.acpSecrets})
+				APIPort: strconv.Itoa(cfg.PublicPort), Stderr: os.Stderr, Questions: s.Questions, Approvals: s.Approvals, Secrets: s.acpSecrets,
+				LiveTurn: tr.StreamingTurn})
 		}
 		tr.ACP = func() turns.ACPHost {
 			if s.ACP == nil {
@@ -971,6 +1022,7 @@ func New(cfg Config) *Server {
 				}
 				return s.Personal.MainThreadID(ctx), true
 			},
+			TurnModel: s.chatTurnModel,
 			// G6b: whether a plugin or file-based hook may take part in a send's turn (G1's set).
 			PluginGate: func(ctx context.Context, model string) bool {
 				if s.hooksHasAny(turnHookNames...) {
@@ -985,6 +1037,11 @@ func New(cfg Config) *Server {
 					s.bgResume.markConsumed(id)
 				}
 				return ids
+			},
+			UserStopped: func(tid string) {
+				if s.legion != nil {
+					go s.legion.LeadStopped(lead.AlmaRef(tid))
+				}
 			}})
 	}
 	// B23: /api/chat/completions (text-only requests on custom / openai /
@@ -1014,6 +1071,16 @@ func New(cfg Config) *Server {
 	ths := &threadshttp.Service{DB: s.DB, ThreadSync: s.Bridge.ThreadSync, Node: s.Bridge.ThreadsRT, NodeLong: s.Bridge.ThreadsRTLong, Tasks: s.agentTasks,
 		DataDir: s.cfg.DataDir, PublicPort: s.cfg.PublicPort, Production: childEnvValue(s.cfg.Child.Env, "NODE_ENV") == "production",
 		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add}
+	ths.SnapshotWidget = func(ctx context.Context, threadID, existingID, filePath, title, desc string, assets []string) (string, int, string, string, string, error) {
+		if s.Cards == nil {
+			return "", 0, "", "", "", errors.New("cards service unavailable")
+		}
+		rec, rewrittenHTML, err := s.Cards.SnapshotFromFile(ctx, threadID, "", existingID, filePath, title, desc, assets)
+		if err != nil {
+			return "", 0, "", "", "", err
+		}
+		return rec.ID, rec.Version, rec.Title, rec.Description, rewrittenHTML, nil
+	}
 	s.trash = ths
 	if threadshttp.WorktreeCleanupInGo() {
 		ths.RemoveWorktree = workspaces.RemoveWorktree // G336
@@ -1115,6 +1182,7 @@ func New(cfg Config) *Server {
 		ths.Goals = &threadshttp.Goals{Gen: &toolgen.Service{DB: s.DB, Net: &providers.Streamer{DB: s.DB, ResolveSystemProxy: s.systemProxy}}, NodeLong: s.Bridge.ThreadsRTLong}
 		if s.Threads != nil {
 			ths.Goals.StartTurn = s.Threads.StartTurn // go-bridge(goal-continue)
+			ths.Goals.TurnModel = s.chatTurnModel
 		}
 		s.goals = ths
 	}
@@ -1460,6 +1528,8 @@ func New(cfg Config) *Server {
 	(&promptapps.Service{DB: s.DB}).Register(r)
 	s.toolGroupSummaries = s.newToolGroupSummaryService()
 	s.toolGroupSummaries.Register(r)
+	s.smartAlma = s.newAlmaSmartClassify()
+	s.smartAlma.Register(r, smartclassify.Group, "/api/smart-categories")
 	toolmodel.Register(r, s.DB)
 	analysisGen := &toolgen.Service{DB: s.DB, Net: &providers.Streamer{DB: s.DB, ResolveSystemProxy: s.systemProxy}}
 	analysisRelay := func() (bool, bool) {
@@ -1557,6 +1627,7 @@ func New(cfg Config) *Server {
 		if relaySyncOn(r) {
 			s.RelaySync = s.newRelaySyncer(cfg.PublicPort) // G37: relay.go
 		}
+		s.RelayRenew = s.newRelayRenewer()
 	}
 	// B19: Node's TelegramBot keeps its brain; its Bot API requests and its
 	// getUpdates poll run here (the wire is served only while the group is on).
@@ -1728,6 +1799,7 @@ func New(cfg Config) *Server {
 		},
 		Firewall: s.relayFirewall(), // B96 (G37: Go's LAN direct)
 		Sync:     s.relaySyncFunc(), // G37
+		SignIn:   s.relaySignIn(),
 	})
 	skillspath.Register(r)
 	pluginspath.Register(r)
@@ -1773,6 +1845,26 @@ func New(cfg Config) *Server {
 	gallery.Register(r, s.DB)
 	gallery.RegisterCache(r, s.cfg.DataDir) // B32
 	genui.Register(r)                       // B32
+	s.Cards = &cards.Service{
+		DataDir:     s.cfg.DataDir,
+		PublicPort:  s.cfg.PublicPort,
+		ShareConfig: s.cardsShareConfig,
+		ReadConfig:  s.cardsReadConfig,
+		SaveConfig:  s.cardsSaveConfig,
+		VerifyHerdrSent: func(ctx context.Context, pane, rawPath string) (string, error) {
+			if s.herdrSvc == nil {
+				return "", errors.New("herdr service unavailable")
+			}
+			return s.herdrSvc.VerifySentFile(ctx, pane, rawPath)
+		},
+		Broadcast: func(ctx context.Context, typ string, data any) error {
+			if s.Threads == nil {
+				return nil
+			}
+			return s.Threads.Broadcast(ctx, typ, json.RawMessage(jsonx.Marshal(data)), nil)
+		},
+	}
+	s.Cards.Register(r)
 	// B36: the Responses / Anthropic proxy routes over Chat Completions
 	// (G271: the Anthropic route prepares in Go; Node's prepare keeps the
 	// rest and hands it back).
@@ -1827,7 +1919,10 @@ func New(cfg Config) *Server {
 			return true
 		}
 	}
-	ths.IdleGauge = s.idleGauge           // G23: g23_gauge.go
+	ths.IdleGauge = s.idleGauge // G23: g23_gauge.go
+	if s.ACP != nil {
+		ths.ACPLiveContext = s.ACP.LiveContextUsage
+	}
 	ths.IdleLoopWritten = s.loopWrittenGo // G50: g50_loops.go
 	ths.LoopsOwned = s.loopsOwned         // G208: g208_loopsown.go
 	ths.LoopDeferred = s.loopDeferred
@@ -1871,10 +1966,44 @@ func New(cfg Config) *Server {
 			if prev != nil {
 				prev(previous, current)
 			}
-			s.Dingtalk.SettingsWritten(previous, current)
+			fn := s.Dingtalk.SettingsWritten
+			if s.dingtalkWrittenFn != nil {
+				fn = s.dingtalkWrittenFn
+			}
+			fn(previous, current)
 		}
 	}
-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
+	s.Wecom = wecom.New(wecom.Config{
+		DB:           s.DB,
+		Settings:     s.Settings.Stored,
+		DataDir:      s.cfg.DataDir,
+		WSURL:        func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
+		HTTP:         func() *http.Client { return providers.GlobalClient(s.DB) },
+		Logf:         log.Printf,
+		BotWSURL:     strings.TrimSpace(os.Getenv("ALMA_WECOM_BOT_WS_URL")),
+		Transcribe:   s.wecomTranscribe,
+		BoundChannel: s.boundChannel,
+	})
+	s.Wecom.Register(r)
+	telegrambridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	discordbridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	feishubridge.OwnerGate = s.bridgeOwnerMirrorAllowed
+	peopleScopeByChat := func(platform, externalChatID string) string {
+		db := s.DB()
+		if db == nil || externalChatID == "" {
+			return ""
+		}
+		var tid string
+		if err := db.QueryRow(`SELECT thread_id FROM channel_mappings WHERE external_chat_id = ? AND platform = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, externalChatID, platform).Scan(&tid); err != nil || tid == "" {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return s.routineThreadBot(ctx, tid)
+	}
+	telegrambridge.PeopleScopeBotIDForChat = peopleScopeByChat
+	discordbridge.PeopleScopeBotIDForChat = peopleScopeByChat
+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Wecom: s.chatSendWecom, Plugin: s.pluginChatPush}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
@@ -1916,7 +2045,17 @@ func New(cfg Config) *Server {
 		})
 		if s.FeishuBrain.BotInGo() {
 			feishuSvc.Local = s.FeishuBrain
-			s.Settings.AfterWrite = s.FeishuBrain.SettingsWritten
+			prev := s.Settings.AfterWrite
+			s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+				if prev != nil {
+					prev(previous, current)
+				}
+				fn := s.FeishuBrain.SettingsWritten
+				if s.feishuWrittenFn != nil {
+					fn = s.feishuWrittenFn
+				}
+				fn(previous, current)
+			}
 		}
 	}
 	if s.DiscordBrain != nil && s.DiscordBrain.BotInGo() {
@@ -1980,6 +2119,11 @@ func New(cfg Config) *Server {
 			}
 			if s.Approvals != nil && !toolapproval.AutoApproveOn(previous) && toolapproval.AutoApproveOn(current) {
 				s.Approvals.ApproveWaiting()
+			}
+			// The default permission mode counts in every chat without one of
+			// its own (toolapproval's mode.go).
+			if s.Approvals != nil && toolapproval.DefaultModeOf(previous) != toolapproval.DefaultModeOf(current) {
+				s.Approvals.DefaultModeSet()
 			}
 		}
 	}
@@ -2083,6 +2227,7 @@ func New(cfg Config) *Server {
 			}
 		}
 	}
+	s.PluginChats = s.newPluginChannels()
 	// G284: the raft.build agent (RaftBridge) is Go's; Node makes none.
 	if raftOwned(r) {
 		home, _ := os.UserHomeDir()
@@ -2101,6 +2246,24 @@ func New(cfg Config) *Server {
 				prev(previous, current)
 			}
 			s.Raft.SettingsWritten(previous, current)
+		}
+	}
+	if s.Wecom != nil {
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.requestWecomApply()
+		}
+	}
+	{
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.schedulePostSettingsReconcile(current)
 		}
 	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
@@ -2170,6 +2333,24 @@ func New(cfg Config) *Server {
 	// G38a: the agent Go attaches at a lazy boot (g38_personal.go).
 	personalHost.Pending, personalHost.Idle = s.Personal.Pending, s.nodeIdle
 	personalHost.Busy = func(id string) bool { return s.Threads != nil && s.Threads.Busy(id) }
+	personalHost.GoIsRecovering = func(id string) bool {
+		if s.Threads != nil && s.Threads.HasStopHold(id) {
+			s.recov.seedPending([]string{id})
+			return true
+		}
+		return s.recov.isPending(id)
+	}
+	s.Personal.OnNodeStartRecovery = func(ctx context.Context, ids []string) {
+		dropped := s.recov.setPending(ids)
+		if a := s.Personal.Current(); a != nil {
+			for _, id := range dropped {
+				a.FailUnrecoveredRun(ctx, id)
+			}
+		}
+	}
+	s.Personal.OnNodeRecoverySettled = func(_ context.Context, id string) {
+		s.recov.clearPending(id)
+	}
 	personalHost.OnPendingState = s.personalStateChanged
 	personalHost.OnStateChanged = s.macNotifyStateChanged
 	s.personalNoticesGo(personalHost, ths) // G167: g167_notices.go
@@ -2199,7 +2380,13 @@ func New(cfg Config) *Server {
 	s.Webhooks.Register(r)
 	(&vitals.Service{}).Register(r)
 	if r.Enabled(iabhost.Group) {
+		s.browser = s.newServerBrowser(cfg.DataDir)
+		var local iabhost.LocalBrowser
+		if s.browser != nil {
+			local = s.browser
+		}
 		s.Iab = iabhost.New(iabhost.Config{
+			Local:    local,
 			DB:       s.DB,
 			Settings: s.Settings.Stored,
 			Client:   func() *http.Client { return providers.GlobalClient(s.DB) },
@@ -2279,6 +2466,14 @@ func New(cfg Config) *Server {
 			home, _ := os.UserHomeDir()
 			return agentplugins.Merge(servers, home)
 		}}
+		prevMCPPlugins := s.MCP.Plugins
+		s.MCP.Plugins = func(servers *jsonx.Object) *jsonx.Object {
+			if prevMCPPlugins != nil {
+				servers = prevMCPPlugins(servers)
+			}
+			return s.mergeOpenVikingMCPServer(servers)
+		}
+		s.MCP.FilterTools = filterOpenVikingMCPToolObjects
 		s.MCP.ProxyEnv = func() string {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -2348,6 +2543,12 @@ func New(cfg Config) *Server {
 				ops.Weixin = s.WeixinBrain.CronSend
 			}
 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+			if s.Wecom != nil {
+				ops.Wecom = s.Wecom.CronSend
+			}
+			ops.Plugin = func(ctx context.Context, channel, chat, text string) error {
+				return s.pluginChatPush(ctx, channel, chat, text, nil)
+			}
 			ops.Feishu = s.cronSendFeishu
 			if ths.Reindex != nil && s.Threads != nil {
 				// G10b: a routine's reply is written, indexed and broadcast here.
@@ -2355,7 +2556,13 @@ func New(cfg Config) *Server {
 					push := func(ctx context.Context, typ string, data any) error {
 						return s.Threads.Broadcast(ctx, typ, json.RawMessage(jsonx.Marshal(data)), nil)
 					}
-					return ths.CronPost(ctx, threadID, text, meta, replyTo, cards, push, s.Threads.PushReplyNotify)
+					notify := func(ctx context.Context, threadID, messageID string) error {
+						if !cronops.Silent(ctx) {
+							s.replyNotify(threadID, messageID, "")
+						}
+						return nil
+					}
+					return ths.CronPost(ctx, threadID, text, meta, replyTo, cards, push, notify)
 				}
 			}
 			s.Cron.GoOps = ops.Handle
@@ -2398,7 +2605,12 @@ func New(cfg Config) *Server {
 	memRebuild.State = memReady.State
 	s.memories = &memories.Service{
 		DB: s.DB, Ready: memReady.Ready,
-		Embed:   embeddings.MemoryEmbedder(s.DB, s.Bridge.MemoryEmbed, s.localEmbed.Embed),
+		Embed: embeddings.MemoryEmbedder(s.DB, s.Bridge.MemoryEmbed, s.localEmbed.Embed),
+		Warm: func(ctx context.Context) {
+			if p, err := embeddings.Resolve(ctx, s.DB()); err == nil && p != nil && p.Type == "local" {
+				s.localEmbed.Warm(p.Model)
+			}
+		},
 		Rewrite: memories.QueryRewriter(s.DB, memGen),
 		Sleep:   s.MemSleep,
 		Rebuild: memRebuild,
@@ -2424,6 +2636,11 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.memories.Register(r)
+	if s.Threads != nil {
+		if tr, ok := s.Threads.Turns.(*turns.Runner); ok && tr != nil {
+			tr.PreCompact = s.memories.PreCompactOpenViking
+		}
+	}
 	if s.afterTurn != nil { // G5c-3: a Go turn's memory extraction
 		s.afterTurn.Memory = func(ctx context.Context, threadID string, at *nodebridge.TurnAfterTurn) (*jsonx.Object, error) {
 			return s.memories.AfterTurn(ctx, memories.TurnMemory{
@@ -2439,7 +2656,7 @@ func New(cfg Config) *Server {
 					}
 					out := make([]memories.TurnMessage, len(eff))
 					for i, m := range eff {
-						out[i] = memories.TurnMessage{Role: m.Role, ID: m.ID, Parts: m.Parts, Summary: m.Summary, SentAt: m.SentAt, Zone: m.Zone}
+						out[i] = memories.TurnMessage{Role: m.Role, ID: m.ID, Parts: m.Parts, Summary: m.Summary, SentAt: m.SentAt, Zone: m.Zone, Others: m.Others}
 					}
 					return out, nil
 				},
@@ -2554,15 +2771,24 @@ func (s *Server) syncBroadcast(channel string, msg []byte) bool {
 // directly (a deferred PUT /api/settings or Node-side write) and broadcast
 // settings_updated without running s.Settings.AfterWrite.
 func (s *Server) onNodeSettingsSync(msg []byte) {
-	if s.trash == nil || !s.Registry.Enabled(threadshttp.Group) {
-		return
-	}
 	v, err := jsonx.Parse(msg)
 	if err != nil {
 		return
 	}
 	o, ok := jsonx.AsObject(v)
 	if !ok || o.Val("type") != "settings_updated" {
+		return
+	}
+	var committed *jsonx.Object
+	if s.Settings != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if st, serr := s.Settings.Stored(rctx); serr == nil {
+			committed = st
+		}
+		rcancel()
+	}
+	s.schedulePostSettingsReconcile(committed)
+	if s.trash == nil || !s.Registry.Enabled(threadshttp.Group) {
 		return
 	}
 	if data, ok := jsonx.AsObject(o.Val("data")); ok && threadshttp.AutoArchiveDays(data) > 0 {
@@ -2832,6 +3058,7 @@ func (s *Server) Run(ctx context.Context) error {
 	threads.Run(ctx, s.Registry, s.Threads)
 	go s.Providers.Run(ctx)
 	go s.runRelaySync(ctx) // G37
+	go s.runRelayRenew(ctx)
 	go s.runMacNotify(ctx) // G38b
 	go func() {            // the models.dev (and AIHubMix) catalogs, as Node's startup prewarms them
 		if s.goReady(ctx) == nil {
@@ -2917,6 +3144,9 @@ func (s *Server) Run(ctx context.Context) error {
 			s.Dingtalk.Boot()
 		}
 	}()
+	if s.Wecom != nil {
+		s.requestWecomApply()
+	}
 	if s.raftGo() {
 		go func() { // G284: the boot's initializeRaftBot
 			if s.goReady(ctx) == nil {
@@ -2976,6 +3206,11 @@ var shutdownBudget = 3 * time.Second
 // each other in order), then closes the database: once all are done, or
 // once budget is spent, naming what is still stopping.
 func (s *Server) stopServices(budget time.Duration) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), budget)
+	defer shutdownCancel()
+	if s.lifeCancel != nil {
+		s.lifeCancel()
+	}
 	cutOff := s.runningThreads() // before anything below ends them (g51_keep.go)
 	var (
 		mu      sync.Mutex
@@ -3008,11 +3243,13 @@ func (s *Server) stopServices(budget time.Duration) {
 	stop("recorder", s.recorderClose)     // G24: the recorder's last writes land before the database closes
 	stop("pip", s.pipClose)               // G164: the PiP pump and its daemon client
 	stop("self-update", s.selfUpdateStop) // G182
+	stop("browser", s.serverBrowserClose) // the server's own browser writes its cookies and goes
 	if s.ACP != nil {
 		stop("acp", s.ACP.CleanupAll) // cleanupAllSessions: no agent outlives the app
 	}
+	stop("mcp-reconcile-worker", func() { s.stopMCPReconcileWorkerCtx(shutdownCtx) })
 	if s.MCP != nil {
-		stop("mcp", s.MCP.StopAll)
+		stop("mcp", func() { s.MCP.StopAllContext(shutdownCtx) })
 	}
 	if s.Cron != nil {
 		// Its last writes land before the database closes.
@@ -3081,11 +3318,22 @@ func (s *Server) stopServices(budget time.Duration) {
 	if s.WeixinBrain != nil {
 		stop("weixin", s.WeixinBrain.Close)
 	}
+	if s.PluginChats != nil {
+		stop("plugin-channels", s.PluginChats.Close)
+	}
 	if s.Raft != nil {
 		stop("raft", s.Raft.Close)
 	}
 	if s.Dingtalk != nil {
 		stop("dingtalk", s.Dingtalk.Close)
+	}
+	stop("wecom-apply-worker", func() { s.stopWecomApplyWorkerCtx(shutdownCtx) })
+	if s.Wecom != nil {
+		stop("wecom", func() {
+			if err := s.Wecom.Close(shutdownCtx); err != nil {
+				log.Printf("[WeCom] close on shutdown: %v", err)
+			}
+		})
 	}
 	if s.Chrome != nil {
 		stop("chrome", s.Chrome.Close)
@@ -3100,7 +3348,7 @@ func (s *Server) stopServices(budget time.Duration) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(budget):
+	case <-shutdownCtx.Done():
 		mu.Lock()
 		names := make([]string, 0, len(pending))
 		for n := range pending {
@@ -3121,6 +3369,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if originguard.Refuse(w, r) {
 		return // a web page, not a program of this computer
 	}
+	originguard.Seal(w.Header(), r)
 	if idempotent.Applies(r) && !internalPrefix.MatchString(r.URL.Path) {
 		idempotent.Default.Serve(w, r, http.HandlerFunc(s.serve))
 		return
@@ -3462,6 +3711,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.Personal.ServeNode(w, r)
 		return
 	}
+	if s.PluginChats != nil && r.Method == http.MethodPost && r.URL.Path == pluginchannels.Path && s.fromNode(r) {
+		s.openDB()
+		s.PluginChats.ServeNode(w, r)
+		return
+	}
 	if s.WeixinBrain != nil && s.Registry.Enabled(weixin.Group) && r.Method == http.MethodPost && r.URL.Path == weixinbridge.Path && s.fromNode(r) {
 		s.openDB()
 		s.WeixinBrain.ServeNode(w, r)
@@ -3801,6 +4055,717 @@ func (h afterTurnHost) Run(threadID string, at *nodebridge.TurnAfterTurn, steps 
 	if h.s.toolGroupSummaries != nil && at != nil && at.MessageID != "" {
 		go h.s.toolGroupSummaries.EnqueueMessage(threadID, at.MessageID)
 	}
+}
+
+func (s *Server) schedulePostSettingsReconcile(current *jsonx.Object) {
+	s.requestWecomApply()
+	s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+	if current != nil {
+		s.maybeTriggerFirstSwitchOVMigration(current)
+	}
+}
+
+var firstSwitchAdmission = struct {
+	sync.Mutex
+	inFlight map[string]bool
+	pending  map[string]bool
+}{inFlight: map[string]bool{}, pending: map[string]bool{}}
+
+func admitFirstSwitchTrigger(key string) bool {
+	firstSwitchAdmission.Lock()
+	defer firstSwitchAdmission.Unlock()
+	if firstSwitchAdmission.inFlight[key] {
+		firstSwitchAdmission.pending[key] = true
+		return false
+	}
+	firstSwitchAdmission.inFlight[key] = true
+	return true
+}
+
+func (s *Server) maybeTriggerFirstSwitchOVMigration(current *jsonx.Object) {
+	if current == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(current.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	baseURL, _ := ov.Val("baseUrl").(string)
+	apiKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(apiKey) == "" {
+		log.Printf("[ovmigrate] first-switch migration skipped: openviking baseUrl or apiKey not explicitly set")
+		return
+	}
+	home, _ := os.UserHomeDir()
+	sourceKey := filepath.Clean(filepath.Join(home, ".config", "alma"))
+	if !admitFirstSwitchTrigger(sourceKey) {
+		return
+	}
+	s.firstSwitchSpawned.Add(1)
+	go s.runFirstSwitchWorker(sourceKey)
+}
+
+func (s *Server) runFirstSwitchWorker(sourceKey string) {
+	for {
+		s.runFirstSwitchOVMigration()
+		firstSwitchAdmission.Lock()
+		if firstSwitchAdmission.pending[sourceKey] {
+			delete(firstSwitchAdmission.pending, sourceKey)
+			firstSwitchAdmission.Unlock()
+			continue
+		}
+		delete(firstSwitchAdmission.inFlight, sourceKey)
+		delete(firstSwitchAdmission.pending, sourceKey)
+		firstSwitchAdmission.Unlock()
+		return
+	}
+}
+
+func (s *Server) runFirstSwitchOVMigration() {
+	baseCtx := s.lifeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
+	defer cancel()
+	db := s.DB()
+	if db == nil {
+		log.Printf("[ovmigrate] first-switch migration skipped: database not open")
+		return
+	}
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw); err != nil {
+		return
+	}
+	parsed, perr := jsonx.Parse([]byte(raw))
+	if perr != nil {
+		return
+	}
+	committed, ok := jsonx.AsObject(parsed)
+	if !ok || committed == nil {
+		return
+	}
+	m, _ := jsonx.AsObject(committed.Val("memory"))
+	if m == nil {
+		return
+	}
+	src, _ := m.Val("source").(string)
+	if strings.TrimSpace(src) != "openviking" {
+		return
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	if ov == nil {
+		return
+	}
+	rawBase, _ := ov.Val("baseUrl").(string)
+	rawKey, _ := ov.Val("apiKey").(string)
+	if strings.TrimSpace(rawBase) == "" || strings.TrimSpace(rawKey) == "" {
+		return
+	}
+	// One committed settings read for source, client values and cfgHash.
+	cfg := memories.ParseOpenVikingSettings(ov)
+	cfgHash := persona.ConfigHashForSettings(cfg.BaseURL, cfg.Account, cfg.User, cfg.APIKey)
+	dataDir := persona.ResolveDataDir()
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = s.cfg.DataDir
+	}
+	home, _ := os.UserHomeDir()
+	fence := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if persona.MemorySourceFromDB(db) != "openviking" {
+			return errors.New("ovmigrate: superseded migration: memory.source is no longer openviking")
+		}
+		if persona.ConfigHashForDB(db) != cfgHash {
+			return errors.New("ovmigrate: superseded migration: openviking settings changed")
+		}
+		return nil
+	}
+	opts := ovmigrate.Options{
+		Scope:          memscope.Scope{Kind: memscope.ScopeDefault},
+		LocalDir:       filepath.Join(home, ".config", "alma"),
+		DataDir:        dataDir,
+		DestinationKey: cfgHash,
+		BaseURL:        cfg.BaseURL,
+		APIKey:         cfg.APIKey,
+		Account:        cfg.Account,
+		User:           cfg.User,
+		DB:             db,
+		ResolveClient: func(rctx context.Context) (ovmigrate.FileStore, memscope.Paths, error) {
+			c, paths, _, err := persona.ResolveOVClientForValues(rctx, cfg.BaseURL, cfg.Account, cfg.User, cfg.APIKey)
+			if err != nil {
+				return nil, memscope.Paths{}, err
+			}
+			return c, paths, nil
+		},
+		BeforeUpload:   fence,
+		BeforeFinalize: fence,
+	}
+	st := ovmigrate.Status(opts)
+	if st.Done || st.Running {
+		log.Printf("[ovmigrate] first-switch migration skipped: done=%v running=%v", st.Done, st.Running)
+		return
+	}
+	res, err := ovmigrate.Migrate(ctx, opts)
+	if err != nil {
+		log.Printf("[ovmigrate] first-switch migration failed (status lastError set): %v", err)
+		return
+	}
+	log.Printf("[ovmigrate] first-switch migration finished: done=%v skipped=%v uploadedFiles=%d importedMemories=%d", res.Done, res.Skipped, res.UploadedFiles, res.ImportedMemories)
+}
+
+func filterOpenVikingMCPToolObjects(serverName string, tools []*jsonx.Object) []*jsonx.Object {
+	if serverName != "openviking" {
+		return tools
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if n, ok := t.Val("name").(string); ok {
+			names = append(names, n)
+		}
+	}
+	allowed := memories.OpenVikingReadOnlyToolFilter(names)
+	keep := make(map[string]bool, len(allowed))
+	for _, n := range allowed {
+		keep[n] = true
+	}
+	seen := make(map[string]bool, len(keep))
+	out := make([]*jsonx.Object, 0, len(keep))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		n, _ := t.Val("name").(string)
+		if keep[n] && !seen[n] {
+			seen[n] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (s *Server) mergeOpenVikingMCPServer(servers *jsonx.Object) *jsonx.Object {
+	out := jsonx.NewObject()
+	if servers != nil {
+		for _, k := range servers.Keys() {
+			out.Set(k, servers.Val(k))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ov := s.rawOpenVikingObj(ctx)
+	cancel()
+	if ov == nil {
+		return out
+	}
+	baseURL, _ := ov.Val("baseUrl").(string)
+	apiKey, _ := ov.Val("apiKey").(string)
+	baseURL = strings.TrimSpace(baseURL)
+	apiKey = strings.TrimSpace(apiKey)
+	if baseURL == "" || apiKey == "" {
+		return out
+	}
+	entry := jsonx.NewObject()
+	entry.Set("url", strings.TrimRight(baseURL, "/")+"/mcp")
+	headers := jsonx.NewObject()
+	headers.Set("X-API-Key", apiKey)
+	entry.Set("headers", headers)
+	out.Set("openviking", entry)
+	return out
+}
+
+func ovMCPFPFromRawObj(ov *jsonx.Object) string {
+	if ov == nil {
+		return "none"
+	}
+	b, _ := ov.Val("baseUrl").(string)
+	k, _ := ov.Val("apiKey").(string)
+	a, _ := ov.Val("account").(string)
+	u, _ := ov.Val("user").(string)
+	return strings.TrimSpace(b) + "\n" + strings.TrimSpace(k) + "\n" + strings.TrimSpace(a) + "\n" + strings.TrimSpace(u)
+}
+
+func ovMCPFPFromSettingsObj(o *jsonx.Object) string {
+	if o == nil {
+		return "none"
+	}
+	m, _ := jsonx.AsObject(o.Val("memory"))
+	if m == nil {
+		return "none"
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	return ovMCPFPFromRawObj(ov)
+}
+
+func (s *Server) rawOpenVikingObj(ctx context.Context) *jsonx.Object {
+	db := s.DB()
+	if db == nil {
+		return nil
+	}
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&raw); err != nil {
+		return nil
+	}
+	v, err := jsonx.Parse([]byte(raw))
+	if err != nil {
+		return nil
+	}
+	root, ok := jsonx.AsObject(v)
+	if !ok || root == nil {
+		return nil
+	}
+	m, _ := jsonx.AsObject(root.Val("memory"))
+	if m == nil {
+		return nil
+	}
+	ov, _ := jsonx.AsObject(m.Val("openviking"))
+	return ov
+}
+
+func (s *Server) ovMCPFPFromRawDB() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return ovMCPFPFromRawObj(s.rawOpenVikingObj(ctx))
+}
+
+func (s *Server) requestMCPReconcileIfChanged(fp string) {
+	if s.MCP == nil {
+		return
+	}
+	s.ovMCPFPMu.Lock()
+	changed := !s.ovMCPFPSet || s.ovMCPFP != fp
+	if changed {
+		s.ovMCPFP = fp
+		s.ovMCPFPSet = true
+	}
+	s.ovMCPFPMu.Unlock()
+	if !changed {
+		return
+	}
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
+	if s.mcpReconcileTask != nil && s.mcpReconcileTask.stopped() {
+		return
+	}
+	s.mcpReconcileOnce.Do(func() {
+		s.mcpReconcileTask = newCoalescedLoop()
+		s.mcpReconcileTask.wg.Add(1)
+		go s.runMCPReconcileLoop(s.mcpReconcileTask)
+	})
+	if s.mcpReconcileTask != nil {
+		s.mcpReconcileTask.kick()
+	}
+}
+
+func (s *Server) runMCPReconcileLoop(w *coalescedLoop) {
+	defer w.wg.Done()
+	for w.nextSignal(50 * time.Millisecond) {
+		if s.MCP == nil {
+			return
+		}
+		s.mcpReconcileCount.Add(1)
+		ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 45*time.Second)
+		_, msg := s.MCP.Reconnect(ctx, "openviking")
+		cancel()
+		if msg != "" && !strings.Contains(msg, "not found in config") && !w.stopped() {
+			log.Printf("[MCP] openviking reconcile: %s", msg)
+		}
+	}
+}
+
+func (s *Server) stopMCPReconcileWorkerCtx(ctx context.Context) {
+	s.mcpReconcileMu.Lock()
+	defer s.mcpReconcileMu.Unlock()
+	if s.mcpReconcileTask != nil {
+		s.mcpReconcileTask.stopContext(ctx)
+	}
+}
+
+func (s *Server) stopMCPReconcileWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s.stopMCPReconcileWorkerCtx(ctx)
+}
+
+func (s *Server) bridgeOwnerMirrorAllowed(home string) bool {
+	dataDir := s.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = persona.ResolveDataDir()
+	}
+	return persona.OwnerMirrorAllowed(s.DB(), filepath.Join(home, ".config", "alma", "USER.md"), dataDir)
+}
+
+func (s *Server) chatSendWecom(ctx context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
+	out := func(kv ...any) *jsonx.Object {
+		o := jsonx.NewObject()
+		for i := 0; i+1 < len(kv); i += 2 {
+			o.Set(kv[i].(string), kv[i+1])
+		}
+		return o
+	}
+	if s.Wecom == nil || s.Wecom.Status().State != wecom.StateConnected {
+		return out("inactive", true), true
+	}
+	chatID, _ := req.Val("chatId").(string)
+	if chatID == "" {
+		return out("failed", true, "message", "chatId required"), true
+	}
+	kind, _ := req.Val("kind").(string)
+	var err error
+	if kind == "text" {
+		text, _ := req.Val("text").(string)
+		err = s.Wecom.SendText(ctx, chatID, text)
+	} else {
+		fp, _ := req.Val("filePath").(string)
+		caption, _ := req.Val("caption").(string)
+		if fp == "" {
+			return out("failed", true, "message", "filePath required"), true
+		}
+		err = s.Wecom.SendFile(ctx, chatID, fp, caption)
+	}
+	if err != nil {
+		return out("failed", true, "message", err.Error()), true
+	}
+	return out("sent", true), true
+}
+
+type coalescedLoop struct {
+	ch       chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func newCoalescedLoop() *coalescedLoop {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &coalescedLoop{ch: make(chan struct{}, 1), stopCh: make(chan struct{}), ctx: ctx, cancel: cancel}
+}
+
+func (c *coalescedLoop) ctxOrBackground() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *coalescedLoop) kick() {
+	if c == nil {
+		return
+	}
+	select {
+	case c.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (c *coalescedLoop) stopped() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *coalescedLoop) nextSignal(coalesceWindow time.Duration) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.stopCh:
+		return false
+	case <-c.ch:
+	}
+	timer := time.NewTimer(coalesceWindow)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return false
+		case <-timer.C:
+			return !c.stopped()
+		case <-c.ch:
+		}
+	}
+}
+
+func (c *coalescedLoop) stopContext(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	done := make(chan struct{})
+	go func() { c.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (c *coalescedLoop) stop(budget time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	c.stopContext(ctx)
+}
+
+func (s *Server) requestWecomApply() {
+	if s.Wecom == nil {
+		return
+	}
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
+	if s.wecomApplyTask != nil && s.wecomApplyTask.stopped() {
+		return
+	}
+	s.wecomApplyOnce.Do(func() {
+		s.wecomApplyTask = newCoalescedLoop()
+		s.wecomApplyTask.wg.Add(1)
+		go s.runWecomApplyLoop(s.wecomApplyTask)
+	})
+	if s.wecomApplyTask != nil {
+		s.wecomApplyTask.kick()
+	}
+}
+
+func (s *Server) stopWecomApplyWorkerCtx(ctx context.Context) {
+	s.wecomApplyMu.Lock()
+	defer s.wecomApplyMu.Unlock()
+	if s.wecomApplyTask != nil {
+		s.wecomApplyTask.stopContext(ctx)
+	}
+}
+
+func (s *Server) stopWecomApplyWorker() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.stopWecomApplyWorkerCtx(ctx)
+}
+
+func (s *Server) waitWecomSettingsReady(stopCh <-chan struct{}, budget time.Duration) bool {
+	deadline := time.NewTimer(budget)
+	defer deadline.Stop()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if s.DB() != nil && s.Settings != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := s.Settings.Stored(ctx)
+			cancel()
+			if err == nil {
+				return true
+			}
+		}
+		select {
+		case <-stopCh:
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+var (
+	wecomReadinessBudget        = 60 * time.Second
+	wecomReadinessRetryInterval = 30 * time.Second
+	wecomReadinessTimeouts      atomic.Int32
+)
+
+func (s *Server) runWecomApplyLoop(w *coalescedLoop) {
+	defer w.wg.Done()
+	for w.nextSignal(50 * time.Millisecond) {
+		for !s.waitWecomSettingsReady(w.ctxOrBackground().Done(), wecomReadinessBudget) {
+			if w.stopped() {
+				return
+			}
+			wecomReadinessTimeouts.Add(1)
+			log.Printf("[WeCom] settings not ready within %v; will retry on new settings signal or retry interval", wecomReadinessBudget)
+			timer := time.NewTimer(wecomReadinessRetryInterval)
+			select {
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
+				return
+			case <-w.ch:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if w.stopped() {
+			return
+		}
+		s.requestMCPReconcileIfChanged(s.ovMCPFPFromRawDB())
+		for attempt := 0; attempt < 3; attempt++ {
+			if w.stopped() {
+				return
+			}
+			if s.Wecom == nil {
+				break
+			}
+			s.wecomApplyCount.Add(1)
+			ctx, cancel := context.WithTimeout(w.ctxOrBackground(), 20*time.Second)
+			fn := s.Wecom.ApplySettings
+			if s.applyWecomSettings != nil {
+				fn = s.applyWecomSettings
+			}
+			err := fn(ctx)
+			cancel()
+			if err == nil {
+				break
+			}
+			if w.stopped() {
+				return
+			}
+			log.Printf("[WeCom] apply settings failed (attempt %d): %v", attempt+1, err)
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-w.ctxOrBackground().Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func wecomTranscribeText(ctx context.Context, audioPath string, cloud func(context.Context, string) (string, error), local func(context.Context, string) (string, error)) (string, error) {
+	p := strings.TrimSpace(audioPath)
+	if p == "" {
+		return "", nil
+	}
+	if cloud != nil {
+		if t, err := cloud(ctx, p); err == nil && strings.TrimSpace(t) != "" {
+			return strings.TrimSpace(t), nil
+		}
+	}
+	if local == nil {
+		return "", nil
+	}
+	t, err := local(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(t), nil
+}
+
+const wecomTranscribeTimeout = 55 * time.Second
+
+func (s *Server) wecomTranscribe(ctx context.Context, audioPath string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, wecomTranscribeTimeout)
+	defer cancel()
+	stt := &cloudstt.Service{DB: s.DB, Resolve: s.systemProxy}
+	cloud := func(c context.Context, p string) (string, error) {
+		res, err := stt.TranscribeFile(c, p)
+		if err != nil {
+			return "", err
+		}
+		if res == nil {
+			return "", nil
+		}
+		return res.Text, nil
+	}
+	resolveAddr := func() string {
+		if s.wecomTranscribeAddr != nil {
+			return s.wecomTranscribeAddr()
+		}
+		if s.Child != nil {
+			return s.Child.Addr()
+		}
+		return ""
+	}
+	local := func(c context.Context, p string) (string, error) {
+		if err := c.Err(); err != nil {
+			return "", err
+		}
+		addr := resolveAddr()
+		if addr == "" {
+			need := s.wecomTranscribeNeed
+			if need == nil {
+				need = s.needWait("wecom transcribe")
+			}
+			if err := need(c); err != nil {
+				return "", fmt.Errorf("wecom transcribe node wake: %w", err)
+			}
+			addr = resolveAddr()
+			if addr == "" {
+				return "", errors.New("wecom transcribe: node child address unavailable after wake")
+			}
+		}
+		if err := c.Err(); err != nil {
+			return "", err
+		}
+		for {
+			dctx, dcancel := context.WithTimeout(c, 200*time.Millisecond)
+			conn, derr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(dctx, "tcp", addr)
+			dcancel()
+			if derr == nil {
+				_ = conn.Close()
+				break
+			}
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-c.Done():
+				timer.Stop()
+				return "", c.Err()
+			case <-timer.C:
+			}
+		}
+		b := jsonx.NewObject()
+		b.Set("op", "wecom-transcribe")
+		b.Set("path", p)
+		b.Set("skipCloud", true)
+		req, err := http.NewRequestWithContext(c, http.MethodPost, "http://"+addr+"/__alma_go/feishu", strings.NewReader(jsonx.MarshalString(b)))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Alma-Go-Secret", s.Secret)
+		resp, err := (&http.Client{Timeout: wecomTranscribeTimeout}).Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		var out struct {
+			Text    string `json:"text"`
+			ErrText string `json:"error"`
+		}
+		decErr := json.Unmarshal(raw, &out)
+		if resp.StatusCode != http.StatusOK {
+			if decErr == nil && out.ErrText != "" {
+				return "", errors.New(out.ErrText)
+			}
+			return "", errors.New("wecom transcribe bridge HTTP " + strconv.Itoa(resp.StatusCode))
+		}
+		if rerr != nil {
+			return "", fmt.Errorf("wecom transcribe read: %w", rerr)
+		}
+		if decErr != nil {
+			return "", fmt.Errorf("wecom transcribe response decode: %w", decErr)
+		}
+		return strings.TrimSpace(out.Text), nil
+	}
+	return wecomTranscribeText(tctx, audioPath, cloud, local)
 }
 
 // pendingSendVoice is invokePendingSendVoice: the Telegram brain's pending

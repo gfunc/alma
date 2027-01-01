@@ -62,6 +62,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
@@ -342,6 +343,9 @@ object MarkdownTablePresenter {
         val columnCount: Int,
         val herdrComputer: String? = null,
         val openOnComputer: ((String) -> Unit)? = null,
+        /** Opens its links, where that isn't as everywhere else: a side chat
+         *  on another computer. */
+        val links: androidx.compose.ui.platform.UriHandler? = null,
     ) {
         val totalRowCount: Int get() = rows.size
     }
@@ -355,6 +359,7 @@ object MarkdownTablePresenter {
         table: TableBlock,
         herdrComputer: String? = null,
         openOnComputer: ((String) -> Unit)? = null,
+        links: androidx.compose.ui.platform.UriHandler? = null,
     ) {
         val rows = extractTableRows(table)
         val cols = rows.maxOfOrNull { it.size } ?: 0
@@ -365,6 +370,7 @@ object MarkdownTablePresenter {
             columnCount = cols,
             herdrComputer = herdrComputer,
             openOnComputer = openOnComputer,
+            links = links,
         )
     }
 
@@ -385,6 +391,10 @@ internal fun MarkdownTableCard(table: TableBlock) {
     val shape = RoundedCornerShape(Theme.Radius.code)
     val herdrComputer = LocalHerdrComputer.current
     val openOnComputer = LocalOpenOnComputer.current
+    // A side chat on another computer opens links there.
+    val app = me.yetone.alma.app.LocalApp.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val links = remember(app) { if (app?.isAside == true) me.yetone.alma.app.appLinks(context, app) else null }
     val expandDesc = L10n.tr("Expand table")
 
     Column(
@@ -415,7 +425,7 @@ internal fun MarkdownTableCard(table: TableBlock) {
                         }
                         .pressable(scale = 0.92f, dim = 0.75f) {
                             Haptics.selection()
-                            MarkdownTablePresenter.present(table, herdrComputer, openOnComputer)
+                            MarkdownTablePresenter.present(table, herdrComputer, openOnComputer, links)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -425,7 +435,9 @@ internal fun MarkdownTableCard(table: TableBlock) {
         }
         Hairline()
         val rowEdges = remember(rows.size) { IntArray(rows.size) }
-        val words = tableWords(table, rows, cols)?.rows
+        val table = tableWords(table, rows, cols)
+        val words = table?.rows
+        val globe = globe(table?.needGlobe == true)
         val moved = remember { mutableIntStateOf(0) }
         val color = LocalContentColor.current
         val padX = with(LocalDensity.current) { PAD_X.roundToPx() }
@@ -436,7 +448,7 @@ internal fun MarkdownTableCard(table: TableBlock) {
         }
         Layout(
             content = {
-                words?.forEach { RowWordsView(it, color, padY, moved) }
+                words?.forEach { RowWordsView(it, color, globe, padY, moved) }
                 for (i in own) {
                     val cell = rows[i / cols][i % cols]
                     Box(Modifier.padding(horizontal = PAD_X, vertical = PAD_Y)) {
@@ -508,9 +520,13 @@ private fun tableWords(table: TableBlock, rows: List<List<TableCell>>, cols: Int
     if (LocalLayoutDirection.current != LayoutDirection.Ltr) return null
     val density = LocalDensity.current
     val fonts = LocalFontFamilyResolver.current
-    val code = Theme.Surface.inlineCode
-    val words = remember(rows, density, fonts, code) { TableWords.take(table, rows, cols, density, fonts, code) }
-    DisposableEffect(words) { onDispose { TableWords.keep(table, words) } }
+    val look = TableWords.Look(Theme.accent, Theme.Surface.inlineCode)
+    val held = remember(rows, density, fonts, look) { arrayOf(TableWords.take(table, rows, cols, density, fonts, look)) }
+    DisposableEffect(held) { onDispose { TableWords.keep(table, held[0]) } }
+    // Only a table that waits for a site's icon hears of the ones that come.
+    val come = if (held[0].waits.isEmpty()) 0 else Favicons.version.intValue
+    val words = remember(held, come) { held[0].arrived(rows).also { held[0] = it } }
+    LoadFavicons(words.waits)
     return words
 }
 
@@ -529,7 +545,9 @@ fun MarkdownTableFullscreenHost() {
             CompositionLocalProvider(
                 LocalHerdrComputer provides item.herdrComputer,
                 LocalOpenOnComputer provides item.openOnComputer,
+                LocalUriHandler provides (item.links ?: LocalUriHandler.current),
             ) {
+                me.yetone.alma.design.HidesWhatItCovers()
                 MarkdownTableFullscreenView(item) {
                     Haptics.selection()
                     MarkdownTablePresenter.dismiss()

@@ -16,6 +16,7 @@ import { DiscordBot, type DiscordSettings } from './discord-bot';
 import { channelMappingService, getWorkspaceIdForChannel } from './channel-mapping';
 import { isAttachedThread, runContinueCommand, sourceIsPlatform } from './channel-continue';
 import { databaseService } from '../database-sqlite';
+import { forwardNodePersonCreate, lookupNodeBridgePeopleBotId, nodeBridgeOvMode, nodeOwnerMirrorAllowed } from '../ov-owner-gate';
 import { squashWhitespace, stripSentPrefix } from './sent-text';
 import { isSilentReply } from './silent-reply';
 import {
@@ -308,13 +309,7 @@ export class DiscordBridge {
             case 'workspace':
                 return { workspaceId: getWorkspaceIdForChannel('discord', channelId) ?? null };
             case 'create-thread': {
-                const t = databaseService.createThread(
-                    str(a.title) ?? 'New Chat',
-                    str(a.model),
-                    str(a.workspaceId),
-                    undefined,
-                    str(a.parentThreadId)
-                );
+                const t = databaseService.createThread(str(a.title) ?? 'New Chat', str(a.model), str(a.workspaceId), undefined, str(a.parentThreadId));
                 return { id: t.id };
             }
             case 'update-thread': {
@@ -585,6 +580,14 @@ export class DiscordBridge {
         const info = { name: '', discordId: '', telegramId: '' };
         try {
             const userPath = path.join(os.homedir(), '.config', 'alma', 'USER.md');
+            if (
+                !nodeOwnerMirrorAllowed({
+                    mirrorPath: userPath,
+                    settingsJson: databaseService.getSettings()?.settingsData,
+                    dataDir: process.env.ALMA_DATA_DIR || '',
+                })
+            )
+                return info;
             if (fs.existsSync(userPath)) {
                 const content = fs.readFileSync(userPath, 'utf-8');
                 const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
@@ -909,7 +912,17 @@ export class DiscordBridge {
             }
 
             if (this.ws?.readyState === WebSocket.OPEN) {
-                const { parts, ephemeralContext } = await this.buildTurnInput(channelId, userId, text, username, imagePaths, audioPaths, filePaths, isGroupChat, avatarUrl);
+                const { parts, ephemeralContext } = await this.buildTurnInput(
+                    channelId,
+                    userId,
+                    text,
+                    username,
+                    imagePaths,
+                    audioPaths,
+                    filePaths,
+                    isGroupChat,
+                    avatarUrl
+                );
 
                 try {
                     this.ws.send(
@@ -959,7 +972,8 @@ export class DiscordBridge {
                     break;
                 }
                 case 'continue': {
-                    await this.sendMessageDedup(channelId, runContinueCommand('en', 'discord', channelId, userId, args, !!isGuild));
+                    const who = { owner: this.getOwnerInfo().discordId, key: 'discord_id' };
+                    await this.sendMessageDedup(channelId, runContinueCommand('en', 'discord', channelId, userId, args, !!isGuild, who));
                     break;
                 }
                 case 'new': {
@@ -1482,9 +1496,7 @@ export class DiscordBridge {
                         finalText = [finalText, completionText].filter(Boolean).join('\n');
                         debugLog(`[DiscordBridge] handleGenerationCompleted: added AttemptCompletion result, length=${completionText.length}`);
                     }
-                    debugLog(
-                        `[DiscordBridge] handleGenerationCompleted: DB finalText length=${finalText.length}, first 100: ${finalText.substring(0, 100)}`
-                    );
+                    debugLog(`[DiscordBridge] handleGenerationCompleted: DB finalText length=${finalText.length}, first 100: ${finalText.substring(0, 100)}`);
                 } else {
                     debugLog(`[DiscordBridge] handleGenerationCompleted: no assistant message found in DB for thread ${data.threadId}`);
                 }
@@ -1764,7 +1776,21 @@ export class DiscordBridge {
                             break;
                         }
                     }
-                    if (!existingProfileName) {
+                    if (nodeBridgeOvMode(databaseService.getSettings()?.settingsData)) {
+                        if (!existingProfileName) {
+                            const content = `---\ndiscord_id: "${userId}"\ndiscord_username: "${username || ''}"\n---\nDiscord user. First seen in Discord chat.`;
+                            const botId = lookupNodeBridgePeopleBotId(
+                                (sql, ...params) =>
+                                    databaseService
+                                        .getSqlite()
+                                        ?.prepare(sql)
+                                        .all(...params),
+                                'discord',
+                                channelId
+                            );
+                            void forwardNodePersonCreate({ name: safeName, content, ...(botId ? { botId } : {}) }).catch(() => {});
+                        }
+                    } else if (!existingProfileName) {
                         const profilePath = path.join(peopleDir, `${safeName}.md`);
                         if (!fs.existsSync(profilePath)) {
                             const content = `---\ndiscord_id: "${userId}"\ndiscord_username: "${username || ''}"\n---\nDiscord user. First seen in Discord chat.`;

@@ -40,7 +40,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -55,7 +54,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -68,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.yetone.alma.app.LocalApp
 import me.yetone.alma.chat.ImageLightboxView
@@ -499,6 +498,10 @@ internal fun BoardScreen(
             openCard, d.board, snapshot, store, api,
             onDismiss = { ui.open = null },
             save = { fields -> call("Couldn't save the card") { a -> landed(a.updateCard(openCard.id, fields)) } },
+            saveNow = { fields ->
+                val a = api ?: throw me.yetone.alma.relay.RelayError.NotConnected()
+                landed(a.updateCard(openCard.id, fields))
+            },
             move = { to -> move(openCard, to) },
             start = { call("Couldn't start the card") { a -> landed(a.runCard(openCard.id)) } },
             send = { text ->
@@ -1019,6 +1022,7 @@ private fun CardSheet(
     api: AlmaApi?,
     onDismiss: () -> Unit,
     save: (Map<String, Any?>) -> Unit,
+    saveNow: suspend (Map<String, Any?>) -> Unit,
     move: (BoardColumn) -> Unit,
     start: () -> Unit,
     send: suspend (String) -> Unit,
@@ -1035,7 +1039,7 @@ private fun CardSheet(
     var body by remember(card.id) { mutableStateOf(card.body) }
     var editingBody by remember(card.id) { mutableStateOf(card.body.isBlank()) }
     var focusBody by remember(card.id) { mutableStateOf(false) }
-    var workspace by remember(card.id) { mutableStateOf(card.workspace ?: "") }
+    var workspace by remember(card.id) { mutableStateOf(BoardModelRules.place(card.workspace, card.workspaceFolder)) }
     var cwd by remember(card.id) { mutableStateOf(card.cwd ?: "") }
     var agent by remember(card.id) { mutableStateOf(card.agent) }
     var model by remember(card.id) { mutableStateOf(card.model ?: "") }
@@ -1047,16 +1051,23 @@ private fun CardSheet(
     val lightbox = remember { Lightbox() }
     lightbox.gallery = { card.attachments.filter { it.isImage }.map { BoardAttachment.route(card.id, it.id) } }
 
+    // Where its agent would start: whose models to offer.
+    val folder = BoardModelRules.folder(workspace, cwd, board, snapshot)
+
     fun changes(): Map<String, Any?> = buildMap<String, Any?> {
         if (title.trim() != card.title && title.isNotBlank()) put("title", title.trim())
         if (body != card.body) put("body", body)
-        if (workspace.trim() != (card.workspace ?: "")) put("workspace", workspace.trim().ifEmpty { null })
+        if (workspace != BoardModelRules.place(card.workspace, card.workspaceFolder)) putAll(BoardModelRules.fields(workspace))
         if (cwd.trim() != (card.cwd ?: "")) put("cwd", cwd.trim().ifEmpty { null })
         if (agent != card.agent) put("agent", agent?.raw)
         if (model.trim() != (card.model ?: "")) put("model", model.trim().ifEmpty { null })
         val ag = BoardModelRules.effectiveAgent(agent, board?.agent)
-        val lv = keptEffort(effort, store?.models?.get(ag), BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board))
+        val lv = keptEffort(effort, store?.launch(ag, folder), BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board))
         if (lv != (card.reasoningEffort ?: "")) put("reasoningEffort", lv.ifEmpty { null })
+    }
+
+    suspend fun saveChanges() {
+        changes().takeIf { it.isNotEmpty() }?.let { saveNow(it) }
     }
 
     fun close() {
@@ -1190,8 +1201,8 @@ private fun CardSheet(
             val canCreateIssue = issue == null && createIssue != null
             if (canCreateIssue || addToProject != null) {
                 IosSection {
-                    if (canCreateIssue) CardAction("Create Issue", "plus", card.id, last = addToProject == null) { createIssue?.invoke() }
-                    if (addToProject != null) CardAction("Add to Project", "plus.square", card.id, last = true) { addToProject() }
+                    if (canCreateIssue) CardAction("Create Issue", "plus", card.id, last = addToProject == null) { saveChanges(); createIssue?.invoke() }
+                    if (addToProject != null) CardAction("Add to Project", "plus.square", card.id, last = true) { saveChanges(); addToProject() }
                 }
             }
             IosSection {
@@ -1224,16 +1235,17 @@ private fun CardSheet(
                 })
                 ModelRow(
                     agent = BoardModelRules.effectiveAgent(agent, board?.agent),
+                    cwd = folder,
                     model = model,
                     onModel = { model = it },
                     inheritedModel = BoardModelRules.inheritedModel(agent, board),
                     store = store,
                     api = api,
-                    last = store?.models?.get(BoardModelRules.effectiveAgent(agent, board?.agent))
+                    last = store?.launch(BoardModelRules.effectiveAgent(agent, board?.agent), folder)
                         ?.canPickEffort(BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board)) != true,
                 )
                 EffortRow(
-                    catalog = store?.models?.get(BoardModelRules.effectiveAgent(agent, board?.agent)),
+                    catalog = store?.launch(BoardModelRules.effectiveAgent(agent, board?.agent), folder),
                     model = BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board),
                     effort = effort,
                     onEffort = { effort = it },
@@ -1307,36 +1319,12 @@ private fun AttachmentThumb(cardId: String, a: BoardAttachment, api: AlmaApi?, l
  *  it into the cache and hands it to the app that views it. */
 @Composable
 private fun AttachmentRow(cardId: String, a: BoardAttachment, api: AlmaApi?, separator: Boolean) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var busy by remember(a.id) { mutableStateOf(false) }
-    var error by remember(a.id) { mutableStateOf<String?>(null) }
     val name = a.name.ifBlank { "file" }
+    val computer = LocalApp.current?.boards?.computer
+    val file = rememberSentFile(BoardAttachment.route(cardId, a.id), "boards/$cardId/${a.id}/$name", computer) { api?.backend }
     IosRow(
         Modifier.semantics { contentDescription = name },
-        onClick = if (busy) null else ({
-            val backend = api?.backend
-            if (backend == null) {
-                error = "Couldn't open"
-                Haptics.notify(Haptics.Notify.Error)
-            } else {
-                busy = true
-                error = null
-                scope.launch {
-                    try {
-                        val route = BoardAttachment.route(cardId, a.id)
-                        HerdrSent.open(context, HerdrSent.downloadFrom(context, backend, route, "boards/$cardId/${a.id}/$name"))
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        error = if (e is AgentError) e.message else ErrorText.of(e, "Couldn't open")
-                        Haptics.notify(Haptics.Notify.Error)
-                    } finally {
-                        busy = false
-                    }
-                }
-            }
-        }),
+        onClick = file.tap,
         separator = separator,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     ) {
@@ -1344,11 +1332,11 @@ private fun AttachmentRow(cardId: String, a: BoardAttachment, api: AlmaApi?, sep
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(name, color = Theme.Text.primary, style = IosFont.body, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-            val e = error
-            if (e != null) T(e, IosFont.footnote, Sys.red, maxLines = 2)
-            else Text(a.size, color = Theme.Text.secondary, style = IosFont.footnote, maxLines = 1)
+            val note = file.note
+            if (note != null && file.failed) T(note, IosFont.footnote, Sys.red, maxLines = 2)
+            else Text(note ?: a.size, color = Theme.Text.secondary, style = IosFont.footnote, maxLines = 1)
         }
-        if (busy) {
+        if (file.busy) {
             Spacer(Modifier.width(8.dp))
             Spinner(16.dp)
         }
@@ -1388,6 +1376,9 @@ private fun AddCardSheet(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 
+    // Where its agent would start: whose models to offer.
+    val folder = BoardModelRules.folder(workspace, cwd, board, snapshot)
+
     fun submit() {
         if (title.isBlank() || adding) return
         adding = true
@@ -1398,12 +1389,12 @@ private fun AddCardSheet(
                     buildMap<String, Any?> {
                         put("title", title.trim())
                         if (body.isNotBlank()) put("body", body.trim())
-                        workspace.trim().takeIf { it.isNotEmpty() }?.let { put("workspace", it) }
+                        if (workspace.isNotBlank()) putAll(BoardModelRules.fields(workspace))
                         cwd.trim().takeIf { it.isNotEmpty() }?.let { put("cwd", it) }
                         agent?.let { put("agent", it.raw) }
                         BoardModelRules.normalize(model)?.let { put("model", it) }
                         val ag = BoardModelRules.effectiveAgent(agent, board.agent)
-                        keptEffort(effort, store?.models?.get(ag), BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board))
+                        keptEffort(effort, store?.launch(ag, folder), BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board))
                             .takeIf { it.isNotEmpty() }?.let { put("reasoningEffort", it) }
                     },
                 )
@@ -1444,16 +1435,17 @@ private fun AddCardSheet(
                 })
                 ModelRow(
                     agent = BoardModelRules.effectiveAgent(agent, board.agent),
+                    cwd = folder,
                     model = model,
                     onModel = { model = it },
                     inheritedModel = BoardModelRules.inheritedModel(agent, board),
                     store = store,
                     api = api,
-                    last = store?.models?.get(BoardModelRules.effectiveAgent(agent, board.agent))
+                    last = store?.launch(BoardModelRules.effectiveAgent(agent, board.agent), folder)
                         ?.canPickEffort(BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board)) != true,
                 )
                 EffortRow(
-                    catalog = store?.models?.get(BoardModelRules.effectiveAgent(agent, board.agent)),
+                    catalog = store?.launch(BoardModelRules.effectiveAgent(agent, board.agent), folder),
                     model = BoardModelRules.normalize(model) ?: BoardModelRules.inheritedModel(agent, board),
                     effort = effort,
                     onEffort = { effort = it },
@@ -1482,7 +1474,7 @@ internal fun BoardSettingsSheet(
 ) {
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(board?.name ?: "") }
-    var workspace by remember { mutableStateOf(board?.workspace ?: "") }
+    var workspace by remember { mutableStateOf(BoardModelRules.place(board?.workspace, board?.workspaceFolder)) }
     var cwd by remember { mutableStateOf(board?.cwd ?: "") }
     var agent by remember { mutableStateOf(board?.agent) }
     var model by remember { mutableStateOf(board?.model ?: "") }
@@ -1535,7 +1527,7 @@ internal fun BoardSettingsSheet(
         if (name.isBlank() || busy) return
         val fields = buildMap<String, Any?> {
             put("name", name.trim())
-            put("workspace", workspace.trim().ifEmpty { null })
+            putAll(BoardModelRules.fields(workspace))
             put("cwd", cwd.trim().ifEmpty { null })
             put("agent", agent?.raw)
             put("model", model.trim().ifEmpty { null })
@@ -1573,6 +1565,7 @@ internal fun BoardSettingsSheet(
                 })
                 ModelRow(
                     agent = agent?.raw ?: "",
+                    cwd = BoardModelRules.folder(workspace, cwd, null, snapshot),
                     model = model,
                     onModel = { model = it },
                     store = store,
@@ -1775,11 +1768,11 @@ private fun CountStepper(value: Int, min: Int, max: Int, set: (Int) -> Unit) {
 
 /** A collapsed "Advanced" row that opens onto the rarely changed fields. */
 @Composable
-internal fun AdvancedSection(open: Boolean, toggle: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun AdvancedSection(open: Boolean, toggle: () -> Unit, title: String = "Advanced", content: @Composable ColumnScope.() -> Unit) {
     val turn by animateFloatAsState(if (open) 90f else 0f, tween(200, easing = Motion.move), label = "chevron")
     IosSection {
         IosRow(onClick = toggle, separator = open) {
-            T("Advanced", IosFont.body, Theme.Text.primary, Modifier.weight(1f))
+            T(title, IosFont.body, Theme.Text.primary, Modifier.weight(1f))
             Sym("chevron.right", IosFont.footnote.semibold, Sys.tertiaryLabel, Modifier.graphicsLayer { rotationZ = turn })
         }
         AnimatedVisibility(
@@ -1790,8 +1783,8 @@ internal fun AdvancedSection(open: Boolean, toggle: () -> Unit, content: @Compos
     }
 }
 
-/** Where chats open: a herdr workspace (picked from the computer's) and a
- *  folder. Either may be left empty. */
+/** Where chats open: a herdr workspace (picked from the computer's, as
+ *  [BoardModelRules.place]) and a folder. Either may be left empty. */
 @Composable
 private fun PlaceRows(
     workspace: String,
@@ -1802,21 +1795,22 @@ private fun PlaceRows(
     last: Boolean = false,
 ) {
     var picker by remember { mutableStateOf(false) }
+    val places = remember(snapshot) { BoardModelRules.places(snapshot) }
+    val now = BoardModelRules.placeNow(workspace, snapshot)
     Box {
         IosRow(onClick = { picker = true }) {
             T("Workspace", IosFont.body, Theme.Text.primary, Modifier.weight(1f), maxLines = 1)
-            if (workspace.isEmpty()) T("Default", IosFont.body, Sys.secondaryLabel, maxLines = 1)
-            else Raw(snapshot.workspaces.firstOrNull { it.id == workspace }?.label ?: workspace, IosFont.body, Sys.secondaryLabel, maxLines = 1)
+            if (now.isEmpty()) T("Default", IosFont.body, Sys.secondaryLabel, maxLines = 1)
+            else Raw(places.firstOrNull { it.first == now }?.second ?: BoardModelRules.split(now).first, IosFont.body, Sys.secondaryLabel, maxLines = 1)
             Spacer(Modifier.width(6.dp))
             Sym("chevron.up.chevron.down", IosFont.footnote, Sys.secondaryLabel)
         }
         IosMenu(
             picker, { picker = false },
             buildList {
-                add(MenuItem("Default", checked = workspace.isEmpty()) { onWorkspace("") })
-                val labels = snapshot.workspaces.map { it.label }
-                for (l in labels) add(MenuItem(l, checked = workspace == l) { onWorkspace(l) })
-                if (workspace.isNotEmpty() && workspace !in labels && snapshot.workspaces.none { it.id == workspace }) add(MenuItem(workspace, checked = true) {})
+                add(MenuItem("Default", checked = now.isEmpty()) { onWorkspace("") })
+                for ((id, title) in places) add(MenuItem(title, checked = id == now) { onWorkspace(id) })
+                if (now.isNotEmpty() && places.none { it.first == now }) add(MenuItem(BoardModelRules.split(now).first, checked = true) {})
             },
             offset = DpOffset((-12).dp, 48.dp),
             alignment = Alignment.TopEnd,
@@ -1891,6 +1885,8 @@ private fun EffortRow(catalog: AgentLaunchCatalog?, model: String?, effort: Stri
 @Composable
 private fun ModelRow(
     agent: String,
+    /** The folder it would start in, "" when unknown. */
+    cwd: String,
     model: String,
     onModel: (String) -> Unit,
     inheritedModel: String? = null,
@@ -1900,9 +1896,11 @@ private fun ModelRow(
     last: Boolean = false,
 ) {
     var picking by remember { mutableStateOf(false) }
-    val catalog = store?.models?.get(agent)
-    LaunchedEffect(agent, store, api) {
-        store?.loadModels(agent, api)
+    val catalog = store?.launch(agent, cwd)
+    LaunchedEffect(agent, cwd, store, api) {
+        // A folder being typed: ask for the one it settles on.
+        if (cwd.isNotEmpty() && store?.launch(agent, cwd) == null) delay(350)
+        store?.loadModels(agent, api, cwd)
     }
     val summary = BoardModelRules.displayName(model, inheritedModel, L10n.tr(inheritLabel), catalog)
     IosRow(onClick = { picking = true }, separator = !last) {
@@ -1915,6 +1913,7 @@ private fun ModelRow(
     if (picking) {
         BoardModelPickerSheet(
             agent = agent,
+            cwd = cwd,
             selection = model,
             inheritedModel = inheritedModel,
             inheritLabel = inheritLabel,
@@ -1932,6 +1931,7 @@ private fun ModelRow(
 @Composable
 private fun BoardModelPickerSheet(
     agent: String,
+    cwd: String,
     selection: String,
     inheritedModel: String?,
     inheritLabel: String,
@@ -1940,23 +1940,23 @@ private fun BoardModelPickerSheet(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    var loading by remember(agent) { mutableStateOf(store != null && api != null && store.models[agent] == null) }
+    var loading by remember(agent, cwd) { mutableStateOf(store != null && api != null && store.launch(agent, cwd) == null) }
     var query by remember { mutableStateOf("") }
     var typing by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
-    LaunchedEffect(agent, store, api) {
-        if (store == null || api == null || store.models[agent] != null) {
+    LaunchedEffect(agent, cwd, store, api) {
+        if (store == null || api == null || store.launch(agent, cwd) != null) {
             loading = false
             return@LaunchedEffect
         }
         loading = true
         try {
-            store.loadModels(agent, api)
+            store.loadModels(agent, api, cwd)
         } finally {
             loading = false
         }
     }
-    val catalog = store?.models?.get(agent)
+    val catalog = store?.launch(agent, cwd)
     val searchable = catalog != null && (catalog.models.size > 12 || catalog.sections().size > 1)
     val sections = remember(catalog, query) { catalog?.sections(query) ?: emptyList() }
     val picked = BoardModelRules.normalize(selection)
