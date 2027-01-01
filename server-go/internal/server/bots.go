@@ -493,12 +493,12 @@ func (s *Server) listBotGroupTargets(ctx context.Context) []bots.GroupTargetView
 		}
 		rows.Close()
 	}
-	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin).
+	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin / WeCom).
 	if rows, err := db.QueryContext(ctx, `
 		SELECT platform, external_chat_id, COALESCE(t.title, external_chat_id), COALESCE(thread_id, '')
 		FROM channel_mappings m
 		LEFT JOIN chat_threads t ON t.id = m.thread_id
-		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin')
+		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin', 'wecom')
 		ORDER BY m.updated_at DESC LIMIT 200`); err == nil {
 		seen := map[string]bool{}
 		for rows.Next() {

@@ -3794,7 +3794,7 @@
                 "curio": "Curious"
             },
             "channels": "Channels",
-            "channelsHint": "Write to it from Telegram, Discord, Feishu or WeChat and carry on the same conversation there.",
+            "channelsHint": "Write to it from Telegram, Discord, Feishu, WeChat or WeCom and carry on the same conversation there.",
             "pluginChatsHint": "Keeps a conversation of its own",
             "unbind": "Unbind",
             "noChannels": "No chats yet",
