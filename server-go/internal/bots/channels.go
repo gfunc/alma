@@ -9,7 +9,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/chanbind"
 )
 
-// ChannelBinding is one chat (a Telegram/Discord/Feishu/Lark/WeChat
+// ChannelBinding is one chat (a Telegram/Discord/Feishu/Lark/WeChat/WeCom
 // conversation or group) that belongs to a bot: its messages go to the
 // bot's DM thread, so the user keeps one conversation with the bot across
 // the app and every channel. Stored in bots.channel_config as
@@ -115,7 +115,7 @@ func validateBinding(platform, chatID string) (string, string, error) {
 	platform = strings.ToLower(strings.TrimSpace(platform))
 	chatID = strings.TrimSpace(chatID)
 	if !chanbind.ValidPlatform(platform) {
-		return "", "", berr(400, "platform must be one of telegram, discord, feishu, lark, weixin")
+		return "", "", berr(400, "platform must be one of telegram, discord, feishu, lark, weixin, wecom")
 	}
 	if chatID == "" {
 		return "", "", berr(400, "chatId is required")

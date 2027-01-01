@@ -1,6 +1,7 @@
 // Package channelcontinue is the bots' /continue (channel-continue.ts): a
-// Telegram, Feishu/Lark, Discord or WeChat chat picks up a conversation the
-// user had in the Alma app, so switching apps does not mean starting over.
+// Telegram, Feishu/Lark, Discord, WeChat or WeCom chat picks up a
+// conversation the user had in the Alma app, so switching apps does not mean
+// starting over.
 //
 // The chat's mapping to that thread is marked attached: the thread stays a
 // desktop thread (in the sidebar, live in the window, its toasts and memory

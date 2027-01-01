@@ -112,7 +112,7 @@ func TestRouteErrorsAndPlatforms(t *testing.T) {
 	if _, err := Route(ctx, db, "telegram", "1", "1", Binding{}); err == nil {
 		t.Fatal("no thread")
 	}
-	for _, p := range []string{"telegram", "discord", "feishu", "lark", "weixin"} {
+	for _, p := range []string{"telegram", "discord", "feishu", "lark", "weixin", "wecom"} {
 		if !ValidPlatform(p) {
 			t.Fatal(p)
 		}

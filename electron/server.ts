@@ -9094,7 +9094,7 @@ export class APIServer {
                 let platform = String(req.body?.platform ?? '').trim().toLowerCase();
                 if (platform === 'wechat') platform = 'weixin';
                 if (platform && !['telegram', 'discord', 'feishu', 'lark', 'weixin', 'wecom'].includes(platform))
-                    return res.status(400).json({ error: 'Unknown platform: use telegram, discord, feishu, lark or weixin' });
+                    return res.status(400).json({ error: 'Unknown platform: use telegram, discord, feishu, lark, weixin or wecom' });
                 if (!platform) {
                     platform = this.detectPlatformForChatId(rawChatId);
                     if (platform === 'telegram' && rawChatId.endsWith('@im.wechat')) platform = 'weixin';

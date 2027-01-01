@@ -113,6 +113,7 @@ type link struct {
 	rates     map[string][]time.Time
 	turns     *turnBook
 	seen      *msgCache
+	history   *groupLedger
 	ws        threadsLink
 
 	mapMu     sync.Mutex
@@ -136,7 +137,7 @@ func newLink(s *Service, set Settings) *link {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &link{
 		s: s, ctx: ctx, cancel: cancel, done: make(chan struct{}), inbox: make(chan *frame, 64),
-		set: set, rates: map[string][]time.Time{}, turns: &turnBook{}, seen: &msgCache{},
+		set: set, rates: map[string][]time.Time{}, turns: &turnBook{}, seen: &msgCache{}, history: newGroupLedger(s.cfg.Now),
 		wsEvents: make(chan *jsonx.Object, 1024), subs: map[string]*submission{},
 		delivered: map[string]bool{}, steerAt: map[string]time.Time{},
 	}

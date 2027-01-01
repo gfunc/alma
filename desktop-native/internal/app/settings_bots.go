@@ -781,6 +781,8 @@ func botPlatformLabel(platform string) string {
 		return i18n.T("settings.bots.platform.lark", "Lark")
 	case "weixin":
 		return i18n.T("settings.bots.platform.weixin", "WeChat")
+	case "wecom":
+		return i18n.T("settings.channels.tabs.wecom", "WeCom")
 	case "team":
 		return i18n.T("settings.bots.platform.team", "Team")
 	default:
@@ -1197,7 +1199,7 @@ func (a *App) botsChatByID(c *ui.Context, p *theme.Palette, id string, platform,
 	T := i18n.T
 	sRow(c.Key("plat"), p, T("settings.bots.app", "App"), "", func() {
 		var opts []selOpt
-		for _, pl := range []string{"telegram", "discord", "feishu", "lark", "weixin"} {
+		for _, pl := range []string{"telegram", "discord", "feishu", "lark", "weixin", "wecom"} {
 			opts = append(opts, selOpt{value: pl, label: botPlatformLabel(pl)})
 		}
 		if v, picked := a.sw.rowSelect(c, p, id, *platform, opts); picked {

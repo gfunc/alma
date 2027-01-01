@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/chanbind"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
@@ -52,6 +53,9 @@ type Config struct {
 	// Transcribe turns a downloaded voice file into text when the callback
 	// has no transcript (optional; nil falls back to a user-facing notice).
 	Transcribe func(ctx context.Context, audioPath string) (string, error)
+	// BoundChannel is the chat's partner binding (chanbind): a bound chat
+	// continues the bot's DM thread instead of a thread of its own.
+	BoundChannel chanbind.Resolver
 }
 
 type Status struct {
@@ -76,6 +80,10 @@ type Settings struct {
 	// MentionOnly handles a group's text messages only (WeCom delivers a
 	// group message to the bot only when it mentions the bot).
 	MentionOnly bool
+	// NoMentionChatIDs are the groups that answer without an @-mention
+	// while MentionOnly is on (the gateway must deliver their non-mention
+	// frames for those to arrive).
+	NoMentionChatIDs []string
 }
 
 // ReadSettings reads settings.wecom from the stored settings — or from
@@ -106,6 +114,7 @@ func ReadSettings(st *jsonx.Object) Settings {
 	}
 	s.AllowedUserIDs = idList(d.Val("allowedUserIds"))
 	s.AllowedChatIDs = idList(d.Val("allowedChatIds"))
+	s.NoMentionChatIDs = idList(d.Val("noMentionChatIds"))
 	s.OwnerID = strings.TrimSpace(str(d.Val("ownerId")))
 	return s
 }
