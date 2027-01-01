@@ -3735,7 +3735,7 @@
                 "team": "Team"
             },
             "groupChats": "Group chats",
-            "groupChatsHint": "It can join channels of your Alma Team, and groups in Telegram, Discord, Feishu, Lark and WeChat.",
+            "groupChatsHint": "It can join channels of your Alma Team, and groups in Telegram, Discord, Feishu, Lark, WeChat, and WeCom.",
             "leave": "Leave",
             "noGroups": "Not in any group yet",
             "groupLabelPlaceholder": "Optional",

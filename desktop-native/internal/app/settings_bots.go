@@ -476,7 +476,7 @@ func (a *App) botsGroupSection(c *ui.Context, p *theme.Palette, st *botsSettings
 				})
 		} else if len(bot.Groups) == 0 {
 			sEmptyRow(c.Key("none"), p, T("settings.bots.noGroups", "Not in any group yet"),
-				T("settings.bots.groupChatsHint", "It can join channels of your Alma Team, and groups in Telegram, Discord, Feishu, Lark and WeChat."))
+				T("settings.bots.groupChatsHint", "It can join channels of your Alma Team, and groups in Telegram, Discord, Feishu, Lark, WeChat, and WeCom."))
 		}
 	})
 }

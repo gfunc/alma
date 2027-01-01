@@ -3733,7 +3733,7 @@
                 "team": "团队"
             },
             "groupChats": "群聊",
-            "groupChatsHint": "可以加入 Alma 团队的频道，以及 Telegram、Discord、飞书、Lark 和微信里的群。",
+            "groupChatsHint": "可以加入 Alma 团队的频道，以及 Telegram、Discord、飞书、Lark、微信和企业微信里的群。",
             "leave": "退出",
             "noGroups": "还没加入任何群",
             "groupLabelPlaceholder": "可不填",
