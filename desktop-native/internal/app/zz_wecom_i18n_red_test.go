@@ -146,8 +146,8 @@ func TestWecomPageChineseI18nAndLayout(t *testing.T) {
 	_, tt, ch := mountWecomI18n(t, f)
 
 	for _, want := range []string{
-		"企业微信", "企业微信机器人", "启用企业微信机器人", "连接状态", "当前状态", "已连接",
-		"默认模型", "所有者 User ID", "仅允许白名单", "白名单用户", "白名单群聊", "仅响应 @ 提及",
+		"企业微信", "企业微信机器人", "已连接", "在会话列表中显示渠道对话", "模型",
+		"Bot ID", "Bot Secret", "谁能和它说话", "所有者 User ID", "仅允许白名单", "白名单用户", "白名单群聊", "仅响应 @ 提及",
 		"添加", "发送测试消息", "目标 Chat ID", "消息内容", "测试消息", "发送",
 	} {
 		if _, ok := tt.Find(want); !ok {
@@ -165,29 +165,31 @@ func TestWecomPageChineseI18nAndLayout(t *testing.T) {
 			t.Errorf("hardcoded English/internal text still shown: %q", gone)
 		}
 	}
+	for _, goneTitle := range []string{"连接状态", "当前状态", "启用企业微信机器人", "Connection Status"} {
+		if _, ok := tt.Find(goneTitle); ok {
+			t.Errorf("removed standalone status/enable label still shown: %q", goneTitle)
+		}
+	}
 
 	botR, okBot := tt.Find("Bot ID")
-	const baseEnHint = "A replaced bot stops auto-reconnecting so two instances do not kick each other. Use Reconnect to take over manually."
-	const zhHint = "机器人被其他实例顶替后会停止自动重连，避免互相挤下线。可点击重连手动接管。"
-	if hr, ok := firstTextRect(tt, zhHint, baseEnHint); ok && okBot {
-		if math.Abs(float64(hr.X-botR.X)) > 1.5 {
-			t.Errorf("status reconnect hint left X = %.2f, want aligned with Bot ID label X = %.2f", hr.X, botR.X)
+	botTitleR, okBotTitle := wecomUnifyLeftmost(tt, "企业微信机器人")
+	swR, okSw := wecomUnifySwitchRect(tt, "企业微信机器人")
+	connR, okConn := tt.Find("已连接")
+	showR, okShow := wecomUnifyLeftmost(tt, "在会话列表中显示渠道对话")
+	if !okBotTitle || !okSw || !okConn || !okShow {
+		t.Errorf("bot card status geometry rects missing (title=%v switch=%v status=%v showInList=%v)", okBotTitle, okSw, okConn, okShow)
+	} else {
+		if connR.Y <= botTitleR.Y {
+			t.Errorf("status text Y %.2f must sit below bot title Y %.2f", connR.Y, botTitleR.Y)
 		}
-	} else if !ok {
-		t.Errorf("reconnect hint text not found")
-	}
-	if hr, ok := tt.Find(zhHint); ok && okBot {
-		stTitle, stOK := tt.Find("当前状态")
-		nextTitle, nextOK := tt.Find("发送测试消息")
-		if !stOK || !nextOK {
-			t.Errorf("status row title or next group title missing for hint bounds check")
-		} else {
-			if hr.Y <= stTitle.Y {
-				t.Errorf("status hint Y %.2f should be below status row title Y %.2f (inside row)", hr.Y, stTitle.Y)
-			}
-			if hr.Y+hr.H >= nextTitle.Y {
-				t.Errorf("status hint bottom %.2f should be above next group title Y %.2f (inside status card)", hr.Y+hr.H, nextTitle.Y)
-			}
+		if connR.Y >= swR.Y+swR.H {
+			t.Errorf("status text Y %.2f must sit above switch bottom %.2f", connR.Y, swR.Y+swR.H)
+		}
+		if connR.Y+connR.H > showR.Y+1 {
+			t.Errorf("status text bottom %.2f must sit above show-in-list row Y %.2f inside top card", connR.Y+connR.H, showR.Y)
+		}
+		if dx := connR.X - botTitleR.X; math.Abs(float64(dx)) > 40 {
+			t.Errorf("status text X %.2f must sit under bot title X %.2f (icon/dot gutter, dx=%.2f)", connR.X, botTitleR.X, dx)
 		}
 	}
 
@@ -229,11 +231,17 @@ func TestWecomPageEnglishI18n(t *testing.T) {
 	_, tt, ch := mountWecomI18n(t, f)
 
 	for _, want := range []string{
-		"WeCom", "Enable WeCom Bot", "Status", "Connected", "Mention Only",
-		"Connection Status", "Send a Test Message", "Test message", "Send", "Target Chat ID", "Message Text",
+		"WeCom", "WeCom bot", "Connected", "Show channel chats in the chat list", "Model",
+		"Who it answers", "Owner User ID", "Mention Only", "Allowlist Only",
+		"Send a Test Message", "Test message", "Send", "Target Chat ID", "Message Text",
 	} {
 		if _, ok := tt.Find(want); !ok {
 			t.Errorf("en WeCom page missing text %q", want)
+		}
+	}
+	for _, goneTitle := range []string{"Connection Status", "Enable WeCom Bot", "Status"} {
+		if _, ok := tt.Find(goneTitle); ok {
+			t.Errorf("removed standalone status/enable label still shown: %q", goneTitle)
 		}
 	}
 	if len(tt.FindAll("connected")) != 0 {

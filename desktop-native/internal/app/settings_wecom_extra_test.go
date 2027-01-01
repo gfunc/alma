@@ -37,7 +37,7 @@ func TestU5WecomProductDefaultsSafeAndRoundtripLists(t *testing.T) {
 }
 
 func TestU5WecomSecretMaskedByDefaultAndRevealToggleAndCommaListNormalize(t *testing.T) {
-	f := &u5WecomFakeState{state: "connected"}
+	f := &u5WecomFakeState{state: "connected", enabled: true}
 	a, ch := newUnloadedSettingsApp(t, "channels", f.handler)
 	tt := ui.NewTester(a.SettingsView, 1100, 3600)
 	u5OpenWecomTab(t, a, tt, ch)

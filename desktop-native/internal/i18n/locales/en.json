@@ -3844,6 +3844,7 @@
             "join": "Join"
         },
         "wecom": {
+            "brand": "WeCom",
             "botTitle": "WeCom AI Bot",
             "enableBot": "Enable WeCom Bot",
             "enableBotDesc": "Connect a WeCom AI bot over its long connection. Disabled by default and never dials while off.",

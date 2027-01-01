@@ -176,7 +176,8 @@ func TestWeComParitySettingsLabelsAndLayoutZH(t *testing.T) {
 	botR, okBot := tt.Find("Bot ID")
 	moR, okMO := tt.Find("仅响应 @ 提及")
 	bindR, okBind := tt.Find("各会话的项目")
-	stGroupR, okSt := tt.Find("连接状态")
+	accessR, okAccess := tt.Find("谁能和它说话")
+	testGroupR, okTestGroup := tt.Find("发送测试消息")
 
 	if !okNM {
 		t.Errorf("zh WeCom page missing label %q; texts=%v", zhTitle, tt.Texts())
@@ -193,6 +194,15 @@ func TestWeComParitySettingsLabelsAndLayoutZH(t *testing.T) {
 	if !tt.HasText("所有会话都用默认项目") {
 		t.Errorf("zh WeCom page missing chBindings empty state inside block")
 	}
+	if !okAccess {
+		t.Errorf("zh WeCom page missing access group title 谁能和它说话")
+	}
+	if !okTestGroup {
+		t.Errorf("zh WeCom page missing compact test-send group title 发送测试消息")
+	}
+	if _, ok := tt.Find("连接状态"); ok {
+		t.Errorf("standalone 连接状态 group must be removed (status lives in bot card row)")
+	}
 
 	if okNM && okBot && math.Abs(float64(nmR.X-botR.X)) > 1.5 {
 		t.Errorf("zh noMentionChatIds title X = %.2f, want aligned with Bot ID X = %.2f", nmR.X, botR.X)
@@ -206,8 +216,11 @@ func TestWeComParitySettingsLabelsAndLayoutZH(t *testing.T) {
 	if okNM && okBind && (bindR.Y <= nmR.Y || (okHint && bindR.Y <= hintR.Y+hintR.H)) {
 		t.Errorf("zh chBindings title Y = %.2f must be below noMentionChatIds block (title Y=%.2f, hint bottom=%.2f)", bindR.Y, nmR.Y, hintR.Y+hintR.H)
 	}
-	if okBind && okSt && bindR.Y >= stGroupR.Y {
-		t.Errorf("zh chBindings title Y = %.2f must be above Connection Status group Y = %.2f (before wc-status)", bindR.Y, stGroupR.Y)
+	if okBind && okAccess && bindR.Y <= accessR.Y {
+		t.Errorf("zh chBindings title Y = %.2f must sit below access group title Y = %.2f", bindR.Y, accessR.Y)
+	}
+	if okBind && okTestGroup && bindR.Y >= testGroupR.Y {
+		t.Errorf("zh chBindings title Y = %.2f must sit above compact test-send group Y = %.2f", bindR.Y, testGroupR.Y)
 	}
 	if okNM && (nmR.Y < 0 || nmR.Y+nmR.H > 2000) {
 		t.Errorf("zh noMentionChatIds title rect %+v outside 2000px frame", nmR)
@@ -228,14 +241,15 @@ func TestWeComParitySettingsLabelsAndLayoutEN(t *testing.T) {
 	hintR, okHint := tt.Find(enHint)
 	botR, okBot := tt.Find("Bot ID")
 	moR, okMO := tt.Find("Mention Only")
-	stGroupR, okSt := tt.Find("Connection Status")
+	accessR, okAccess := tt.Find("Who it answers")
+	testGroupR, okTestGroup := tt.Find("Send a Test Message")
 	afterY := float32(0)
 	if okMO {
 		afterY = moR.Y
 	}
 	beforeY := float32(1e9)
-	if okSt {
-		beforeY = stGroupR.Y
+	if okTestGroup {
+		beforeY = testGroupR.Y
 	}
 	bindR, okBind := wecomParityTitleBetween(tt, "Projects", afterY, beforeY)
 
@@ -267,8 +281,20 @@ func TestWeComParitySettingsLabelsAndLayoutEN(t *testing.T) {
 	if okNM && okBind && (bindR.Y <= nmR.Y || (okHint && bindR.Y <= hintR.Y+hintR.H)) {
 		t.Errorf("en chBindings title Y = %.2f must be below noMentionChatIds block (title Y=%.2f, hint bottom=%.2f)", bindR.Y, nmR.Y, hintR.Y+hintR.H)
 	}
-	if okBind && okSt && bindR.Y >= stGroupR.Y {
-		t.Errorf("en chBindings title Y = %.2f must be above Connection Status group Y = %.2f (before wc-status)", bindR.Y, stGroupR.Y)
+	if !okAccess {
+		t.Errorf("en WeCom page missing access group title Who it answers")
+	}
+	if !okTestGroup {
+		t.Errorf("en WeCom page missing compact test-send group title Send a Test Message")
+	}
+	if _, ok := tt.Find("Connection Status"); ok {
+		t.Errorf("standalone Connection Status group must be removed (status lives in bot card row)")
+	}
+	if okBind && okAccess && bindR.Y <= accessR.Y {
+		t.Errorf("en chBindings title Y = %.2f must sit below access group title Y = %.2f", bindR.Y, accessR.Y)
+	}
+	if okBind && okTestGroup && bindR.Y >= testGroupR.Y {
+		t.Errorf("en chBindings title Y = %.2f must sit above compact test-send group Y = %.2f", bindR.Y, testGroupR.Y)
 	}
 	if okNM && (nmR.Y < 0 || nmR.Y+nmR.H > 2000) {
 		t.Errorf("en noMentionChatIds title rect %+v outside 2000px frame", nmR)
