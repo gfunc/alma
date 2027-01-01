@@ -3792,7 +3792,7 @@
                 "curio": "好奇"
             },
             "channels": "渠道",
-            "channelsHint": "在 Telegram、Discord、飞书或微信里给它发消息，接着聊同一段对话。",
+            "channelsHint": "在 Telegram、Discord、飞书、微信或企业微信里给它发消息，接着聊同一段对话。",
             "pluginChatsHint": "有自己单独的对话",
             "unbind": "解除绑定",
             "noChannels": "还没有会话",
