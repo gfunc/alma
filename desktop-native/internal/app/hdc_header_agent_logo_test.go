@@ -17,7 +17,7 @@ import (
 )
 
 func TestHdcPaneAgentAndMarkSupport(t *testing.T) {
-	known := []string{"claude", "codex", "pi", "omp", "amp", "opencode", "grok", "hermes", "devin", "agy"}
+	known := []string{"claude", "codex", "kimi", "pi", "omp", "amp", "opencode", "grok", "hermes", "devin", "agy"}
 	for _, k := range known {
 		if !hdsHasAgentMark(k) {
 			t.Errorf("hdsHasAgentMark(%q) = false, want true", k)
@@ -170,6 +170,7 @@ func TestHdcHeaderRendersAgentLogoBetweenSlashAndTitle(t *testing.T) {
 		{kind: "agy", chromatic: true},
 		{kind: "claude", chromatic: true},
 		{kind: "codex", chromatic: true},
+		{kind: "kimi", chromatic: true},
 		{kind: "pi", chromatic: true},
 		{kind: "opencode", chromatic: false},
 	}
