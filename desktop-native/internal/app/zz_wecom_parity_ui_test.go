@@ -169,7 +169,7 @@ func TestWeComParitySettingsLabelsAndLayoutZH(t *testing.T) {
 	_, tt, _, _ := mountWecomParity(t, "zh", 980, 2000, 2)
 
 	const zhTitle = "免 @ 回复的群聊"
-	const zhHint = "这些群里的所有消息都会回复，无需 @。需企微侧向机器人投递非 @ 消息才生效（企微默认只推送 @ 机器人的群消息）。"
+	const zhHint = "开启「仅响应 @ 提及」时，这些群里的所有消息都会回复、无需 @。需企微侧投递非 @ 消息才生效（企微默认只推送 @ 消息）。"
 
 	nmR, okNM := tt.Find(zhTitle)
 	hintR, okHint := tt.Find(zhHint)
@@ -222,7 +222,7 @@ func TestWeComParitySettingsLabelsAndLayoutEN(t *testing.T) {
 	_, tt, _, _ := mountWecomParity(t, "en", 980, 2000, 2)
 
 	const enTitle = "Groups answered without @"
-	const enHint = "All messages in these groups get a reply without @. Requires the bot to receive non-mentioned group messages (WeCom default push delivers @ mentions only)."
+	const enHint = "When Mention Only is on, every message in these groups gets a reply without @. Requires WeCom to deliver non-mentioned messages (default group push delivers @ mentions only)."
 
 	nmR, okNM := tt.Find(enTitle)
 	hintR, okHint := tt.Find(enHint)

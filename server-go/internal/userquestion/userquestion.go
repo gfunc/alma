@@ -420,8 +420,8 @@ func (d *Dispatcher) CancelThread(threadID string) {
 }
 
 // NonInteractiveFromDB is isNonInteractiveThread over the database: a cron
-// thread, or one mapped to a Telegram, Discord, Feishu or Lark chat. A read
-// that fails answers false, as Node's catch does.
+// thread, or one mapped to a Telegram, Discord, Feishu, Lark, DingTalk or
+// WeCom chat. A read that fails answers false, as Node's catch does.
 func NonInteractiveFromDB(db func() *sql.DB) func(string) bool {
 	return func(threadID string) bool {
 		h := db()

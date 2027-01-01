@@ -11,6 +11,7 @@ const CHANNEL_SOURCES: Record<string, true> = {
     weixin: true,
     dingtalk: true,
     raft: true,
+    wecom: true,
 };
 
 /**

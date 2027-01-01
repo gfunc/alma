@@ -9,11 +9,9 @@ import (
 	"github.com/yetone/alma/server-go/internal/chanops"
 )
 
-// The group ledger (Feishu's groupHistory): the messages WeCom delivered in
-// each group lately, so a turn sees what was said before it. The last 50
-// lines of a group stay two hours; a turn's context carries the last 30 of
-// them, between the header and footer the server already strips from a
-// channel's text (threadshttp's channelBlocks).
+// The group ledger (Feishu's groupHistory). The header and footer are the
+// ones the server already strips from a channel's text (threadshttp's
+// channelBlocks).
 const (
 	groupHistoryMax    = 50
 	groupHistoryTTL    = 2 * time.Hour
@@ -23,8 +21,7 @@ const (
 	historyFooter = "---END HISTORY---"
 )
 
-// historyLine is one message a group sent: who said it (Alma for the bot's
-// own answer) and what.
+// historyLine is one message a group sent ("Alma" for the bot's own answer).
 type historyLine struct {
 	messageID string
 	userID    string
@@ -43,8 +40,6 @@ func newGroupLedger(now func() time.Time) *groupLedger {
 	return &groupLedger{now: now, rows: map[string][]historyLine{}}
 }
 
-// add keeps the line, then the group's history to its last two hours and
-// at most groupHistoryMax lines.
 func (g *groupLedger) add(chatID string, l historyLine) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -56,15 +51,18 @@ func (g *groupLedger) add(chatID string, l historyLine) {
 	g.rows[chatID] = h
 }
 
-// context is the history block of a turn's context: the group's last
-// historyContextLast lines before the current one ("" for none).
 func (g *groupLedger) context(chatID, currentMessageID string) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
-	g.rows[chatID] = g.fresh(chatID, now)
+	fresh := g.fresh(chatID, now)
+	if len(fresh) == 0 {
+		delete(g.rows, chatID)
+	} else {
+		g.rows[chatID] = fresh
+	}
 	var lines []string
-	for _, l := range g.rows[chatID] {
+	for _, l := range fresh {
 		if l.messageID == currentMessageID || strings.TrimSpace(l.text) == "" {
 			continue
 		}
@@ -79,7 +77,7 @@ func (g *groupLedger) context(chatID, currentMessageID string) string {
 	return "\n\n" + historyHeader + "\n" + strings.Join(lines, "\n") + "\n" + historyFooter
 }
 
-// fresh is the group's lines still within the TTL (mu held).
+// fresh: the group's lines still within the TTL (mu held).
 func (g *groupLedger) fresh(chatID string, now time.Time) []historyLine {
 	var kept []historyLine
 	for _, l := range g.rows[chatID] {
@@ -90,14 +88,16 @@ func (g *groupLedger) fresh(chatID string, now time.Time) []historyLine {
 	return kept
 }
 
+// cutHistory collapses a message's whitespace first: a line break in it
+// must not open a history line of its own (a forged "[Alma]: ...").
 func cutHistory(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
 	if cut, ok := chanops.Cut16(text, 300); ok {
 		return cut
 	}
 	return chanops.Cut16Lossy(text, 300)
 }
 
-// localHM is the line's time as HH:MM, local.
 func localHM(t time.Time) string {
 	t = t.Local()
 	return fmt.Sprintf("%02d:%02d", t.Hour(), t.Minute())

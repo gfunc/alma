@@ -36,6 +36,11 @@ const (
 	pendingTTL  = 10 * time.Minute
 	pendingCap  = 64
 	steerWindow = 30 * time.Minute
+	stopTTL     = 10 * time.Minute
+
+	noActiveTurn = "当前没有活跃的生成任务"
+	stopNotSent  = "⚠️ 停止请求未送达（连接不可用），请稍后重试 /stop"
+	stoppedNote  = "🛑 生成已停止"
 
 	helpText = "/new [标题] — 开始新对话 (start a new conversation)\n" +
 		"/continue [序号] — 接着聊 Alma 桌面上的对话 (continue an Alma desktop conversation)\n" +
@@ -261,6 +266,10 @@ func (t *turn) setAccepted() {
 type turnBook struct {
 	mu   sync.Mutex
 	byID map[string]*turn
+	// stops are the threads whose turn the user stopped with /stop, until
+	// stopTTL passes or a turn starts there: the stopped turn's late
+	// completion frames must not deliver its answer.
+	stops map[string]time.Time
 }
 
 func (b *turnBook) get(threadID string) *turn {
@@ -273,6 +282,11 @@ func (b *turnBook) pruneLocked(now time.Time) {
 	for id, other := range b.byID {
 		if now.Sub(other.started) > turnMax {
 			delete(b.byID, id)
+		}
+	}
+	for id, at := range b.stops {
+		if now.Sub(at) > stopTTL {
+			delete(b.stops, id)
 		}
 	}
 }
@@ -292,6 +306,31 @@ func (b *turnBook) put(t *turn, now time.Time) {
 	}
 	b.pruneLocked(now)
 	b.byID[t.threadID] = t
+	delete(b.stops, t.threadID)
+}
+
+func (b *turnBook) markStopped(threadID string, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stops == nil {
+		b.stops = map[string]time.Time{}
+	}
+	b.pruneLocked(now)
+	b.stops[threadID] = now
+}
+
+func (b *turnBook) clearStop(threadID string) {
+	b.mu.Lock()
+	delete(b.stops, threadID)
+	b.mu.Unlock()
+}
+
+func (b *turnBook) stoppedRecently(threadID string, now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	_, ok := b.stops[threadID]
+	return ok
 }
 
 func (b *turnBook) count() int {
@@ -877,8 +916,7 @@ func (l *link) inboxLoop() {
 				l.logf("ignored a %s message from %s in %s: not on the allowlist", m.msgTp, m.userID, orString(m.chatID, "a direct chat"))
 				continue
 			}
-			// Remembered before the mention filter: a message the gateway
-			// delivered is context for the group's next turn even unanswered.
+			// Before the mention filter: an unanswered message is still context for the group's next turn.
 			if m.group() {
 				l.history.add(m.chatID, historyLine{messageID: m.msgID, userID: m.userID, text: m.text, at: l.s.cfg.Now()})
 			}
@@ -911,7 +949,6 @@ func (l *link) session() *session {
 	return c
 }
 
-// allowed is the allowlist: who may write to the bot, and in which groups.
 func allowed(m *msg, set Settings) bool {
 	if !set.AllowlistOnly {
 		return true
@@ -922,8 +959,6 @@ func allowed(m *msg, set Settings) bool {
 	return !m.group() || len(set.AllowedChatIDs) == 0 || slices.Contains(set.AllowedChatIDs, m.chatID)
 }
 
-// answered is the mention filter's verdict on a message that passed the
-// allowlist: whether the bot answers it.
 func answered(m *msg, set Settings) bool {
 	if !mentionFiltered(m, set) {
 		return true
@@ -937,14 +972,10 @@ func answered(m *msg, set Settings) bool {
 	return m.msgTp == "text" || m.msgTp == "mixed"
 }
 
-// mentionFiltered reports whether the mention filter applies to a message:
-// a group's, with mention-only on, in a group that is not on the no-mention
-// list.
 func mentionFiltered(m *msg, set Settings) bool {
 	return m.group() && set.MentionOnly && !slices.Contains(set.NoMentionChatIDs, m.chatID)
 }
 
-// binding is the chat's partner binding (chanbind), if it has one.
 func (l *link) binding(chatID string) (chanbind.Binding, bool) {
 	if l.s.cfg.BoundChannel == nil || chatID == "" {
 		return chanbind.Binding{}, false
@@ -1153,9 +1184,8 @@ func (l *link) mapping(chatID, sender, title string, model, workspaceID any) (st
 	return threadID, nil
 }
 
-// command answers a text command: its word after the leading / in any
-// case, the rest of the line its argument. handled=false for a word the bot
-// does not know: the text goes to the model like any message.
+// command handles a /word in any case, the rest of the line its argument;
+// an unknown word is left for the model (handled=false).
 func (l *link) command(m *msg) (handled bool, err error) {
 	text := strings.TrimSpace(m.text)
 	if !strings.HasPrefix(text, "/") {
@@ -1199,9 +1229,8 @@ func (l *link) command(m *msg) (handled bool, err error) {
 	return false, nil
 }
 
-// newConversation is /new [title]: a thread of the chat's own, the previous
-// one its parent, titled as asked (New Chat by default), and the chat's
-// mapping moves to it.
+// newConversation is /new [title]: a thread of the chat's own (New Chat
+// untitled), the previous one its parent.
 func (l *link) newConversation(m *msg, title string) error {
 	if title == "" {
 		title = "New Chat"
@@ -1251,7 +1280,9 @@ func (l *link) newConversation(m *msg, title string) error {
 }
 
 // stopChat is /stop: the chat's live turn is stopped on the server and
-// closed here (its bubble, its steers); idle, the chat is told so.
+// closed here (its bubble, its steers); idle, the chat is told so. A stop
+// with no socket to go out on leaves the turn live, so the answer the
+// server finishes anyway still arrives.
 func (l *link) stopChat(m *msg) error {
 	var live *turn
 	for _, t := range l.turns.list() {
@@ -1261,14 +1292,22 @@ func (l *link) stopChat(m *msg) error {
 		}
 	}
 	if live == nil {
-		return l.replyOnce(m.reqID, m.chat(), "当前没有活跃的生成任务")
+		return l.replyOnce(m.reqID, m.chat(), noActiveTurn)
 	}
-	l.wsSend("stop_generation", obj("threadId", live.threadID))
-	l.stopped(live.threadID)
-	return l.replyOnce(m.reqID, m.chat(), "🛑 生成已停止")
+	// stop_generation is acked by event, not optimisticId: sent raw so wsSubmit never resends it.
+	if !l.wsSend("stop_generation", obj("threadId", live.threadID)) {
+		return l.replyOnce(m.reqID, m.chat(), stopNotSent)
+	}
+	// Marked before the close, so no late frame lands in between.
+	l.turns.markStopped(live.threadID, l.s.clock.Now())
+	if !l.stopped(live.threadID) {
+		// A completion ended the turn first: nothing was stopped.
+		l.turns.clearStop(live.threadID)
+		return l.replyOnce(m.reqID, m.chat(), noActiveTurn)
+	}
+	return l.replyOnce(m.reqID, m.chat(), stoppedNote)
 }
 
-// currentModel is the model the chat's next turn runs on, named for /model.
 func (l *link) currentModel(m *msg) string {
 	set := l.settings()
 	defaultModel, _ := l.chatDefaults(m, set)
@@ -1286,14 +1325,18 @@ func (l *link) currentModel(m *msg) string {
 	return jsonx.ToString(model)
 }
 
-// wsSend queues one frame on the current socket and records it nowhere: a
-// frame the server does not acknowledge by optimisticId.
-func (l *link) wsSend(typ string, data *jsonx.Object) {
-	if g := l.wsCurrent(); g != nil {
-		select {
-		case g.out <- jsonx.Marshal(obj("type", typ, "data", data)):
-		default:
-		}
+// wsSend queues one frame on the current socket; false when there is no
+// socket or its queue is full.
+func (l *link) wsSend(typ string, data *jsonx.Object) bool {
+	g := l.wsCurrent()
+	if g == nil {
+		return false
+	}
+	select {
+	case g.out <- jsonx.Marshal(obj("type", typ, "data", data)):
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1311,7 +1354,6 @@ func (l *link) threadModel(threadID string) any {
 	return m.String
 }
 
-// activeThread is the chat's mapped thread ("" for none).
 func (l *link) activeThread(chatID string) string {
 	db, err := l.db()
 	if err != nil {
@@ -1324,8 +1366,7 @@ func (l *link) activeThread(chatID string) string {
 	return threadID
 }
 
-// chatDefaults is the channel's default model (its own, else the chat's)
-// and the chat's bound workspace.
+// chatDefaults is the channel's default model (its own, else the chat's) and the chat's bound workspace.
 func (l *link) chatDefaults(m *msg, set Settings) (defaultModel, workspaceID any) {
 	ctx, cancel := l.opCtx()
 	st := l.s.settings(ctx)
@@ -1383,7 +1424,6 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 
 	l.mapMu.Lock()
 	defer l.mapMu.Unlock()
-	// A chat that belongs to a bot continues the bot's DM thread.
 	var threadID string
 	var err error
 	bd, bound := l.binding(m.chat())
@@ -1484,8 +1524,7 @@ func (l *link) ephemeral(m *msg) string {
 	return e
 }
 
-// rememberReply keeps the bot's own answer in the group's history, so a
-// later turn sees what it said.
+// The bot's own answer is context for the group's later turns.
 func (l *link) rememberReply(t *turn, clean string) {
 	if t.group && strings.TrimSpace(clean) != "" && !isSilentText(clean) {
 		l.history.add(t.chatID, historyLine{userID: "Alma", text: clean, at: l.s.clock.Now()})
@@ -1824,6 +1863,9 @@ func (l *link) completeFrom(threadID, assistantMessageID, source string) {
 }
 
 func (l *link) completeUnclaimed(threadID, assistantMessageID, source string, now time.Time) {
+	if l.turns.stoppedRecently(threadID, now) {
+		return
+	}
 	if source != Platform && source != "steering-followup" && !l.hasRecentSteer(threadID, now) {
 		return
 	}
@@ -1994,15 +2036,17 @@ func (l *link) fail(threadID, errText string) {
 	l.turns.takeIf(threadID, t)
 }
 
-func (l *link) stopped(threadID string) {
+// stopped closes the thread's live turn as stopped and reports whether
+// this call ended it: false when it had ended already or was not tracked.
+func (l *link) stopped(threadID string) bool {
 	t := l.turns.get(threadID)
 	if t == nil {
-		return
+		return false
 	}
 	t.mu.Lock()
 	if t.mainDone {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	st := t.stream
 	t.mainDone = true
@@ -2015,6 +2059,7 @@ func (l *link) stopped(threadID string) {
 		}
 	}
 	l.turns.takeIf(threadID, t)
+	return true
 }
 
 func (l *link) sendAttachment(chatID, path string) {

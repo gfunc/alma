@@ -166,7 +166,7 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 			chUpdate(s, "wecom", "mentionOnly", !mo)
 		}
 		a.chIDList(c, p, st, "wecom", "noMentionChatIds", q("noMentionChats", "Groups answered without @"),
-			q("noMentionChatsHint", "All messages in these groups get a reply without @. Requires the bot to receive non-mentioned group messages (WeCom default push delivers @ mentions only)."),
+			q("noMentionChatsHint", "When Mention Only is on, every message in these groups gets a reply without @. Requires WeCom to deliver non-mentioned messages (default group push delivers @ mentions only)."),
 			q("noMentionChatPh", "Group chat ID to answer without @"), nil)
 	})
 

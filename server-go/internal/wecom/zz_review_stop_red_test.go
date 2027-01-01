@@ -121,10 +121,9 @@ func TestReviewStopWithoutASocketDoesNotClaimStopped(t *testing.T) {
 	threadID := r.threadID(t, r.gen(t))
 	r.g.WaitFrames(t, cmdRespond, 1)
 
-	url := r.th.URL
 	r.th.Drop()
+	r.th.SetRefuse(true)
 	waitUntil(t, func() bool { return !r.s.link.wsIsOpen() }, 3*time.Second, "the bridge's socket to the server to drop")
-	r.th.URL = ""
 	req := r.g.Push(t, dm(testOwner, "rn2", "/stop"))
 	if got := replyOn(t, r, req); got == "🛑 生成已停止" {
 		t.Fatalf("/stop answered %q with no socket to send the stop on; the server was never told to stop", got)
@@ -133,7 +132,7 @@ func TestReviewStopWithoutASocketDoesNotClaimStopped(t *testing.T) {
 		t.Fatalf("%d stop_generation frames reached a server there was no socket to", n)
 	}
 
-	r.th.URL = url
+	r.th.SetRefuse(false)
 	waitUntil(t, func() bool { return r.th.Dials() >= 2 && r.s.link.wsIsOpen() }, 8*time.Second, "the bridge to reconnect")
 	const done = "The answer that finished anyway"
 	insertAssistant(t, r, threadID, "a-rn-done", done)

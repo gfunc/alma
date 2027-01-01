@@ -53,7 +53,7 @@ describe('isEmptyStreamError', () => {
 
 describe('isChannelSource', () => {
     it('identifies channel bridge sources only', () => {
-        for (const src of ['feishu', 'lark', 'telegram', 'telegram-group', 'discord', 'weixin', 'dingtalk', 'raft']) {
+        for (const src of ['feishu', 'lark', 'telegram', 'telegram-group', 'discord', 'weixin', 'dingtalk', 'raft', 'wecom']) {
             expect(isChannelSource(src)).toBe(true);
         }
         for (const src of ['', 'chat', 'cron', 'heartbeat', 'background-resume', undefined, null]) {

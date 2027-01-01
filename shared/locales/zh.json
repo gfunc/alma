@@ -3884,7 +3884,7 @@
             "testDefaultText": "来自 Alma 的测试消息",
             "testSendOK": "测试消息已发送",
             "noMentionChats": "免 @ 回复的群聊",
-            "noMentionChatsHint": "这些群里的所有消息都会回复，无需 @。需企微侧向机器人投递非 @ 消息才生效（企微默认只推送 @ 机器人的群消息）。",
+            "noMentionChatsHint": "开启「仅响应 @ 提及」时，这些群里的所有消息都会回复、无需 @。需企微侧投递非 @ 消息才生效（企微默认只推送 @ 消息）。",
             "noMentionChatPh": "免 @ 群聊 Chat ID",
             "bindingChatLabel": "聊天 ID",
             "bindingChatPh": "企微 User ID 或群 Chat ID"

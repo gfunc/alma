@@ -447,6 +447,7 @@ type FakeThreads struct {
 	db           *sql.DB
 	autoAccept   bool
 	dropFirstGen bool
+	refuse       bool
 	acceptedOpt  map[string]string // optimisticId → user row id
 	optRow       map[string]map[string]any
 	opts         []string
@@ -463,6 +464,13 @@ func NewFakeThreads(t *testing.T) *FakeThreads {
 }
 
 func (f *FakeThreads) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	refuse := f.refuse
+	f.mu.Unlock()
+	if refuse {
+		http.Error(w, "refused by the test", http.StatusServiceUnavailable)
+		return
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		f.serveHTTP(w, r)
 		return
@@ -619,6 +627,14 @@ func (f *FakeThreads) Drop() {
 	if c != nil {
 		c.CloseNow()
 	}
+}
+
+// SetRefuse makes the server turn the bridge's dials away until cleared:
+// the bridge has no socket to the server meanwhile.
+func (f *FakeThreads) SetRefuse(v bool) {
+	f.mu.Lock()
+	f.refuse = v
+	f.mu.Unlock()
 }
 
 func (f *FakeThreads) Dials() int {
