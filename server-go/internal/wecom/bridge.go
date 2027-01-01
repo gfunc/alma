@@ -18,9 +18,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/yetone/alma/server-go/internal/chanbind"
+	"github.com/yetone/alma/server-go/internal/channelcontinue"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
@@ -35,7 +37,11 @@ const (
 	pendingCap  = 64
 	steerWindow = 30 * time.Minute
 
-	helpText = "/new — start a new conversation (新对话)\n/help — this help"
+	helpText = "/new [标题] — 开始新对话 (start a new conversation)\n" +
+		"/continue [序号] — 接着聊 Alma 桌面上的对话 (continue an Alma desktop conversation)\n" +
+		"/stop — 停止当前生成 (stop the running generation)\n" +
+		"/model — 显示当前模型 (show the current model)\n" +
+		"/help — 显示本帮助 (this help)"
 )
 
 const Group = "wecom"
@@ -935,14 +941,8 @@ func (l *link) binding(chatID string) (chanbind.Binding, bool) {
 
 func (l *link) handle(m *msg) error {
 	if m.msgTp == "text" || m.msgTp == "mixed" {
-		switch strings.ToLower(strings.TrimSpace(m.text)) {
-		case "/new", "/reset", "/clear":
-			if err := l.endMapping(m.chat()); err != nil {
-				return err
-			}
-			return l.replyOnce(m.reqID, m.chat(), "✅ New conversation started (已开始新对话)")
-		case "/help", "/start":
-			return l.replyOnce(m.reqID, m.chat(), helpText)
+		if handled, err := l.command(m); handled || err != nil {
+			return err
 		}
 	}
 	var images, notes, voiceTexts []string
@@ -1140,7 +1140,59 @@ func (l *link) mapping(chatID, sender, title string, model, workspaceID any) (st
 	return threadID, nil
 }
 
-func (l *link) endMapping(chatID string) error {
+// command answers a text command: its word after the leading / in any
+// case, the rest of the line its argument. handled=false for a word the bot
+// does not know: the text goes to the model like any message.
+func (l *link) command(m *msg) (handled bool, err error) {
+	text := strings.TrimSpace(m.text)
+	if !strings.HasPrefix(text, "/") {
+		return false, nil
+	}
+	word := text[1:]
+	args := ""
+	if i := strings.IndexFunc(word, unicode.IsSpace); i >= 0 {
+		word, args = word[:i], strings.TrimSpace(word[i:])
+	}
+	switch strings.ToLower(word) {
+	case "new", "reset", "clear", "continue":
+		if bd, ok := l.binding(m.chat()); ok {
+			return true, l.replyOnce(m.reqID, m.chat(), chanbind.LockedReply(channelcontinue.ZH, bd.BotName))
+		}
+	}
+	switch strings.ToLower(word) {
+	case "new", "reset", "clear":
+		return true, l.newConversation(m, args)
+	case "continue":
+		db, err := l.db()
+		if err != nil {
+			return true, err
+		}
+		ctx, cancel := l.opCtx()
+		defer cancel()
+		set := l.settings()
+		reply, err := channelcontinue.Run(ctx, db, channelcontinue.ZH, Platform, m.chat(), m.userID, args, m.group(),
+			channelcontinue.Who{Owner: set.OwnerID, Listed: set.AllowlistOnly})
+		if err != nil {
+			return true, err
+		}
+		return true, l.replyOnce(m.reqID, m.chat(), reply)
+	case "stop":
+		return true, l.stopChat(m)
+	case "model":
+		return true, l.replyOnce(m.reqID, m.chat(), "🤖 当前模型: "+l.currentModel(m))
+	case "help", "start":
+		return true, l.replyOnce(m.reqID, m.chat(), helpText)
+	}
+	return false, nil
+}
+
+// newConversation is /new [title]: a thread of the chat's own, the previous
+// one its parent, titled as asked (New Chat by default), and the chat's
+// mapping moves to it.
+func (l *link) newConversation(m *msg, title string) error {
+	if title == "" {
+		title = "New Chat"
+	}
 	db, err := l.db()
 	if err != nil {
 		return err
@@ -1148,8 +1200,88 @@ func (l *link) endMapping(chatID string) error {
 	ctx, cancel := l.opCtx()
 	defer cancel()
 	now := l.s.cfg.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	_, err = db.ExecContext(ctx, `UPDATE channel_mappings SET is_active = 0, updated_at = ? WHERE platform = ? AND external_chat_id = ? AND is_active = 1`, now, Platform, chatID)
-	return err
+	l.mapMu.Lock()
+	defer l.mapMu.Unlock()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var parent string
+	if err := tx.QueryRowContext(ctx, `SELECT thread_id FROM channel_mappings WHERE platform = ? AND external_chat_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, Platform, m.chat()).Scan(&parent); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	defaultModel, workspaceID := l.chatDefaults(m, l.settings())
+	var parentID any
+	if parent != "" {
+		parentID = parent
+	}
+	threadID, err := chanops.CreateThreadTx(ctx, tx, title, defaultModel, workspaceID, parentID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_mappings SET is_active = 0, updated_at = ? WHERE platform = ? AND external_chat_id = ? AND is_active = 1`, now, Platform, m.chat()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_mappings (id, platform, external_chat_id, external_user_id, thread_id, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+		randomUUID(), Platform, m.chat(), m.userID, threadID, now, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	hint := ""
+	if parent != "" {
+		hint = "（继承自 " + parent[:min(8, len(parent))] + "…）"
+	}
+	return l.replyOnce(m.reqID, m.chat(), "✅ 新对话已创建: \""+title+"\""+hint)
+}
+
+// stopChat is /stop: the chat's live turn is stopped on the server and
+// closed here (its bubble, its steers); idle, the chat is told so.
+func (l *link) stopChat(m *msg) error {
+	var live *turn
+	for _, t := range l.turns.list() {
+		if t.chatID == m.chat() && !t.isMainDone() {
+			live = t
+			break
+		}
+	}
+	if live == nil {
+		return l.replyOnce(m.reqID, m.chat(), "当前没有活跃的生成任务")
+	}
+	l.wsSend("stop_generation", obj("threadId", live.threadID))
+	l.stopped(live.threadID)
+	return l.replyOnce(m.reqID, m.chat(), "🛑 生成已停止")
+}
+
+// currentModel is the model the chat's next turn runs on, named for /model.
+func (l *link) currentModel(m *msg) string {
+	set := l.settings()
+	defaultModel, _ := l.chatDefaults(m, set)
+	var own any
+	if set.DefaultModel != "" {
+		own = set.DefaultModel
+	}
+	model := or(own, l.threadModel(l.activeThread(m.chat())), defaultModel)
+	if bd, ok := l.binding(m.chat()); ok && bd.Model != "" {
+		model = bd.Model
+	}
+	if !jsonx.Truthy(model) {
+		return "未设置"
+	}
+	return jsonx.ToString(model)
+}
+
+// wsSend queues one frame on the current socket and records it nowhere: a
+// frame the server does not acknowledge by optimisticId.
+func (l *link) wsSend(typ string, data *jsonx.Object) {
+	if g := l.wsCurrent(); g != nil {
+		select {
+		case g.out <- jsonx.Marshal(obj("type", typ, "data", data)):
+		default:
+		}
+	}
 }
 
 func (l *link) threadModel(threadID string) any {
@@ -1166,23 +1298,46 @@ func (l *link) threadModel(threadID string) any {
 	return m.String
 }
 
-func (l *link) dispatch(m *msg, text string, images []string) error {
-	set := l.settings()
+// activeThread is the chat's mapped thread ("" for none).
+func (l *link) activeThread(chatID string) string {
+	db, err := l.db()
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := l.opCtx()
+	defer cancel()
+	var threadID string
+	_ = db.QueryRowContext(ctx, `SELECT thread_id FROM channel_mappings WHERE platform = ? AND external_chat_id = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`, Platform, chatID).Scan(&threadID)
+	return threadID
+}
+
+// chatDefaults is the channel's default model (its own, else the chat's)
+// and the chat's bound workspace.
+func (l *link) chatDefaults(m *msg, set Settings) (defaultModel, workspaceID any) {
 	ctx, cancel := l.opCtx()
 	st := l.s.settings(ctx)
 	cancel()
-	own := any(nil)
+	var own any
 	if set.DefaultModel != "" {
 		own = set.DefaultModel
 	}
-	defaultModel := or(own, subObject(st, "chat").Val("defaultModel"))
-	var workspaceID any
+	defaultModel = or(own, subObject(st, "chat").Val("defaultModel"))
 	if db, err := l.db(); err == nil {
 		ctx, cancel := l.opCtx()
 		if id, err := chanops.Workspace(ctx, db, st, l.s.cfg.DataDir, Platform, m.chat()); err == nil && id != "" {
 			workspaceID = id
 		}
 		cancel()
+	}
+	return defaultModel, workspaceID
+}
+
+func (l *link) dispatch(m *msg, text string, images []string) error {
+	set := l.settings()
+	defaultModel, workspaceID := l.chatDefaults(m, set)
+	var own any
+	if set.DefaultModel != "" {
+		own = set.DefaultModel
 	}
 	name := "Chat"
 	if m.group() {

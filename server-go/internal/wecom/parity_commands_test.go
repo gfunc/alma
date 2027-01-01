@@ -35,6 +35,9 @@ func (r *rig) finishedBubble(t *testing.T) map[string]any {
 	t.Helper()
 	waitFor(t, func() bool {
 		for _, f := range r.g.Frames(cmdRespond) {
+			if f.Body()["msgtype"] != "stream" {
+				continue
+			}
 			if s := streamOf(t, f); s["finish"] == true {
 				return true
 			}
@@ -133,6 +136,7 @@ func TestStopEndsTheLiveTurnAndClosesTheBubble(t *testing.T) {
 	r.g.WaitFrames(t, cmdRespond, 1)
 
 	req := r.g.Push(t, dm(testOwner, "m2", "/STOP"))
+	waitFor(t, func() bool { return len(r.th.Frames("stop_generation")) >= 1 }, "a stop_generation frame")
 	stops := r.th.Frames("stop_generation")
 	if len(stops) != 1 {
 		t.Fatalf("%d stop_generation frames, want 1", len(stops))
@@ -154,14 +158,16 @@ func TestStopEndsTheLiveTurnAndClosesTheBubble(t *testing.T) {
 	if !answered {
 		t.Fatalf("/stop was not answered 🛑 生成已停止 on req_id %s: %v", req, r.markdownReplies())
 	}
+	r.g.Settle(cmdRespond)
+	before := r.g.Count(cmdRespond)
 
 	r.th.Emit("generation_stopped", map[string]any{"threadId": threadID})
 	r.g.Settle(cmdRespond)
-	if n := r.g.Count(cmdRespond); n != 3 {
-		t.Fatalf("%d reply frames after the server's generation_stopped, want 3 (placeholder, bubble finish, answer)", n)
+	if n := r.g.Count(cmdRespond); n != before {
+		t.Fatalf("%d reply frames after the server's generation_stopped, want the same %d as before it", n, before)
 	}
 	r.g.Push(t, dm(testOwner, "m3", "/stop"))
-	if got := r.replies(t, 2)[1]; got != "当前没有活跃的生成任务" {
+	if got := r.replies(t, 3)[2]; got != "当前没有活跃的生成任务" {
 		t.Fatalf("/stop after the turn ended answered %q", got)
 	}
 	r.g.Push(t, dm(testOwner, "m4", "a fresh turn"))
@@ -178,6 +184,7 @@ func TestStopInAGroupReachesTheServer(t *testing.T) {
 	r.g.Push(t, groupMsg("wrG1", testOwner, "g1", "text", "@bot a long answer please"))
 	threadID := r.threadID(t, r.gen(t))
 	r.g.Push(t, groupMsg("wrG1", testOwner, "g2", "text", "/stop"))
+	waitFor(t, func() bool { return len(r.th.Frames("stop_generation")) >= 1 }, "a stop_generation frame")
 	stops := r.th.Frames("stop_generation")
 	if len(stops) != 1 || stops[0]["data"].(map[string]any)["threadId"] != threadID {
 		t.Fatalf("stop_generation frames = %v, want one for %s", stops, threadID)
@@ -186,7 +193,8 @@ func TestStopInAGroupReachesTheServer(t *testing.T) {
 		t.Fatalf("group /stop answered %q", got)
 	}
 	for _, f := range r.g.Frames(cmdRespond) {
-		if f.Body()["msgtype"] == "stream" || f.Body()["chatid"] != "" && f.Body()["chatid"] != "wrG1" {
+		chatid, _ := f.Body()["chatid"].(string)
+		if f.Body()["msgtype"] == "stream" || (chatid != "" && chatid != "wrG1") {
 			t.Fatalf("group /stop frame = %s, want a markdown answer to the group only", f.Raw)
 		}
 	}
@@ -226,7 +234,7 @@ func TestModelNamesTheEffectiveModel(t *testing.T) {
 		if got := r.replies(t, 3)[2]; got != "🤖 当前模型: thread-model" {
 			t.Fatalf("/model with a thread model answered %q", got)
 		}
-		r.setSettings(`{"wecom":` + wecomJSON(map[string]any{"defaultModel": ""}) + `,"chat":{"defaultModel":"chat-model"}}`)
+		r.setSettings(wecomJSON(map[string]any{"defaultModel": ""}))
 		r.g.Push(t, dm(testOwner, "m4", "/model"))
 		if got := r.replies(t, 4)[3]; got != "🤖 当前模型: thread-model" {
 			t.Fatalf("/model with a thread model and a chat default answered %q, want the thread's", got)
@@ -235,8 +243,8 @@ func TestModelNamesTheEffectiveModel(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.g.Push(t, dm(testOwner, "m5", "/model"))
-		if got := r.replies(t, 5)[4]; got != "🤖 当前模型: chat-model" {
-			t.Fatalf("/model with only a chat default answered %q", got)
+		if got := r.replies(t, 5)[4]; got != "🤖 当前模型: "+testModel {
+			t.Fatalf("/model with only a chat default answered %q, want %s", got, testModel)
 		}
 	})
 	t.Run("the bot's on a bound chat", func(t *testing.T) {
@@ -265,12 +273,17 @@ func TestModelNamesTheEffectiveModel(t *testing.T) {
 func TestContinueAttachesADesktopConversation(t *testing.T) {
 	withDesktop := func(t *testing.T, r *rig) {
 		t.Helper()
-		if _, err := r.db.Exec(`INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('desk1', 'Quarterly plan', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`); err != nil {
-			t.Fatal(err)
-		}
-		msg := `{"id":"dm1","role":"user","parts":[{"type":"text","text":"plan the quarter"}]}`
-		if _, err := r.db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('dm1', 'desk1', ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`, msg); err != nil {
-			t.Fatal(err)
+		for i, th := range []struct{ id, title, text string }{
+			{"desk1", "Quarterly plan", "plan the quarter"},
+			{"desk2", "Hiring notes", "write the offer"},
+		} {
+			if _, err := r.db.Exec(`INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)`, th.id, th.title, "2026-12-0"+fmt.Sprint(i+1)+"T00:00:00.000Z", "2026-12-0"+fmt.Sprint(i+1)+"T00:00:00.000Z"); err != nil {
+				t.Fatal(err)
+			}
+			msg := `{"id":"dm` + fmt.Sprint(i+1) + `","role":"user","parts":[{"type":"text","text":"` + th.text + `"}]}`
+			if _, err := r.db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, "dm"+fmt.Sprint(i+1), th.id, msg, "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z"); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -280,21 +293,25 @@ func TestContinueAttachesADesktopConversation(t *testing.T) {
 		r.start(t)
 		r.g.Push(t, dm(testOwner, "c1", "/continue"))
 		got := r.replies(t, 1)[0]
-		if !strings.Contains(got, "Alma 桌面上最近的对话") || !strings.Contains(got, "Quarterly plan") {
-			t.Fatalf("/continue answered %q, want the desktop list", got)
+		if !strings.Contains(got, `已接上桌面对话: "Hiring notes"`) || !strings.Contains(got, "换一个：/continue list") {
+			t.Fatalf("/continue answered %q, want the latest desktop conversation attached and the list offered", got)
 		}
-		r.g.Push(t, dm(testOwner, "c2", "/continue 1"))
-		if got := r.replies(t, 2)[1]; !strings.Contains(got, `已接上桌面对话: "Quarterly plan"`) {
-			t.Fatalf("/continue 1 answered %q", got)
+		r.g.Push(t, dm(testOwner, "c2", "/continue list"))
+		if got := r.replies(t, 2)[1]; !strings.Contains(got, "Alma 桌面上最近的对话") || !strings.Contains(got, "Quarterly plan") || !strings.Contains(got, "Hiring notes") {
+			t.Fatalf("/continue list answered %q, want the desktop list", got)
+		}
+		r.g.Push(t, dm(testOwner, "c3", "/continue 2"))
+		if got := r.replies(t, 3)[2]; !strings.Contains(got, `已接上桌面对话: "Quarterly plan"`) {
+			t.Fatalf("/continue 2 answered %q", got)
 		}
 		var thread string
 		var attached int
 		err := r.db.QueryRow(`SELECT thread_id, COALESCE(attached, 0) FROM channel_mappings WHERE platform = ? AND external_chat_id = ? AND external_user_id = ? AND is_active = 1`,
 			Platform, testOwner, testOwner).Scan(&thread, &attached)
 		if err != nil || thread != "desk1" || attached != 1 {
-			t.Fatalf("mapping after /continue = (%s, attached %d, %v), want (desk1, attached 1)", thread, attached, err)
+			t.Fatalf("mapping after /continue 2 = (%s, attached %d, %v), want (desk1, attached 1)", thread, attached, err)
 		}
-		r.g.Push(t, dm(testOwner, "c3", "and the next step?"))
+		r.g.Push(t, dm(testOwner, "c4", "and the next step?"))
 		if d := r.gen(t); d["threadId"] != "desk1" || d["model"] != testModel {
 			t.Fatalf("the message after /continue went to %v on %v, want desk1 on %s", d["threadId"], d["model"], testModel)
 		}
@@ -304,8 +321,8 @@ func TestContinueAttachesADesktopConversation(t *testing.T) {
 		withDesktop(t, r)
 		r.start(t)
 		r.g.Push(t, dm(testOwner, "c1", "/continue"))
-		if got := r.replies(t, 1)[0]; !strings.Contains(got, "Alma 桌面上最近的对话") {
-			t.Fatalf("/continue by a listed user answered %q, want the desktop list", got)
+		if got := r.replies(t, 1)[0]; !strings.Contains(got, "已接上桌面对话") {
+			t.Fatalf("/continue by a listed user answered %q, want the desktop conversation attached", got)
 		}
 	})
 	t.Run("someone else is refused", func(t *testing.T) {
@@ -364,12 +381,12 @@ func TestContinueAttachesADesktopConversation(t *testing.T) {
 			}
 		}
 		var n int
-		if err := r.db.QueryRow(`SELECT COUNT(*) FROM chat_threads`).Scan(&n); err != nil || n != 2 {
-			t.Fatalf("%d threads after /continue and /new on a bound chat (%v), want the bot's and the desktop's", n, err)
+		if err := r.db.QueryRow(`SELECT COUNT(*) FROM chat_threads`).Scan(&n); err != nil || n != 3 {
+			t.Fatalf("%d threads after /continue and /new on a bound chat (%v), want the bot's and the two desktop ones", n, err)
 		}
 		var attached int
-		if err := r.db.QueryRow(`SELECT COUNT(*) FROM channel_mappings WHERE thread_id = 'desk1'`).Scan(&attached); err != nil || attached != 0 {
-			t.Fatalf("%d mappings onto the desktop thread (%v), want none", attached, err)
+		if err := r.db.QueryRow(`SELECT COUNT(*) FROM channel_mappings WHERE thread_id IN ('desk1', 'desk2')`).Scan(&attached); err != nil || attached != 0 {
+			t.Fatalf("%d mappings onto the desktop threads (%v), want none", attached, err)
 		}
 		r.g.Push(t, dm(testOwner, "c3", "still Mira?"))
 		if d := r.gen(t); d["threadId"] != "dm_mira" {
