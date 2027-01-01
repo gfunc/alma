@@ -493,7 +493,6 @@ func (s *Server) listBotGroupTargets(ctx context.Context) []bots.GroupTargetView
 		}
 		rows.Close()
 	}
-	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin / WeCom).
 	if rows, err := db.QueryContext(ctx, `
 		SELECT platform, external_chat_id, COALESCE(t.title, external_chat_id), COALESCE(thread_id, '')
 		FROM channel_mappings m

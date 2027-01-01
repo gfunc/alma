@@ -58,21 +58,19 @@ func TestKimiCodingAgentsSettingMark(t *testing.T) {
 	install := func(herdr.AgentKind) {}
 
 	const (
-		winW     = 560
-		winH     = 220
-		shotsDir = "/home/georgefu/Projects/alma/.scratch/kimi-icon/shots"
+		winW    = 560
+		winH    = 220
+		markBox = 14
+		rowGap  = 8.125
 	)
-	if err := os.MkdirAll(shotsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	shotsDir := os.Getenv("ALMA_KIMI_MARK_SHOT_DIR")
 
-	// The mark box is 14px wide followed by the row's 8.125px gap, centred on the line.
 	slotLeftOf := func(title ui.Rect) ui.Rect {
 		return ui.Rect{
-			X: title.X - 20,
-			Y: title.Y + title.H/2 - 8,
-			W: 16,
-			H: 16,
+			X: title.X - rowGap - markBox + 1,
+			Y: title.Y + title.H/2 - (markBox-2)/2,
+			W: markBox - 2,
+			H: markBox - 2,
 		}
 	}
 
@@ -126,13 +124,18 @@ func TestKimiCodingAgentsSettingMark(t *testing.T) {
 				t.Errorf("%s: Kimi icon slot chroma = %d, want >= 30 for the #1783FF brand dot", pal.name, chroma)
 			}
 
-			f, err := os.Create(filepath.Join(shotsDir, "kimi-coding-agents-"+pal.name+".png"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			if err := png.Encode(f, tt.Image()); err != nil {
-				t.Fatal(err)
+			if shotsDir != "" {
+				if err := os.MkdirAll(shotsDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.Create(filepath.Join(shotsDir, "kimi-coding-agents-"+pal.name+".png"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				if err := png.Encode(f, tt.Image()); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
