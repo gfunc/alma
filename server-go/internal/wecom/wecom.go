@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/chanbind"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
@@ -52,6 +53,9 @@ type Config struct {
 	// Transcribe turns a downloaded voice file into text when the callback
 	// has no transcript (optional; nil falls back to a user-facing notice).
 	Transcribe func(ctx context.Context, audioPath string) (string, error)
+	// BoundChannel is the chat's partner binding (chanbind): a bound chat
+	// continues the bot's DM thread instead of a thread of its own.
+	BoundChannel chanbind.Resolver
 }
 
 type Status struct {

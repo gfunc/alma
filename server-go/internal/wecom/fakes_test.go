@@ -787,12 +787,18 @@ func rootJSON(wecom string) string {
 
 func newRig(t *testing.T, settings string) *rig {
 	t.Helper()
+	return newRigWith(t, settings, nil)
+}
+
+// newRigWith is newRig with extra service config (a chat's binding resolver).
+func newRigWith(t *testing.T, settings string, extra func(*Config)) *rig {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	r := &rig{t: t, fc: NewFakeClock(), th: NewFakeThreads(t), db: testDB(t), data: t.TempDir(), logs: &syncBuffer{}, settings: settings}
 	r.th.db = r.db
 	r.th.autoAccept = true
 	r.g = NewFakeGateway(t, r.fc)
-	r.s = New(Config{
+	cfg := Config{
 		DB:       func() *sql.DB { return r.db },
 		Settings: func(context.Context) (*jsonx.Object, error) { return parseObj(t, r.settings), nil },
 		DataDir:  r.data,
@@ -801,7 +807,11 @@ func newRig(t *testing.T, settings string) *rig {
 		Now:      r.fc.Now,
 		BotWSURL: r.g.URL,
 		Backoff:  time.Second,
-	})
+	}
+	if extra != nil {
+		extra(&cfg)
+	}
+	r.s = New(cfg)
 	r.s.SetClock(r.fc)
 	t.Cleanup(func() { _ = r.s.Close(context.Background()) })
 	return r
