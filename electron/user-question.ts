@@ -260,7 +260,7 @@ function isNonInteractiveThread(threadId?: string): boolean {
         }
         const mapping = channelMappingService.getAnyMappingByThreadId(threadId);
         if (mapping) {
-            return mapping.platform === 'telegram' || mapping.platform === 'discord' || mapping.platform === 'feishu' || mapping.platform === 'lark';
+            return mapping.platform === 'telegram' || mapping.platform === 'discord' || mapping.platform === 'feishu' || mapping.platform === 'lark' || mapping.platform === 'wecom';
         }
     } catch (error) {
         console.warn('[UserQuestion] Failed to inspect thread for interactivity:', error);

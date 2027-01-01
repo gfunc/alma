@@ -165,7 +165,12 @@ func (a *App) chWecom(c *ui.Context, p *theme.Palette, st *chState) {
 		if sSwitchRow(c.Key("wc-mention"), p, q("mentionOnly", "Mention Only"), q("mentionOnlyHelp", "In default group @-delivery, messages arrive when the bot is mentioned, and quote-only frames without @ evidence are ignored. Under full-group push without mention metadata, unmentioned messages cannot be filtered reliably."), mo, false) {
 			chUpdate(s, "wecom", "mentionOnly", !mo)
 		}
+		a.chIDList(c, p, st, "wecom", "noMentionChatIds", q("noMentionChats", "Groups answered without @"),
+			q("noMentionChatsHint", "All messages in these groups get a reply without @. Requires the bot to receive non-mentioned group messages (WeCom default push delivers @ mentions only)."),
+			q("noMentionChatPh", "Group chat ID to answer without @"), nil)
 	})
+
+	a.chBindings(c.Key("wc-bind"), p, st, "wecom", q("bindingChatLabel", "Chat ID"), q("bindingChatPh", "WeCom userid or group chat ID"))
 
 	sGroup(c.Key("wc-status"), p, q("statusTitle", "Connection Status"), func() {
 		stateStr := "unknown"

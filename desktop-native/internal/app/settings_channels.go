@@ -94,7 +94,7 @@ var chDefaults = map[string]map[string]any{
 	"weixin":         {"enabled": false, "defaultModel": ""},
 	"raft":           {"enabled": false, "credential": "", "defaultModel": ""},
 	"dingtalk":       {"enabled": false, "clientId": "", "clientSecret": "", "defaultModel": "", "allowlistOnly": false, "allowedUserIds": []any{}, "allowedChatIds": []any{}},
-	"wecom":          {"enabled": false, "botId": "", "secret": "", "defaultModel": "", "allowlistOnly": true, "allowedUserIds": []any{}, "allowedChatIds": []any{}, "ownerId": "", "mentionOnly": true},
+	"wecom":          {"enabled": false, "botId": "", "secret": "", "defaultModel": "", "allowlistOnly": true, "allowedUserIds": []any{}, "allowedChatIds": []any{}, "ownerId": "", "mentionOnly": true, "noMentionChatIds": []any{}},
 	"pluginChannels": {"chats": []any{}},
 }
 

@@ -7885,7 +7885,7 @@ export class APIServer {
         this.app.get('/api/channels/:platform', (req, res) => {
             try {
                 const platform = req.params.platform;
-                if (!['telegram', 'discord', 'feishu', 'lark', 'weixin', 'raft'].includes(platform)) {
+                if (!['telegram', 'discord', 'feishu', 'lark', 'weixin', 'raft', 'wecom'].includes(platform)) {
                     return res.status(400).json({ error: 'Invalid platform' });
                 }
                 const channels = databaseService.getDistinctChannels(platform);
