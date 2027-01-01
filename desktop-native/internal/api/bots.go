@@ -29,7 +29,7 @@ type BotGroupMembership struct {
 	ID         string         `json:"id"`
 	BotID      string         `json:"botId"`
 	TargetKind string         `json:"targetKind"` // team_channel | external_group
-	Platform   string         `json:"platform"`   // team | telegram | discord | feishu | lark | weixin
+	Platform   string         `json:"platform"`   // team | telegram | discord | feishu | lark | weixin | wecom
 	TargetID   string         `json:"targetId"`
 	TargetName *string        `json:"targetName,omitempty"`
 	Mode       string         `json:"mode"` // on_mention | active | silent

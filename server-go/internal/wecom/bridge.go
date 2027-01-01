@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/chanbind"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
@@ -905,7 +906,7 @@ func (l *link) admit(m *msg) bool {
 			return false
 		}
 	}
-	if !m.group() || !set.MentionOnly {
+	if !mentionFiltered(m, set) {
 		return true
 	}
 	if m.mentionPresent {
@@ -915,6 +916,21 @@ func (l *link) admit(m *msg) bool {
 		return false
 	}
 	return m.msgTp == "text" || m.msgTp == "mixed"
+}
+
+// mentionFiltered reports whether the mention filter applies to a message:
+// a group's, with mention-only on, in a group that is not on the no-mention
+// list.
+func mentionFiltered(m *msg, set Settings) bool {
+	return m.group() && set.MentionOnly && !slices.Contains(set.NoMentionChatIDs, m.chatID)
+}
+
+// binding is the chat's partner binding (chanbind), if it has one.
+func (l *link) binding(chatID string) (chanbind.Binding, bool) {
+	if l.s.cfg.BoundChannel == nil || chatID == "" {
+		return chanbind.Binding{}, false
+	}
+	return l.s.cfg.BoundChannel(l.ctx, Platform, chatID)
 }
 
 func (l *link) handle(m *msg) error {
@@ -1199,11 +1215,28 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 
 	l.mapMu.Lock()
 	defer l.mapMu.Unlock()
-	threadID, err := l.mapping(m.chat(), m.userID, "WeCom · "+name, defaultModel, workspaceID)
-	if err != nil {
+	// A chat that belongs to a bot continues the bot's DM thread.
+	var threadID string
+	var err error
+	bd, bound := l.binding(m.chat())
+	if bound {
+		db, err := l.db()
+		if err != nil {
+			return err
+		}
+		ctx, cancel := l.opCtx()
+		threadID, err = chanbind.Route(ctx, db, Platform, m.chat(), m.userID, bd)
+		cancel()
+		if err != nil {
+			return err
+		}
+	} else if threadID, err = l.mapping(m.chat(), m.userID, "WeCom · "+name, defaultModel, workspaceID); err != nil {
 		return err
 	}
 	model := or(own, l.threadModel(threadID), defaultModel)
+	if bd.Model != "" {
+		model = bd.Model
+	}
 	if !jsonx.Truthy(model) {
 		return errors.New("no model configured. Please set a default model in Alma settings (请在 Alma 设置中选择默认模型)")
 	}
@@ -1215,6 +1248,9 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 		l.noteRecentSteer(threadID, now)
 		data := obj("threadId", threadID, "model", model, "userMessage", userMessage, "userMessageMetadata", userMeta,
 			"externalUserId", m.userID, "senderId", m.userID, "isOwner", isOwner, "source", Platform)
+		if bound {
+			data.Set("botId", bd.BotID)
+		}
 		return l.wsSubmit("steer_generation", data, subID, threadID)
 	}
 
@@ -1235,6 +1271,9 @@ func (l *link) dispatch(m *msg, text string, images []string) error {
 	}
 	data := obj("threadId", threadID, "model", model, "userMessage", userMessage, "userMessageMetadata", userMeta,
 		"ephemeralContext", l.ephemeral(m), "externalUserId", m.userID, "senderId", m.userID, "isOwner", isOwner, "source", Platform)
+	if bound {
+		data.Set("botId", bd.BotID)
+	}
 	if err := l.wsSubmit("generate_response", data, subID, threadID); err != nil {
 		l.turns.takeIf(threadID, t)
 		return err
@@ -1253,8 +1292,10 @@ func subObject(o *jsonx.Object, k string) *jsonx.Object {
 func (l *link) ephemeral(m *msg) string {
 	set := l.settings()
 	e := "[System: The user is chatting via WeCom (企业微信), sender userid: wecom:" + m.userID + ", chatId: " + m.chat()
-	if m.group() {
+	if mentionFiltered(m, set) {
 		e += `, a group chat; each message starts with who said it, and you only see the messages that @-mention you`
+	} else if m.group() {
+		e += `, a group chat; each message starts with who said it, and you see every message sent in it`
 	} else {
 		e += ", a one-to-one chat"
 	}

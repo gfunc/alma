@@ -1,9 +1,9 @@
 // Package chanbind is a channel's partner binding: a Telegram, Discord,
-// Feishu/Lark or WeChat chat that belongs to one bot. Every message from a
-// bound chat lands in that bot's DM thread (its main conversation in the
-// Alma app) instead of a thread of the chat's own, so the user can talk to
-// the same partner in the app, then in Feishu, then in WeChat, and it is one
-// conversation with one context (X/Discord: Ari_Yin_).
+// Feishu/Lark, WeChat or WeCom chat that belongs to one bot. Every message
+// from a bound chat lands in that bot's DM thread (its main conversation in
+// the Alma app) instead of a thread of the chat's own, so the user can talk
+// to the same partner in the app, then in Feishu, then in WeChat, and it is
+// one conversation with one context (X/Discord: Ari_Yin_).
 //
 // The chat's mapping points at the DM thread as an attached mapping, the
 // same as /continue: the thread stays the app's (its workspace and model are
@@ -30,11 +30,11 @@ type Binding struct {
 }
 
 // Resolver finds the binding of a chat (platform: telegram, discord,
-// feishu, lark or weixin); ok=false when the chat belongs to no bot.
+// feishu, lark, weixin or wecom); ok=false when the chat belongs to no bot.
 type Resolver func(ctx context.Context, platform, chatID string) (Binding, bool)
 
 // Platforms are the channels a chat can be bound from.
-var Platforms = []string{"telegram", "discord", "feishu", "lark", "weixin"}
+var Platforms = []string{"telegram", "discord", "feishu", "lark", "weixin", "wecom"}
 
 // ValidPlatform reports whether p is one of Platforms.
 func ValidPlatform(p string) bool {

@@ -59,7 +59,7 @@ type BotGroupMembership struct {
 	ID         string         `json:"id"`
 	BotID      string         `json:"botId"`
 	TargetKind string         `json:"targetKind"` // team_channel | external_group
-	Platform   string         `json:"platform"`   // team | telegram | discord | feishu | lark | weixin
+	Platform   string         `json:"platform"`   // team | telegram | discord | feishu | lark | weixin | wecom
 	TargetID   string         `json:"targetId"`
 	TargetName *string        `json:"targetName,omitempty"`
 	Mode       string         `json:"mode"` // on_mention | active | silent
@@ -200,7 +200,7 @@ var (
 	validPermissions = map[string]bool{"allow": true, "ask": true, "never": true}
 	validGroupModes  = map[string]bool{"on_mention": true, "active": true, "silent": true}
 	validTargetKinds = map[string]bool{"team_channel": true, "external_group": true}
-	validPlatforms   = map[string]bool{"team": true, "telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true}
+	validPlatforms   = map[string]bool{"team": true, "telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "wecom": true}
 	slugNonAlnumRE   = lazyre.New(`[^a-z0-9_-]+`)
 	slugCollapseRE   = lazyre.New(`[-_]{2,}`)
 	hexColorRE      = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)

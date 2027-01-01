@@ -36,7 +36,7 @@ func TestBotsChatByIDOffersWeCom(t *testing.T) {
 	if !sh.tt.HasText("Chat ID") {
 		t.Fatalf("manual entry did not open: %q", sh.tt.Texts())
 	}
-	sh.click(t, "Telegram")
+	sh.click(t, "Feishu")
 	sh.frames(4)
 	if !sh.tt.HasText("WeCom") {
 		t.Fatalf("the app picker lacks WeCom: %q", sh.tt.Texts())
@@ -48,7 +48,7 @@ func TestBotsChatByIDOffersWeCom(t *testing.T) {
 		t.Fatalf("WeCom's zh name = %q, want 企业微信", got)
 	}
 	if !sh.tt.HasText("企业微信") {
-		sh.click(t, "Telegram")
+		sh.click(t, "飞书")
 		sh.frames(4)
 	}
 	if !sh.tt.HasText("企业微信") {

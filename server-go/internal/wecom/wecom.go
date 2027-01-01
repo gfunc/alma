@@ -80,6 +80,10 @@ type Settings struct {
 	// MentionOnly handles a group's text messages only (WeCom delivers a
 	// group message to the bot only when it mentions the bot).
 	MentionOnly bool
+	// NoMentionChatIDs are the groups that answer without an @-mention
+	// while MentionOnly is on (the gateway must deliver their non-mention
+	// frames for those to arrive).
+	NoMentionChatIDs []string
 }
 
 // ReadSettings reads settings.wecom from the stored settings — or from
@@ -110,6 +114,7 @@ func ReadSettings(st *jsonx.Object) Settings {
 	}
 	s.AllowedUserIDs = idList(d.Val("allowedUserIds"))
 	s.AllowedChatIDs = idList(d.Val("allowedChatIds"))
+	s.NoMentionChatIDs = idList(d.Val("noMentionChatIds"))
 	s.OwnerID = strings.TrimSpace(str(d.Val("ownerId")))
 	return s
 }

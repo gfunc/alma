@@ -1974,14 +1974,15 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.Wecom = wecom.New(wecom.Config{
-		DB:         s.DB,
-		Settings:   s.Settings.Stored,
-		DataDir:    s.cfg.DataDir,
-		WSURL:      func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
-		HTTP:       func() *http.Client { return providers.GlobalClient(s.DB) },
-		Logf:       log.Printf,
-		BotWSURL:   strings.TrimSpace(os.Getenv("ALMA_WECOM_BOT_WS_URL")),
-		Transcribe: s.wecomTranscribe,
+		DB:           s.DB,
+		Settings:     s.Settings.Stored,
+		DataDir:      s.cfg.DataDir,
+		WSURL:        func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
+		HTTP:         func() *http.Client { return providers.GlobalClient(s.DB) },
+		Logf:         log.Printf,
+		BotWSURL:     strings.TrimSpace(os.Getenv("ALMA_WECOM_BOT_WS_URL")),
+		Transcribe:   s.wecomTranscribe,
+		BoundChannel: s.boundChannel,
 	})
 	s.Wecom.Register(r)
 	telegrambridge.OwnerGate = s.bridgeOwnerMirrorAllowed
