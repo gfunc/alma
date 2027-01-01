@@ -256,6 +256,20 @@ func wecomUnifyWidest(tt *ui.Tester, s string) (ui.Rect, bool) {
 	return best, true
 }
 
+func wecomUnifyInputRect(tt *ui.Tester, s string) (ui.Rect, bool) {
+	rs := tt.FindAll(s)
+	if len(rs) == 0 {
+		return ui.Rect{}, false
+	}
+	best := rs[0]
+	for _, r := range rs[1:] {
+		if r.X > best.X+0.5 || (math.Abs(float64(r.X-best.X)) <= 0.5 && r.W > best.W) {
+			best = r
+		}
+	}
+	return best, true
+}
+
 func wecomUnifyClickSwitch(t *testing.T, tt *ui.Tester, label string) {
 	t.Helper()
 	r, ok := wecomUnifySwitchRect(tt, label)
@@ -265,29 +279,33 @@ func wecomUnifyClickSwitch(t *testing.T, tt *ui.Tester, label string) {
 	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 }
 
-func wecomUnifyFill(t *testing.T, tt *ui.Tester, ch chan func(), label, val string, done func() bool) {
+func wecomUnifyFill(t *testing.T, tt *ui.Tester, ch chan func(), label, val string, cur func() string, done func() bool) {
 	t.Helper()
-	r, ok := wecomUnifyWidest(tt, label)
+	r, ok := wecomUnifyInputRect(tt, label)
 	if !ok {
 		t.Fatalf("input %q not found; texts=%v", label, tt.Texts())
 	}
 	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
-	pumpSettingsFrames(t, tt, ch, 3*time.Second, func() bool {
+	if !pumpWecomParity(tt, ch, 3*time.Second, func() bool {
 		active, _ := tt.TextInputActive()
 		return active
-	})
+	}) {
+		t.Fatalf("input %q did not focus text input after clicking rect %+v (all=%+v)", label, r, tt.FindAll(label))
+	}
 	tt.Command("selectAll")
 	tt.Frame()
 	tt.Command("delete")
 	tt.Frame()
 	tt.Type(val)
 	wecomUnifyFrames(tt, ch, 3)
-	pumpSettingsFrames(t, tt, ch, 8*time.Second, done)
+	if !pumpWecomParity(tt, ch, 8*time.Second, done) {
+		t.Fatalf("input %q fill %q not saved (cur=%q, done=%v, rect=%+v, focused=%v, active=%v)", label, val, cur(), done(), r, tt.Focused(label), func() bool { b, _ := tt.TextInputActive(); return b }())
+	}
 }
 
 func wecomUnifyAddToList(t *testing.T, tt *ui.Tester, ch chan func(), listLabel, id string, done func() bool) {
 	t.Helper()
-	inR, ok := wecomUnifyWidest(tt, listLabel)
+	inR, ok := wecomUnifyInputRect(tt, listLabel)
 	if !ok {
 		t.Fatalf("list input %q missing", listLabel)
 	}
@@ -433,8 +451,8 @@ func TestWeComUnifyConnectedStatusInBotCard(t *testing.T) {
 			}
 			if okBot && okConn {
 				dx := connR.X - botR.X
-				if dx < -1 || dx > 48 {
-					t.Errorf("status text X %.2f must align under bot title X %.2f (dot indent, got dx=%.2f)", connR.X, botR.X, dx)
+				if math.Abs(float64(dx)) > 40 {
+					t.Errorf("status text X %.2f must align under bot title X %.2f (icon/dot gutter, got dx=%.2f)", connR.X, botR.X, dx)
 				}
 			}
 
@@ -636,12 +654,12 @@ func TestWeComUnifyCredentialsAccessAndTestSendPersist(t *testing.T) {
 		t.Errorf("toggling allowlistOnly back on did not PUT wecom.allowlistOnly=true")
 	}
 
-	wecomUnifyFill(t, tt, ch, "Bot ID", "wc-bot-999", func() bool { return f.hasWecomPut("botId", "wc-bot-999") })
+	wecomUnifyFill(t, tt, ch, "Bot ID", "wc-bot-999", func() string { return a.sw.str("wecom.botId") }, func() bool { return f.hasWecomPut("botId", "wc-bot-999") })
 	if !f.hasWecomPut("botId", "wc-bot-999") {
 		t.Errorf("editing Bot ID did not PUT wecom.botId=wc-bot-999 to /api/settings")
 	}
 
-	wecomUnifyFill(t, tt, ch, "Bot Secret", "wc-secret-999", func() bool { return f.hasWecomPut("secret", "wc-secret-999") })
+	wecomUnifyFill(t, tt, ch, "Bot Secret", "wc-secret-999", func() string { return a.sw.str("wecom.secret") }, func() bool { return f.hasWecomPut("secret", "wc-secret-999") })
 	if !f.hasWecomPut("secret", "wc-secret-999") {
 		t.Errorf("editing Bot Secret did not PUT wecom.secret=wc-secret-999 to /api/settings")
 	}
@@ -649,7 +667,7 @@ func TestWeComUnifyCredentialsAccessAndTestSendPersist(t *testing.T) {
 		t.Errorf("secret field leaked unmasked new secret text while eye is off")
 	}
 
-	wecomUnifyFill(t, tt, ch, "Owner User ID", "owner-888", func() bool { return f.hasWecomPut("ownerId", "owner-888") })
+	wecomUnifyFill(t, tt, ch, "Owner User ID", "owner-888", func() string { return a.sw.str("wecom.ownerId") }, func() bool { return f.hasWecomPut("ownerId", "owner-888") })
 	if !f.hasWecomPut("ownerId", "owner-888") {
 		t.Errorf("editing Owner User ID did not PUT wecom.ownerId=owner-888")
 	}
@@ -683,10 +701,10 @@ func TestWeComUnifyCredentialsAccessAndTestSendPersist(t *testing.T) {
 		t.Errorf("toggling Mention Only did not PUT wecom.mentionOnly=false")
 	}
 
-	wecomUnifyFill(t, tt, ch, "Target Chat ID", "chat-target-42", func() bool {
+	wecomUnifyFill(t, tt, ch, "Target Chat ID", "chat-target-42", func() string { return pageState[chState](&a.sw, "channels").wc.testChat }, func() bool {
 		return pageState[chState](&a.sw, "channels").wc.testChat == "chat-target-42"
 	})
-	wecomUnifyFill(t, tt, ch, "Message Text", "custom ping 123", func() bool {
+	wecomUnifyFill(t, tt, ch, "Message Text", "custom ping 123", func() string { return pageState[chState](&a.sw, "channels").wc.testText }, func() bool {
 		return pageState[chState](&a.sw, "channels").wc.testText == "custom ping 123"
 	})
 	sendR, okSend := wecomUnifyWidest(tt, "Send")
