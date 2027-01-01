@@ -389,3 +389,10 @@ func TestWeComParityA2ChannelAnchorSelectsWeComTab(t *testing.T) {
 		t.Errorf("channels#wecom anchor did not select WeCom sub-tab: tab=%q settingsAnchor=%q botIDShown=%v", pageState[chState](&a.sw, "channels").tab, a.settingsAnchor, tt.HasText("Bot ID"))
 	}
 }
+
+func TestWeComStateLabelStoppedMapsToDisabled(t *testing.T) {
+	entry, ok := wecomStateLabels["stopped"]
+	if !ok || entry.key != "stateDisabled" {
+		t.Fatalf("wecomStateLabels[stopped] = %+v ok=%v, want stateDisabled mapping", entry, ok)
+	}
+}

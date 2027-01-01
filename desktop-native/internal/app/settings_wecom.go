@@ -32,6 +32,7 @@ var wecomStateLabels = map[string]struct{ key, fallback string }{
 	"reconnecting": {"stateConnecting", "Connecting…"},
 	"disconnected": {"stateDisconnected", "Disconnected"},
 	"disabled":     {"stateDisabled", "Disabled"},
+	"stopped":      {"stateDisabled", "Disabled"},
 	"unknown":      {"stateUnknown", "Unknown"},
 }
 
