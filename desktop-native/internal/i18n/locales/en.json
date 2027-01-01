@@ -3887,7 +3887,7 @@
             "testSendOK": "Test message sent",
             "noMentionChats": "Groups answered without @",
             "noMentionChatsHint": "All messages in these groups get a reply without @. Requires the bot to receive non-mentioned group messages (WeCom default push delivers @ mentions only).",
-            "noMentionChatPh": "Group chat ID to answer without @",
+            "noMentionChatPh": "Group chat ID",
             "bindingChatLabel": "Chat ID",
             "bindingChatPh": "WeCom userid or group chat ID"
         }
